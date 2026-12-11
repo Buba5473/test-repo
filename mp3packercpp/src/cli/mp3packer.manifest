@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Application manifest for mp3packer.exe.
+
+  Embedded at resource ID 1 (CREATEPROCESS_MANIFEST_RESOURCE_ID) via
+  src/cli/mp3packer.rc.in. Using a private (embedded) manifest avoids
+  registry/SxS setup and applies to every launch.
+
+  See:
+    https://learn.microsoft.com/en-us/windows/win32/sbscs/application-manifests
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+
+  <!-- Assembly identity. The version field is required by the schema
+       but is not used for private manifests; the real file version
+       lives in VERSIONINFO. -->
+  <assemblyIdentity
+      type="win32"
+      name="mp3packercpp.cli.mp3packer"
+      version="2.0.0.0"
+      processorArchitecture="*"/>
+
+  <!-- No elevation required: the CLI never touches protected paths. -->
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+
+  <!-- Supported OS: declares Windows 7 through Windows 11 compatibility.
+       The GUIDs are documented by Microsoft (GetVersionEx / Version
+       Helper behaviour depends on them). -->
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/> <!-- Windows 7 -->
+      <supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/> <!-- Windows 8 -->
+      <supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/> <!-- Windows 8.1 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/> <!-- Windows 10/11 -->
+    </application>
+  </compatibility>
+
+  <!-- OS-level application settings. -->
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <!-- Allow paths longer than MAX_PATH (260 chars). Also requires
+           the LongPathsEnabled registry value (Win10 1607+). The
+           optimizer already handles \\?\ prefixes in
+           platform/unicode_path.cpp; this lets the underlying Win32
+           file APIs accept long paths directly. -->
+      <longPathAware
+        xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+
+      <!-- Make UTF-8 the process ANSI code page. Required because the
+           project emits UTF-8 through std::print and uses UTF-8 file
+           paths; without this, non-ASCII filenames on non-English
+           Windows are mangled by the A-API. Requires Win10 1903+. -->
+      <activeCodePage
+        xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+
+      <!-- Per-Monitor V2 DPI awareness. Console output is DPI-agnostic,
+           but declaring it keeps any future GUI frontend crisp on
+           high-DPI displays, and avoids the Windows compatibility
+           shim that would otherwise inject bitmap scaling. -->
+      <dpiAwareness
+        xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <dpiAware
+        xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+    </windowsSettings>
+  </application>
+
+</assembly>
