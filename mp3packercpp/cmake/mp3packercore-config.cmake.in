@@ -1,0 +1,16 @@
+# ============================================================================
+#  mp3packercore-config.cmake.in
+#  ---------------------------------------------------------------------------
+#  Шаблон для find_package(mp3packercore CONFIG).
+#  Подставляется CMake при configure_package_config_file().
+#  License: MIT
+# ============================================================================
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/mp3packercore-targets.cmake")
+
+check_required_components(mp3packercore)
