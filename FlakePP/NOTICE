@@ -1,0 +1,46 @@
+Flake++ — third-party notices
+=============================
+
+Flake++ is distributed under GPL-3.0-or-later. The files below are
+derived from other open-source projects; the original licenses apply
+to those files, and they are redistributed here under GPL-3.0-or-later
+(LGPL-2.1-or-later is compatible with GPL-3.0-or-later; see
+https://www.gnu.org/licenses/gpl-faq.html#AllCompatibility).
+
+1. src/intermediate/shorten.cpp
+   Derived from the Shorten 2.3a reference algorithm (Tony Robinson)
+   and FFmpeg libavcodec/shorten.c (LGPL-2.1-or-later).
+   File license: GPL-3.0-or-later.
+
+2. src/intermediate/tak.cpp
+   Derived from FFmpeg libavcodec/takdec.c (Paul B Mahol,
+   LGPL-2.1-or-later).
+   File license: GPL-3.0-or-later.
+
+3. src/intermediate/wma_lossless.cpp, wma_lossless_common.hpp
+   Derived from FFmpeg wmalosslessdec.c (LGPL-2.1-or-later).
+   File license: GPL-3.0-or-later.
+
+4. src/intermediate/alac.cpp
+   Algorithmically derived from Apple ALACMagic and FFmpeg alac.c
+   (LGPL-2.1-or-later). No code copied; see the file header.
+   File license: GPL-3.0-or-later.
+
+5. src/core/detmath.cpp
+   Adapted from FAK codec (inteliboy/FAK-Codec, MIT OR Apache-2.0).
+   File license: GPL-3.0-or-later.
+
+6. src/lossy/*, src/lpc/residual_analysis.cpp
+   Independent implementations inspired by public descriptions of
+   libldac (Apache-2.0), LHDC V5, libhca, dcaenc, EnCodec, LayaCodec,
+   X-Codec, IEEE 1857.2, and SSDPCM. No code copied.
+
+7. src/intermediate/ape_tag.cpp,
+   include/flakepp/intermediate/ape_tag.hpp
+   APEv2 tag parser/serializer.
+   Ported from the official Monkey's Audio SDK
+   (github.com/gchudov/MAC_SDK, BSD-3-Clause). The 3-clause
+   BSD license is compatible with GPL-3.0-or-later.
+   Copyright (c) 2000-2024 Matthew T. Ashland / the
+   Monkey's Audio project.
+   File license: GPL-3.0-or-later.
