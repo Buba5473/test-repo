@@ -30,11 +30,9 @@
 
 #include <math.h>
 /* Fixed-width integer types are required by every libaften header
- * (bswap.h, bitio.h, crc.h, ...).  <stdint.h> is part of C99 and C++11,
- * so include it unconditionally: HAVE_INTTYPES_H is PRIVATE to the
- * aften target and never reaches consumers. */
-/* C99 and C++11 both provide <stdint.h>; every supported
- * compiler has it. <inttypes.h> is optional. */
+ * (bswap.h, bitio.h, crc.h, ...). <stdint.h> is part of C99 and C++11,
+ * so include it unconditionally; <inttypes.h> is optional and
+ * HAVE_INTTYPES_H is PRIVATE to the aften target. */
 #include <stdint.h>
 #ifdef HAVE_INTTYPES_H
 #include <inttypes.h>

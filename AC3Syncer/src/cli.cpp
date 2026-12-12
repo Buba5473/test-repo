@@ -38,7 +38,7 @@ namespace {
 // ---------------------------------------------------------------------------
 
 // Парсит целое строго целиком ("12abc" → nullopt). Единое тело для
-// беззнаковых и знаковых флагов: раньше тело дублировалось дважды.
+// беззнаковых и знаковых флагов.
 template <class T>
 [[nodiscard]] std::optional<T>
 parse_int(std::string_view s) noexcept
@@ -843,6 +843,7 @@ selftest_filter = std::string(a.substr(11));
 } else if (a == "--selftest") {
 if (i + 1 < args.size() && !is_flag(args[i + 1]))
 return std::unexpected(i18n::trf(i18n::Msg::CliSelftestFilterForm));
+selftest_filter.clear();
 want_selftest = true;
 }
 }

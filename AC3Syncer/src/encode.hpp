@@ -37,8 +37,8 @@ inline constexpr std::uint32_t kMaxBwCode = 60;
 // Верхняя граница --skip-ms / --limit-ms. INT32_MAX оставляет огромный
 // запас: limit_ms * sample_rate <= 2147483647 * 48000 ~ 1.03e14, что на
 // пять порядков ниже UINT64_MAX. Единый источник истины для проверки CLI
-// и для static_assert в encode.cpp (раньше число дублировалось).
-inline constexpr std::uint32_t kMaxSegmentMs = 2147483647u;
+// и для static_assert в encode.cpp.
+inline constexpr std::uint32_t kMaxSegmentMs = AC3SYNCER_MAX_SEGMENT_MS;
 
 // Единая таблица DRC-профилей: CLI (валидация имени) и encode.cpp
 // (значение DynRngProfile). Сверяется static_assert'ами в encode.cpp.

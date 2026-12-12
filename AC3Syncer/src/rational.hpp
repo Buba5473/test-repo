@@ -21,7 +21,6 @@
 #pragma once
 
 #include <cassert>
-#include <cctype>
 #include <charconv>
 #include <cstdint>
 #include <cstdlib>
@@ -33,21 +32,30 @@
 
 namespace ac3syncer {
 
+// Locale-independent ASCII case fold. std::tolower depends on the
+// active C locale and is not constexpr; this fold is both.
+[[nodiscard]] constexpr char
+ascii_to_lower(char c) noexcept
+{
+    return (c >= 'A' && c <= 'Z')
+        ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
 // Регистронезависимое сравнение ASCII-строк. Общий источник для алиасов
-// Rational и кодов языка i18n (ранее — две независимые копии).
+// Rational и кодов языка i18n.
 [[nodiscard]] constexpr bool
 ascii_iequals(std::string_view a, std::string_view b) noexcept
 {
-if (a.size() != b.size())
-return false;
-for (std::size_t i = 0; i < a.size(); ++i) {
-const auto ca = static_cast<unsigned char>(a[i]);
-const auto cb = static_cast<unsigned char>(b[i]);
-if (std::tolower(ca) != std::tolower(cb))
-return false;
+    if (a.size() != b.size())
+        return false;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (ascii_to_lower(a[i]) != ascii_to_lower(b[i]))
+            return false;
+    }
+    return true;
 }
-return true;
-}
+static_assert(ascii_iequals("PAL", "pal"));
+static_assert(!ascii_iequals("pal", "pAl "));
 // ---------------------------------------------------------------------------
 // Rational
 // ---------------------------------------------------------------------------
@@ -179,17 +187,18 @@ if (ascii_iequals(s, "ntsc-film")) return Rational(24000, 1001);
 private:
     // --- Вспомогательные -------------------------------------------------
 
-    // iequals removed: shared ascii_iequals above (single implementation).
 
     [[nodiscard]] static  std::string_view
     trim(std::string_view s) noexcept
     {
-        while (!s.empty() &&
-               std::isspace(static_cast<unsigned char>(s.front())))
-            s.remove_prefix(1);
-        while (!s.empty() &&
-               std::isspace(static_cast<unsigned char>(s.back())))
-            s.remove_suffix(1);
+        const auto is_space = [](char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n'
+        || c == '\r' || c == '\f' || c == '\v';
+};
+while (!s.empty() && is_space(s.front()))
+    s.remove_prefix(1);
+while (!s.empty() && is_space(s.back()))
+    s.remove_suffix(1);
         return s;
     }
 

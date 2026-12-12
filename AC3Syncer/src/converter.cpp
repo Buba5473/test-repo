@@ -780,8 +780,19 @@ return std::unexpected(trf(Msg::ErrCannotSeekSync, pf.start_offset));
             const bool at_eof = in.eof() && pos != std::streampos(-1)
                 && static_cast<std::uint64_t>(pos) >= pf.file_size;
             if (at_eof) {
-                r.trailing_bytes += fr.size;
-            } else {
+    // A truncated final frame whose intact header declares a larger
+    // size is a damaged frame (convert --repair silences it), not
+    // padding: count it so scan and convert agree on frame counts.
+    const auto th = (per_frame && fr.size >= AC3_MIN_HEADER_BYTES)
+        ? parse_ac3_header(std::span<const std::uint8_t>(buf.data(), fr.size))
+        : std::nullopt;
+    if (th && th->frame_size > fr.size) {
+        ++r.frames_seen;
+        ++r.unverified;
+    } else {
+        r.trailing_bytes += fr.size;
+    }
+} else {
                 r.truncated = true;
                 if (pos != std::streampos(-1)
                     && static_cast<std::uint64_t>(pos) < pf.file_size)
@@ -892,9 +903,7 @@ return std::unexpected(trf(Msg::ErrCannotSeekSync, pf.start_offset));
     // the guard must outlive the handle.
     // Locals are destroyed in reverse declaration order, so ~ScopedFile
     // closes the FILE* before ~TempFileGuard removes the file. Win32
-    // cannot delete an open file: with the previous order every failed
-    // conversion leaked <output>.tmp, and create_secure_temp() then had
-    // to walk .tmp.1, .tmp.2, ... up to ErrTempNameExhausted.
+    // cannot delete an open file.
     TempFileGuard out_guard;
     auto tmp = create_secure_temp(opts.output);
     if (tmp.path.empty() || !tmp.file.get())
@@ -1070,6 +1079,7 @@ if (opts.verbose)
 warn(Msg::VerbTruncatedFrame, input_index + 1, fr.size, h->frame_size);
 if (auto e = advance(true, frame.data(), h->frame_size))
 return std::unexpected(*e);
+++input_index;
 break;
 }
 }
@@ -1120,13 +1130,21 @@ const bool has_next = rs.has_next;
             ++skipped;
             advance(false, nullptr, 0);
         }
-        // Frames discarded by the resync belong to the INPUT timeline:
-        // consume their budget so the duplicate/drop schedule and
-        // duration_in stay aligned, exactly like skipped frames.
+        // Frames discarded by the resync belong to the INPUT timeline.
         for (std::uint64_t li = 0; li < lost; ++li) {
-            advance(false, nullptr, 0);
-            ++input_index;
-        }
+    // Lost slots belong to the INPUT timeline: with a template they
+    // are reconstructed as silence so --repair preserves duration
+    // across multi-frame damage; without one they only consume budget.
+    if (!silence.empty()) {
+        std::copy(silence.begin(), silence.end(), frame.begin());
+        ++silenced;
+        if (auto e = advance(true, frame.data(), repair_size))
+            return std::unexpected(*e);
+    } else {
+        advance(false, nullptr, 0);
+    }
+    ++input_index;
+}
         if (!has_next)
             break;
         continue;

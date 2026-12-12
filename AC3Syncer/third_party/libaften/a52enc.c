@@ -41,6 +41,7 @@
 #include "exponent.h"
 #include "dynrng.h"
 #include "cpu_caps.h"
+#include "cli_tables.h"
 
 /**
  * LUT for number of exponent groups present.
@@ -71,9 +72,10 @@ static const uint8_t rematbndtab[4][2] = {
 const uint16_t a52_freqs[3] = { 48000, 44100, 32000 };
 
 /* possible bitrates */
-const uint16_t a52_bitratetab[19] = {
-    32, 40, 48, 56, 64, 80, 96, 112, 128,
-    160, 192, 224, 256, 320, 384, 448, 512, 576, 640
+const uint16_t a52_bitratetab[AC3SYNCER_AC3_BITRATE_COUNT] = {
+#define A52_BR_ENTRY(v) v,
+    AC3SYNCER_AC3_BITRATE_LIST(A52_BR_ENTRY)
+#undef A52_BR_ENTRY
 };
 
 #ifndef NO_THREADS
@@ -451,16 +453,16 @@ found:
     } else {
         goto fail;
     }
-    for(i=0; i<19; i++) {
+    for(i=0; i<AC3SYNCER_AC3_BITRATE_COUNT; i++) {
         if((a52_bitratetab[i] >> ctx->halfratecod) == brate)
             break;
     }
-    if(i == 19) {
+    if(i == AC3SYNCER_AC3_BITRATE_COUNT) {
         if(ctx->params.encoding_mode == AFTEN_ENC_MODE_CBR) {
             fprintf(stderr, "invalid bitrate\n");
             goto fail;
         }
-        i = 18;
+        i = AC3SYNCER_AC3_BITRATE_COUNT - 1;
     }
     ctx->frmsizecod = i*2;
     ctx->target_bitrate = a52_bitratetab[i] >> ctx->halfratecod;
@@ -814,7 +816,7 @@ output_frame_header(A52ThreadContext *tctx, uint8_t *frame_buffer)
 
     bitwriter_init(bw, frame_buffer, (int)(f->frame_size << 1));
 
-    bitwriter_writebits(bw, 16, 0x0B77); /* frame header */
+    bitwriter_writebits(bw, 16, AC3SYNCER_AC3_SYNCWORD); /* frame header */
     bitwriter_writebits(bw, 16, 0); /* crc1: will be filled later */
     bitwriter_writebits(bw, 2, ctx->fscod);
     bitwriter_writebits(bw, 6, frmsizecod);
@@ -1179,7 +1181,7 @@ copy_samples(A52ThreadContext *tctx)
             windows_cs_enter(&ctx->ts.samples_cs);
         }
         // Auto-reset events self-consume on wait; the predicate is re-checked under
-// samples_cs, so an explicit ResetEvent here is redundant. Removed.
+// samples_cs, so an explicit ResetEvent here is redundant.
 if (ctx->ts.shutdown) {
             posix_mutex_unlock(&ctx->ts.samples_mutex);
             windows_cs_leave(&ctx->ts.samples_cs);
@@ -1569,7 +1571,8 @@ threaded_encode(void* vtctx)
 
 static int
 encode_frame_parallel(AftenContext *s, uint8_t *frame_buffer, const void *samples)
-{A52Context *ctx = s->private_context;
+{
+A52Context *ctx = s->private_context;
     if(ctx == NULL) {
         fprintf(stderr, "aften_encode_frame() called before aften_encode_init()\n");
         return -1;
@@ -1640,7 +1643,8 @@ end:
                 break;
         } else {
             idle_scanned = 0;
-        }} while (ctx->ts.threads_to_abort || idle);
+        }
+} while (ctx->ts.threads_to_abort || idle);
 if (!samples && framesize == 0) ctx->ts.drain_done = 1;
 return framesize;
 }
@@ -1676,7 +1680,9 @@ return encode_frame_parallel(s, frame_buffer, samples);
     ctx->fmt_convert_from_src(frame->input_audio, samples, ctx->n_all_channels,
                               A52_SAMPLES_PER_FRAME);
 
-    if (encode_frame(tctx, frame_buffer) != 0) { ctx->fatal = 1; tctx->framesize = -1;
+    if (encode_frame(tctx, frame_buffer) != 0) {
+ctx->fatal = 1;
+tctx->framesize = -1;
         return -1;
     }
     s->status.quality   = tctx->status.quality;

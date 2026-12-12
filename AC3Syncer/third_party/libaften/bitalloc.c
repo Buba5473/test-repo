@@ -37,6 +37,7 @@
 #include "a52.h"
 #include "coupling.h"
 #include "aften.h"
+#include "cli_tables.h"
 
 /* log addition table */
 static const uint8_t latab[260]= {
@@ -179,7 +180,7 @@ static uint8_t masktab[253];
 static uint8_t bndtab[51];
 
 /* frame size table */
-static uint16_t frmsizetab[38][3];
+static uint16_t frmsizetab[AC3SYNCER_AC3_FRMSIZECOD_COUNT][3];
 
 void
 bitalloc_init(void)
@@ -202,7 +203,7 @@ bitalloc_init(void)
     }
 
     // compute frmsizetab (in bits)
-    for(i=0; i<19; i++) {
+    for(i=0; i<AC3SYNCER_AC3_BITRATE_COUNT; i++) {
         for(j=0; j<3; j++) {
             v = a52_bitratetab[i] * 96000 / a52_freqs[j];
             frmsizetab[i*2][j] = frmsizetab[i*2+1][j] = v * 16;
@@ -216,7 +217,7 @@ bitalloc_init(void)
 unsigned
 a52_frame_size_bits(int frmsizecod, int fscod)
 {
-if(frmsizecod < 0 || frmsizecod > 37 || fscod < 0 || fscod > 2)
+if(frmsizecod < 0 || frmsizecod > AC3SYNCER_AC3_FRMSIZECOD_MAX || fscod < 0 || fscod > 2)
 return 0;
 return frmsizetab[frmsizecod][fscod];
 }

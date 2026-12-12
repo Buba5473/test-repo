@@ -75,7 +75,8 @@ pcmfile_init_raw(PcmFile *pf)
     pcmfile_set_source(pf, fmt, order);
 
     pf->data_size = 0;
-    pf->data_start = 0;if(pf->seekable && pf->file_size > 0 && pf->file_size >= pf->data_start) {
+    pf->data_start = 0;
+if(pf->seekable && pf->file_size > 0 && pf->file_size >= pf->data_start) {
 if(pf->data_size > 0)
             pf->data_size = MIN(pf->data_size, pf->file_size - pf->data_start);
         else

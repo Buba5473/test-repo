@@ -48,7 +48,7 @@
 
 /* Pairwise lane swap for the SSE post-rotation kernels:
  * [a,b,c,d] -> [b,a,d,c].  Shared by sse_mdct.c and sse3_mdct.c,
- * which used to define this macro verbatim in both files.
+ * so the shuffle is defined once for both kernels.
  * Usable once <emmintrin.h> / <pmmintrin.h> has been included. */
 #define AFT_SWAP_PAIRS(v) _mm_shuffle_ps((v), (v), _MM_SHUFFLE(2, 3, 0, 1))
 

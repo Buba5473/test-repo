@@ -34,6 +34,7 @@
 #include "filter.h"
 #include "mdct.h"
 #include "threading.h"
+#include "cli_tables.h"
 
 #define AFTEN_VERSION "0.0.8"
 
@@ -54,7 +55,7 @@
 extern const uint16_t a52_freqs[3];
 
 /* possible bitrates */
-extern const uint16_t a52_bitratetab[19];
+extern const uint16_t a52_bitratetab[AC3SYNCER_AC3_BITRATE_COUNT];
 
 
 extern const uint8_t log2tab[256];

@@ -225,7 +225,8 @@ return -1;
             pf->read_to_eof = 1;
         pf->data_size = chunksize;
 
-pf->data_start = pf->filepos;if(pf->seekable && pf->file_size > 0 && pf->file_size >= pf->data_start) {
+pf->data_start = pf->filepos;
+if(pf->seekable && pf->file_size > 0 && pf->file_size >= pf->data_start) {
 // limit data size to end-of-file
 if(pf->data_size > 0)
                         pf->data_size = MIN(pf->data_size, pf->file_size - pf->data_start);

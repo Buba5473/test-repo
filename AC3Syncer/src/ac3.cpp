@@ -43,7 +43,7 @@ namespace {
 //
 // Полный размер фрейма в байтах = words * 2. Умножение вынесено в код,
 // чтобы таблица оставалась читаемой и легко сверялась со спецификацией.
-constexpr std::array<std::array<uint16_t, 38>, 3> kFrameSizeWords = {{
+constexpr std::array<std::array<uint16_t, AC3SYNCER_AC3_FRMSIZECOD_COUNT>, 3> kFrameSizeWords = {{
     // fscod == 0 (48 kHz)
     {{
           64,   64,   80,   80,   96,   96,  112,  112,  128,  128,
@@ -74,8 +74,8 @@ constexpr std::array<std::array<uint16_t, 38>, 3> kFrameSizeWords = {{
 // тот же битрейт, но разные размеры фрейма (см. таблицу выше).
 // Таблица ВЫВОДИТСЯ из kAc3Bitrates (ac3.hpp): список не дублируется,
 // а --selftest сверяет её синтетическими заголовками по всем 38 кодам.
-constexpr std::array<uint16_t, 38> kBitrateKbps = [] {
-    std::array<uint16_t, 38> t{};
+constexpr std::array<uint16_t, AC3SYNCER_AC3_FRMSIZECOD_COUNT> kBitrateKbps = [] {
+    std::array<uint16_t, AC3SYNCER_AC3_FRMSIZECOD_COUNT> t{};
     for (std::size_t i = 0; i < kAc3Bitrates.size(); ++i) {
         t[2 * i]     = kAc3Bitrates[i];
         t[2 * i + 1] = kAc3Bitrates[i];
@@ -132,7 +132,7 @@ parse_ac3_header(std::span<const uint8_t> data) noexcept
     const uint8_t frmsizecod = static_cast<uint8_t>( b4       & 0x3F);
 
     if (fscod == 3)       return std::nullopt;   // reserved
-    if (frmsizecod > 37)  return std::nullopt;   // reserved
+    if (frmsizecod > AC3SYNCER_AC3_FRMSIZECOD_MAX)  return std::nullopt;   // reserved
 
     // --- bsid / bsmod ----------------------------------------------------
     const uint8_t b5    = data[5];
@@ -178,7 +178,7 @@ if (!frame_bytes)
 return std::nullopt;
 h.frame_size = *frame_bytes;
 // sample_rate != 0 (fscod <= 2) и frame_size >= 128 гарантированы
-// таблицами выше; отдельная проверка здесь была belt-and-suspenders.
+// таблицами выше.
 return h;
 }
 
@@ -312,10 +312,11 @@ find_ac3_sync(std::span<const std::uint8_t> data, std::size_t from) noexcept
     std::size_t i = from;
     while (i + 1 < data.size()) {
         const auto* p = static_cast<const std::uint8_t*>(
-            std::memchr(data.data() + i, 0x0B, data.size() - 1 - i));
+            std::memchr(data.data() + i, (AC3_SYNCWORD >> 8) & 0xFF,
+                data.size() - 1 - i));
         if (!p) return std::nullopt;
         i = static_cast<std::size_t>(p - data.data());
-        if (data[i + 1] == std::uint8_t{0x77}) return i;
+        if (data[i + 1] == static_cast<std::uint8_t>(AC3_SYNCWORD & 0xFF)) return i;
         ++i;
     }
     return std::nullopt;
@@ -348,8 +349,17 @@ find_ac3_header(std::span<const std::uint8_t> data, std::size_t from) noexcept
                 if (h2 && h2->fscod == h->fscod)
                     return Ac3HeaderLocation{ *pos, *h };
             } else {
-                return Ac3HeaderLocation{ *pos, *h };
-            }
+    // Near-EOF: a full frame still present must pass CRC before strong
+    // acceptance; a genuinely truncated frame keeps the lone-frame
+    // policy so --repair can recover it.
+    if (*pos + h->frame_size <= data.size()) {
+        const auto crc = verify_frame_crc(data.subspan(*pos, h->frame_size));
+        if (crc.has_value() && *crc)
+            return Ac3HeaderLocation{ *pos, *h };
+    } else {
+        return Ac3HeaderLocation{ *pos, *h };
+    }
+}
             if (*pos + h->frame_size <= data.size()) {
                 const auto crc = verify_frame_crc(
                     data.subspan(*pos, h->frame_size));
@@ -463,7 +473,7 @@ channels_from_acmod_lfe(uint8_t acmod, bool lfeon) noexcept
 std::optional<std::uint32_t>
 frame_size_from_codes(std::uint8_t fscod, std::uint8_t frmsizecod) noexcept
 {
-    if (fscod > 2 || frmsizecod > 37)
+    if (fscod > 2 || frmsizecod > AC3SYNCER_AC3_FRMSIZECOD_MAX)
         return std::nullopt;
     return static_cast<std::uint32_t>(kFrameSizeWords[fscod][frmsizecod]) * 2u;
 }

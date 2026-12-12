@@ -33,6 +33,9 @@
 #  include <fcntl.h>
 #  include <unistd.h>
 #  include <cerrno>
+#  if defined(__linux__)
+#    include <sys/syscall.h>
+#  endif
 #endif
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -76,6 +79,10 @@ paths_refer_to_same_file(const std::filesystem::path& a,
 #ifdef _WIN32
     // towlower() зависит от локали и сворачивает по одному code point;
     // NTFS использует полное ordinal-сравнение без учёта регистра.
+// NTFS stores names verbatim (no NFC/NFD folding) and compares with the
+// ordinal upcase table; CompareStringOrdinal(TRUE) matches that exactly.
+// A linguistic/normalized comparison would report DIFFERENT files as
+// equal, so it must not be used for same-file detection.
     const std::wstring wa = ca.wstring();
     const std::wstring wb = cb.wstring();
     return ::CompareStringOrdinal(
@@ -360,8 +367,8 @@ create_secure_temp(const std::filesystem::path& dst,
 //            atomic replace. A backup dance is kept only as a fallback
 //            for filesystems that refuse a replacing move (FAT, network).
 // CONTRACT: success is reported only after the target is verified present.
-// The old ReplaceFileW dance could consume src, move dst aside, delete the
-// backup and still return nullopt with no target left on disk.
+// A failed replace must never leave the destination missing: the
+// target is verified present before any backup is discarded.
 // std::nullopt means success. `force` is enforced by check_output_path().
 [[nodiscard]] inline std::optional<std::string>
 atomic_replace_file(const std::filesystem::path& src,
@@ -386,7 +393,23 @@ std::error_code ec;
     }
         if (errno == EEXIST)
             return i18n::trf(i18n::Msg::ErrOutputExists, path_to_utf8(dst));
-        // ФС без жёстких ссылок (FAT, часть сетевых) — обычный rename.
+        #if defined(__linux__) && defined(SYS_renameat2)
+        // Kernel-level no-clobber replace: works even without hard links.
+        // renameat2() MOVES src, so no unlink is needed on success.
+        if (::syscall(SYS_renameat2, AT_FDCWD, src.c_str(),
+                      AT_FDCWD, dst.c_str(), 1u /* RENAME_NOREPLACE */) == 0)
+            return std::nullopt;
+        if (errno == EEXIST)
+            return i18n::trf(i18n::Msg::ErrOutputExists, path_to_utf8(dst));
+        // ENOSYS/EINVAL: old kernel or unsupported fs -> last resort below.
+#endif
+        // ФС без hard links и без renameat2: повторная проверка существования
+        // сужает окно TOCTOU перед обычным rename (полностью не закрывает).
+        {
+            std::error_code tec;
+            if (fs::exists(dst, tec) || tec)
+                return i18n::trf(i18n::Msg::ErrOutputExists, path_to_utf8(dst));
+        }
     }
     fs::rename(src, dst, ec);
 if (ec)

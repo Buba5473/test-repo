@@ -255,9 +255,9 @@ mdct_butterfly_32(FLOAT *x) {
     mdct_butterfly_16(x+16);
 }
 
-/* mdct_butterfly_first removed: it was mdct_butterfly_generic() with the
-* trig stride 4 open-coded (16 per iteration = 4 blocks x 4); one generic
-* kernel keeps a single implementation and identical arithmetic order. */
+/* The first stage is mdct_butterfly_generic() with trig stride 4
+ * (16 per iteration = 4 blocks x 4); one generic kernel keeps a
+ * single implementation and identical arithmetic order. */
 
 /** N/stage point generic N stage butterfly (in place, 2 register) */
 static inline void

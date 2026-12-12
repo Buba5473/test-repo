@@ -2,7 +2,7 @@
 // Copyright (C) 2024 AC3Syncer contributors
 //
 // ---------------------------------------------------------------------------
-// mem.hpp — выравненный malloc (16 байт).
+// mem.hpp — выравненный malloc (64 байта, cache line).
 //
 // Задействован:
 //   * silence.cpp   — нулевые сэмплы для libaften (SIMD-пути MDCT);
@@ -33,10 +33,14 @@
 
 namespace ac3syncer {
 
-inline constexpr std::size_t kAlignedMallocAlignment = 16;
+// 64-byte (cache-line) alignment: every in-tree SIMD kernel uses
+// unaligned loads (loadu/storeu), so 16 was sufficient; 64 also
+// covers future AVX-512 buffers and avoids false sharing.
+inline constexpr std::size_t kAlignedMallocAlignment = 64;
 // aligned_malloc() accepts any power-of-two alignment. Every in-tree
-// caller uses the 16-byte default (SSE); wider alignments (32/64 for
-// AVX/AVX-512 buffers) are supported and exercised by --selftest.
+// caller uses the 64-byte default (cache line; all SIMD kernels use
+// unaligned loads). Other power-of-two alignments are supported and
+// exercised by --selftest.
 
 static_assert(
     kAlignedMallocAlignment != 0

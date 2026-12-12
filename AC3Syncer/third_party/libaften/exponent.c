@@ -231,8 +231,8 @@ encode_exp_blk_ch(uint8_t *exp, int ncoefs, int exp_strategy)
 static int
 compute_expstr_ch(uint8_t *exp[A52_NUM_BLOCKS], int ncoefs)
 {
-    int blk, str, i, j, k;
-    int min_error, exp_error[6];
+    int blk, str, i;
+int min_error, exp_error[6];
     int err;
     uint8_t exponents[A52_NUM_BLOCKS][256];
 
@@ -243,20 +243,13 @@ compute_expstr_ch(uint8_t *exp[A52_NUM_BLOCKS], int ncoefs)
             memcpy(exponents[blk], exp[blk], 256);
         }
 
-        // encode exponents
-        i = 0;
-        while(i < A52_NUM_BLOCKS) {
-            j = i + 1;
-            while(j < A52_NUM_BLOCKS && str_predef[str][j]==EXP_REUSE) {
-                exponent_min(exponents[i], exponents[j], ncoefs);
-                j++;
-            }
-            encode_exp_blk_ch(exponents[i], ncoefs, str_predef[str][i]);
-            for(k=i+1; k<j; k++) {
-                memcpy(exponents[k], exponents[i], 256);
-            }
-            i = j;
-        }
+        // encode exponents (shared folding pass; bytes >= ncoefs are unused)
+{
+uint8_t *ep[A52_NUM_BLOCKS];
+int b;
+for(b=0; b<A52_NUM_BLOCKS; b++) ep[b] = exponents[b];
+fold_encode_exponents(ep, str_predef[str], ncoefs);
+}
 
         // select strategy based on minimum error from unencoded exponents
         exp_error[str] = 0;

@@ -3,8 +3,15 @@ cmake_minimum_required(VERSION 3.20)
 project(AC3Syncer
     VERSION 2.1.1
     DESCRIPTION "Fast AC3 framerate converter without re-encoding"
-    LANGUAGES C CXX
+    LANGUAGES C
 )
+
+# C++ front-end is optional: af10-only builds need no C++ compiler.
+option(AC3SYNCER_BUILD_MAIN "Build the C++ AC3Syncer front-end (OFF = af10-only)" ON)
+
+# Install dirs must exist even when the C++ front-end is disabled:
+# af10 installs into CMAKE_INSTALL_BINDIR.
+include(GNUInstallDirs)
 
 # ---------------------------------------------------------------------------
 # Win32 VERSIONINFO: MSVC (rc.exe) always; MinGW (windres) when ar can drop
@@ -16,7 +23,7 @@ project(AC3Syncer
 # duplicate leaf". Если ar/архив недоступны — whole-archive без ресурса:
 # статическая линковка приоритетнее метаданных в свойствах файла.
 # ---------------------------------------------------------------------------
-if(WIN32 AND NOT MINGW)
+if(WIN32 AND NOT MINGW AND AC3SYNCER_BUILD_MAIN)
 enable_language(RC)
 endif()
 
@@ -53,6 +60,7 @@ option(AC3SYNCER_BUILD_AF10       "Build af10: standalone libaften encoder" OFF)
 # ---------------------------------------------------------------------------
 # Цель
 # ---------------------------------------------------------------------------
+if(AC3SYNCER_BUILD_MAIN)
 add_executable(AC3Syncer
     src/main.cpp
     src/ac3.cpp
@@ -191,6 +199,7 @@ add_test(NAME cli_exit_runtime COMMAND ${CMAKE_COMMAND}
 -DEXE=$<TARGET_FILE:AC3Syncer> -DEXPECT=1 "-DARGS=--info;__no_such_file__.ac3"
 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/expect_exit.cmake)
 endif()
+endif()   # AC3SYNCER_BUILD_MAIN
 
 # ---------------------------------------------------------------------------
 # libaften — статическая сборка AC-3 энкодера (LGPL-2.1-or-later).
@@ -198,7 +207,9 @@ endif()
 # в режиме --repair (см. src/silence.cpp).
 # ---------------------------------------------------------------------------
 add_subdirectory(third_party/libaften EXCLUDE_FROM_ALL)
-target_link_libraries(AC3Syncer PRIVATE aften)
+if(AC3SYNCER_BUILD_MAIN)
+    target_link_libraries(AC3Syncer PRIVATE aften)
+endif()
 # AFTEN_STATIC comes from the aften target (PUBLIC).
 
 # ---------------------------------------------------------------------------
@@ -206,23 +217,23 @@ target_link_libraries(AC3Syncer PRIVATE aften)
 # (__open_terminal, __write_to_terminal). Без неё линковка падает
 # с undefined reference. См. GCC bug libstdc++/123183.
 # ---------------------------------------------------------------------------
-if(MINGW)
-    target_link_libraries(AC3Syncer PRIVATE stdc++exp)
-    endif()
+if(MINGW AND AC3SYNCER_BUILD_MAIN)
+target_link_libraries(AC3Syncer PRIVATE stdc++exp)
+endif()
 
 # Static GCC runtime (libgcc/libstdc++).
 # Без -static-libgcc libgcc_s_seh-1.dll остаётся динамической;
 # build_ucrt64.sh проверяет это через ntldd и выдаёт WARN.
-if(MINGW)
-    target_link_options(AC3Syncer PRIVATE
-        -static-libgcc
-        -static-libstdc++)
+if(MINGW AND AC3SYNCER_BUILD_MAIN)
+target_link_options(AC3Syncer PRIVATE
+-static-libgcc
+-static-libstdc++)
 endif()
 
 # Подавление ложных LTO-диагностик libaften на этапе линковки:
 # target_compile_options покрывает только compile-фазу.
-if(MINGW AND AC3SYNCER_ENABLE_LTO)
-    target_link_options(AC3Syncer PRIVATE
+if(MINGW AND AC3SYNCER_ENABLE_LTO AND AC3SYNCER_BUILD_MAIN)
+target_link_options(AC3Syncer PRIVATE
         -Wno-stringop-overflow
         -Wno-array-bounds)
 endif()
@@ -280,11 +291,15 @@ endif()
       DEPENDS "${_wp_src}"
       COMMENT "Removing winpthread resource member (VERSIONINFO)")
     add_custom_target(winpthread_nores DEPENDS "${_wp_dst}")
+    if(AC3SYNCER_BUILD_MAIN)
     add_dependencies(AC3Syncer winpthread_nores)
-    enable_language(RC)
-    configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/version.rc.in
-                   ${CMAKE_CURRENT_BINARY_DIR}/version.rc @ONLY)
-    target_sources(AC3Syncer PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/version.rc)
+endif()
+    if(AC3SYNCER_BUILD_MAIN)
+enable_language(RC)
+configure_file(${CMAKE_CURRENT_SOURCE_DIR}/src/version.rc.in
+${CMAKE_CURRENT_BINARY_DIR}/version.rc @ONLY)
+target_sources(AC3Syncer PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/version.rc)
+endif()
       else()
     message(STATUS "ar/libwinpthread.a unavailable: whole-archive without VERSIONINFO")
       endif()
@@ -305,7 +320,9 @@ function(ac3syncer_static_winpthread tgt)
             -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic)
     endif()
 endfunction()
-ac3syncer_static_winpthread(AC3Syncer)
+if(AC3SYNCER_BUILD_MAIN)
+    ac3syncer_static_winpthread(AC3Syncer)
+endif()
 
 # ---------------------------------------------------------------------------
 # af10 — standalone A/52 encoder front-end (C, links only aften).
@@ -333,4 +350,8 @@ if(AC3SYNCER_BUILD_AF10)
     endif()
     ac3syncer_static_winpthread(af10)
     install(TARGETS af10 RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+endif()
+
+if(NOT AC3SYNCER_BUILD_MAIN AND NOT AC3SYNCER_BUILD_AF10)
+    message(FATAL_ERROR "Nothing to build: enable AC3SYNCER_BUILD_MAIN and/or AC3SYNCER_BUILD_AF10")
 endif()

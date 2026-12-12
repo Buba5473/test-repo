@@ -94,8 +94,8 @@ static const Af10Int af10_ints[] = {
     { "--hum-width",      offsetof(Af10Opts, hum_width),    0, 0, 1000 },
     { "--raw-channels",   offsetof(Af10Opts, raw_ch),       0, 1, 6 },
     { "--raw-rate",       offsetof(Af10Opts, raw_rate),     0, 32000, 48000 },
-    { "--skip-ms",        offsetof(Af10Opts, skip_ms),      1, 0, 2147483647LL },
-    { "--limit-ms",       offsetof(Af10Opts, limit_ms),     1, 0, 2147483647LL },
+    { "--skip-ms",        offsetof(Af10Opts, skip_ms),      1, 0, AC3SYNCER_MAX_SEGMENT_MS },
+    { "--limit-ms",       offsetof(Af10Opts, limit_ms),     1, 0, AC3SYNCER_MAX_SEGMENT_MS },
 };
 
 static int af10_bad(const char *what, const char *v)

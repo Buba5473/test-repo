@@ -70,6 +70,30 @@ encode_exp_blk_ch(uint8_t *exp, int ncoefs, int exp_strategy);
 static int
 compute_expstr_ch(uint8_t *exp[A52_NUM_BLOCKS], int ncoefs);
 
+
+/* Shared EXP_REUSE folding + encoding pass. encode_exponents() and the
+ * strategy search (compute_expstr_ch) run the identical min-fold /
+ * encode / copy sequence; one implementation keeps them bit-identical.
+ * strategy[blk] supplies the per-block exponent strategy. */
+static void
+fold_encode_exponents(uint8_t *exp[A52_NUM_BLOCKS],
+                      const uint8_t *strategy, int ncoefs)
+{
+int i, j, k;
+i = 0;
+while(i < A52_NUM_BLOCKS) {
+j = i + 1;
+while(j < A52_NUM_BLOCKS && strategy[j]==EXP_REUSE) {
+exponent_min(exp[i], exp[j], ncoefs);
+j++;
+}
+encode_exp_blk_ch(exp[i], ncoefs, strategy[i]);
+for(k=i+1; k<j; k++) {
+memcpy(exp[k], exp[i], ncoefs);
+}
+i = j;
+}
+}
 /**
  * Runs the per-channel exponent strategy decision function for all channels
  */
@@ -193,28 +217,17 @@ encode_exponents(A52ThreadContext *tctx)
     A52Frame *frame = &tctx->frame;
     A52Block *blocks = frame->blocks;
     int *ncoefs = frame->ncoefs;
-    int ch, i, j, k;
-
-    for(ch=0; ch<ctx->n_all_channels; ch++) {
-        // compute the exponents as the decoder will see them. The
-        // EXP_REUSE case must be handled carefully : we select the
-        // min of the exponents
-        i = 0;
-        while(i < A52_NUM_BLOCKS) {
-            j = i + 1;
-            while(j < A52_NUM_BLOCKS && blocks[j].exp_strategy[ch]==EXP_REUSE) {
-                exponent_min(blocks[i].exp[ch], blocks[j].exp[ch], ncoefs[ch]);
-                j++;
-            }
-            encode_exp_blk_ch(blocks[i].exp[ch], ncoefs[ch],
-                              blocks[i].exp_strategy[ch]);
-            // copy encoded exponents for reuse case
-            for(k=i+1; k<j; k++) {
-                memcpy(blocks[k].exp[ch], blocks[i].exp[ch], ncoefs[ch]);
-            }
-            i = j;
-        }
-    }
+    int ch;
+for(ch=0; ch<ctx->n_all_channels; ch++) {
+uint8_t *exp[A52_NUM_BLOCKS];
+uint8_t strategy[A52_NUM_BLOCKS];
+int blk;
+for(blk=0; blk<A52_NUM_BLOCKS; blk++) {
+exp[blk] = blocks[blk].exp[ch];
+strategy[blk] = blocks[blk].exp_strategy[ch];
+}
+fold_encode_exponents(exp, strategy, ncoefs[ch]);
+}
 }
 
 /* Extracts the optimal exponent portion of each MDCT

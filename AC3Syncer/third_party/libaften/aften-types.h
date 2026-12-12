@@ -177,7 +177,7 @@ typedef struct {
 
     /**
      * Bandwidth low-pass filter option.
-     * Set to 0 to disable the, 1 to enable it.
+     * Set to 0 to disable the filter, 1 to enable it.
      * This option cannot be enabled with variable bandwidth mode (bwcode=-2)
      * default is 0
      */
@@ -379,7 +379,6 @@ typedef struct {
      *  single-program callers want; set it explicitly to preserve a
      *  source whose two programs differ. */
     int dialnorm2;
-    /** Copyright bit (syncinfo). Default 0. */
     /** Language code present (syncinfo). Inherited by --repair. */
     int langcode;
     /** Language code, 0..255. */
@@ -397,6 +396,7 @@ typedef struct {
     int audprodie2;
     int mixlevel2;
     int roomtyp2;
+    /** Copyright bit (syncinfo). Default 0. */
     int copyrightb;
     /** Original bit stream flag (syncinfo). Default 1. */
     int origbs;

@@ -437,14 +437,10 @@ int i, j;
     for(i=0; i<n; i++) {
         FLOAT acc = 0;
         o->hist[o->pos] = in[i];
-        /* Two straight runs replace the per-tap wrap branch. The
-         * accumulation order (j ascending) is unchanged, so the result
-         * stays bit-exact against the previous kernel. */
-        /* Кольцо пишется в обратную сторону: старейшие сэмплы лежат по
- * возрастающим индексам, поэтому оба прогона — прямые скалярные
- * произведения (авто-векторизация SSE/AVX). Порядок накопления (j по
- * возрастанию) и сами произведения не изменились — результат бит-в-бит
- * идентичен прежнему кернелу. */
+        /* The ring is written backwards so the oldest samples sit at
+ * ascending indices: two straight scalar-product runs (auto-
+ * vectorisable) replace the per-tap wrap branch. Accumulation
+ * order (j ascending) and the products are unchanged. */
 const int head = o->taps - o->pos;
 for(j=0; j<head; j++)
 acc += o->coef[j] * o->hist[o->pos + j];

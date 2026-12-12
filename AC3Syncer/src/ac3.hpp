@@ -23,11 +23,12 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include "cli_tables.h"   // AC3SYNCER_AC3_BITRATE_LIST (C <-> C++)
 
 namespace ac3syncer {
 
 // Синхрослово в начале каждого AC3-фрейма (big-endian).
-inline constexpr uint16_t AC3_SYNCWORD = 0x0B77;
+inline constexpr uint16_t AC3_SYNCWORD = AC3SYNCER_AC3_SYNCWORD;
 
 // Размер AC3-фрейма в сэмплах (всегда одинаков для AC3, кроме E-AC3).
 inline constexpr uint32_t AC3_SAMPLES_PER_FRAME = 1536;
@@ -60,9 +61,10 @@ inline constexpr uint32_t AC3_MAX_CHANNELS = 6;
 // Единственный список CBR-битрейтов ATSC A/52 Table 5.4 (19 значений).
 // Из него выводятся и проверка CLI, и парная таблица frmsizecod в
 // ac3.cpp.
-inline constexpr std::array<std::uint16_t, 19> kAc3Bitrates = {
-    32,  40,  48,  56,  64,  80,  96, 112, 128,
-    160, 192, 224, 256, 320, 384, 448, 512, 576, 640,
+inline constexpr std::array<std::uint16_t, AC3SYNCER_AC3_BITRATE_COUNT> kAc3Bitrates = {
+#define AC3SYNCER_BR_ENTRY(v) v,
+    AC3SYNCER_AC3_BITRATE_LIST(AC3SYNCER_BR_ENTRY)
+#undef AC3SYNCER_BR_ENTRY
 };
 
 // Возвращает true для всех CBR-битрейтов из kAc3Bitrates.
@@ -236,8 +238,8 @@ parse_ac3_metadata(std::span<const uint8_t> data) noexcept;
 has_ac3_sync(std::span<const std::uint8_t> data) noexcept
 {
     return data.size() >= 2
-        && data[0] == std::uint8_t{0x0B}
-        && data[1] == std::uint8_t{0x77};
+        && data[0] == static_cast<std::uint8_t>(AC3_SYNCWORD >> 8)
+&& data[1] == static_cast<std::uint8_t>(AC3_SYNCWORD & 0xFF);
 }
 
 // Ищет первое вхождение синхрослова 0x0B77 в буфере, начиная с позиции

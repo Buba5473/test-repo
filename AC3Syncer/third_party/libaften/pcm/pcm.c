@@ -50,7 +50,7 @@ pcmfile_seek_set(PcmFile *pf, uint64_t dest)
 {
     FILE *fp = pf->io.fp;
     uint64_t offset;
-    uint8_t buf[16384]; /* match BYTEIO_BUFFER_SIZE: fewer copy rounds */
+    uint8_t buf[BYTEIO_BUFFER_SIZE];
 
     if(pf->seekable) {
         if(pcm_fseek(fp, (int64_t)dest, SEEK_SET)) return -1;
@@ -209,7 +209,8 @@ bytes_needed = pf->block_align * num_samples;
 if(num_samples <= 0) return 0;
 
     // allocate temporary buffer for raw input data
-    bps = pf->block_align / pf->channels;if (bps == 3 && (uint64_t)num_samples * 4u * (uint64_t)pf->channels > UINT32_MAX)
+    bps = pf->block_align / pf->channels;
+if (bps == 3 && (uint64_t)num_samples * 4u * (uint64_t)pf->channels > UINT32_MAX)
 return -1;
 buffer_size = (bps != 3) ? bytes_needed : num_samples * sizeof(int32_t) * pf->channels;
     if(buffer_size > pf->read_buffer_size) {

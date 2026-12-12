@@ -130,7 +130,6 @@ void report(const char* name, bool ok) noexcept
 }
 
 // Shared setup for stereo tests (48 kHz / 2.0 / FLT / 1 thread).
-// This 10-line block used to be copy-pasted into every test.
 static void st_setup_ctx(AftenContext& s)
 {
     aften_set_defaults(&s);
@@ -365,8 +364,7 @@ void put16(std::vector<unsigned char>& v, std::uint16_t x)
 }
 
 // Общая часть WAV: fmt-чанк + заголовок data-чанка (без полезного груза).
-// Единая точка для build_test_wav() и check_wav_chunks(): раньше обе
-// собирали эти строки заново.
+// Единая точка для build_test_wav() и check_wav_chunks().
 void put_wav_fmt_data(std::vector<unsigned char>& wav,
                       std::uint32_t rate, std::uint32_t ch,
                       std::uint32_t data_bytes)
@@ -481,7 +479,7 @@ bool check_pcm_api()
     if (ok) ok = pcmfile_seek_set(&pf, pf.data_start) == 0
               && pcmfile_position(&pf) == 0;
 
-    // Отрицательные offset от END/CUR: раньше END всегда давал конец.
+    // Отрицательные offset от END/CUR поддерживаются (fseek-семантика).
 if (ok) ok = pcmfile_seek_samples(&pf, -100, PCM_SEEK_END) == 0
 && pcmfile_position(&pf) == kFrames - 100u;
 if (ok) ok = pcmfile_seek_samples(&pf, -50, PCM_SEEK_CUR) == 0
@@ -500,7 +498,7 @@ bool check_tables()
 {
     for (std::uint8_t f = 0; f < 3; ++f) {
         const std::uint32_t rate = (f == 0) ? 48000u : (f == 1) ? 44100u : 32000u;
-        for (std::uint8_t sz = 0; sz < 38; ++sz) {
+        for (std::uint8_t sz = 0; sz < AC3SYNCER_AC3_FRMSIZECOD_COUNT; ++sz) {
             const auto size = frame_size_from_codes(f, sz);
             if (!size || !is_valid_frame_size(*size)
                 || !is_frame_size_for_rate(rate, *size))
@@ -510,7 +508,7 @@ bool check_tables()
     // Единый источник битрейтов: kAc3Bitrates -> kBitrateKbps (ac3.cpp).
         // Синтетический заголовок на каждый frmsizecod сверяет обе таблицы
         // и парность кодов: расхождение ловится здесь, а не в CLI.
-        if (kAc3Bitrates.size() != 19)
+        if (kAc3Bitrates.size() != AC3SYNCER_AC3_BITRATE_COUNT)
 return false;
 // Cross-layer lock: first-party table vs libaften's a52_bitratetab.
 for (std::size_t i = 0; i < kAc3Bitrates.size(); ++i)
@@ -526,7 +524,7 @@ return false;
 // lists left all 114 sizes unchecked against the encoder.
 bitalloc_init();   // idempotent table construction; fills frmsizetab
 for (std::uint8_t f = 0; f < 3; ++f) {
-for (std::uint8_t sz = 0; sz < 38; ++sz) {
+for (std::uint8_t sz = 0; sz < AC3SYNCER_AC3_FRMSIZECOD_COUNT; ++sz) {
 const auto bytes = frame_size_from_codes(f, sz);
 const unsigned bits = a52_frame_size_bits(sz, f);
 if (!bytes || *bytes * 8u != bits) {
@@ -544,9 +542,10 @@ for (const auto b : kAc3Bitrates)
         if (is_standard_ac3_bitrate(0) || is_standard_ac3_bitrate(100))
             return false;
         for (std::uint8_t f = 0; f < 3; ++f) {
-            for (std::uint8_t sz = 0; sz < 38; ++sz) {
+            for (std::uint8_t sz = 0; sz < AC3SYNCER_AC3_FRMSIZECOD_COUNT; ++sz) {
                 std::array<std::uint8_t, AC3_MIN_HEADER_BYTES> h{};
-                h[0] = 0x0B; h[1] = 0x77;
+                h[0] = static_cast<std::uint8_t>(AC3_SYNCWORD >> 8);
+h[1] = static_cast<std::uint8_t>(AC3_SYNCWORD & 0xFF);
                 h[4] = static_cast<std::uint8_t>((f << 6) | sz);
                 h[5] = static_cast<std::uint8_t>(8u << 3);   // bsid 8, bsmod 0
                 h[6] = static_cast<std::uint8_t>(2u << 5);   // acmod 2, lfeon 0
@@ -1088,7 +1087,11 @@ r = parse({"--selftest=threaded"});
 if (!r || !r->show_selftest || r->selftest_filter != "threaded") return false;
 r = parse({"--selftest"});
 if (!r || !r->show_selftest || !r->selftest_filter.empty()) return false;
-return true;
+r = parse({"--selftest=a", "--selftest"});
+    if (!r || !r->selftest_filter.empty()) return false;
+    r = parse({"--selftest", "--selftest=a"});
+    if (!r || r->selftest_filter != "a") return false;
+    return true;
 }
     // --- WAV helper for encode-wrapper tests ------------------------------
     std::vector<unsigned char> build_test_wav(std::uint32_t rate,
@@ -1281,7 +1284,7 @@ return true;
         std::uint64_t n = 0;
         return ac3_file_all_crc_valid(dst, &n) && n == 501;
     }
-    // --- FIR filter family (taps stub filled) -----------------------------
+    // --- FIR filter family ---------------------------------------------
     bool check_fir()
 {
     // A windowed-sinc FIR sits at -6 dB at fc (not -3 dB), and
@@ -1341,7 +1344,7 @@ struct TestBitWriter {
 void put_syncinfo(TestBitWriter& w, unsigned bsid, unsigned acmod,
 unsigned fscod = 0, unsigned frmsizecod = 20)
 {
-w.put(0x0B77, 16); w.put(0, 16);
+w.put(AC3_SYNCWORD, 16); w.put(0, 16);
 w.put(fscod, 2);   w.put(frmsizecod, 6);
 w.put(bsid, 5);    w.put(0, 3);
 w.put(acmod, 3);
@@ -1618,7 +1621,8 @@ void st_append_frames(std::vector<unsigned char>& v,
 std::vector<unsigned char> st_bare_frame(std::size_t size)
 {
     std::vector<unsigned char> f(size, 0u);
-    f[0] = 0x0B; f[1] = 0x77;          // syncword
+    f[0] = static_cast<unsigned char>(AC3_SYNCWORD >> 8);
+f[1] = static_cast<unsigned char>(AC3_SYNCWORD & 0xFF);          // syncword
     f[4] = 0x14;                       // fscod 0 (48 kHz), frmsizecod 20 -> 768 B
     f[5] = 0x40;                       // bsid 8, bsmod 0
     f[6] = 0x40;                       // acmod 2, dsurmod 0, lfeon 0
@@ -1887,7 +1891,8 @@ bool check_corrupt_tail_frame()
     std::vector<unsigned char> v;
     st_append_frames(v, tpl, 4);
     std::vector<unsigned char> t(60, 0u);
-    t[0] = 0x0B; t[1] = 0x77;   // real syncword ...
+    t[0] = static_cast<unsigned char>(AC3_SYNCWORD >> 8);
+t[1] = static_cast<unsigned char>(AC3_SYNCWORD & 0xFF);   // real syncword ...
     t[4] = 0xC0;                // ... fscod == 3 (reserved) -> header invalid
     t[5] = 0x40; t[6] = 0x40;
     v.insert(v.end(), t.begin(), t.end());
@@ -2389,10 +2394,11 @@ bool check_resync_budget()
     }
     gd.arm(dst);
     std::uint64_t n = 0;
-    // 8 good + 1 silence written; the 2 lost frames consume budget only.
-    const bool ok = r->output_frames == 9u && r->silenced_frames == 1u
+    // 8 good + 3 silence written (bad frame + 2 lost slots reconstructed);
+    // the 2 lost frames still count into the input timeline.
+    const bool ok = r->output_frames == 11u && r->silenced_frames == 3u
         && r->resync_lost_frames == 2u && r->input_frames == 10u
-        && ac3_file_all_crc_valid(dst, &n) && n == 9u;
+        && ac3_file_all_crc_valid(dst, &n) && n == 11u;
     if (!ok)
         diagf("    diag: rbud out=%llu sil=%llu lost=%llu in=%llu crc=%llu\n",
               static_cast<unsigned long long>(r->output_frames),
@@ -2655,6 +2661,76 @@ bool check_sync_fake_crc_reject()
     return ac3_file_all_crc_valid(dst, &n) && n == 4u;
 }
 
+
+// --- truncated final frame with a VALID header: scan and --repair must
+//     classify it as a damaged frame, not as padding --------------------
+bool check_truncated_tail_valid_header()
+{
+    const auto tpl = get_silence_frame(48000, 192, 2, 0, 2, false);
+    if (tpl.size() != 768u) return false;
+    const auto base = st_temp_base("trunc");
+    if (base.empty()) return false;
+    std::filesystem::path src = base; src += "_s.ac3";
+    std::filesystem::path dst = base; dst += "_d.ac3";
+    TempFileGuard gs, gd;
+    std::vector<unsigned char> v;
+    st_append_frames(v, tpl, 4);
+    v.insert(v.end(), tpl.begin(), tpl.begin() + 60);
+    if (!write_bytes_file(src, v)) return false;
+    gs.arm(src);
+    const auto s = probe(src, std::nullopt, true, false);
+    if (!s) return false;
+    if (!s->crc_was_full_scan || s->crc_scan_truncated
+        || s->crc_frames_seen != 5u || s->crc_frames_checked != 4u
+        || s->crc_frames_unverified != 1u || s->crc_trailing_bytes != 0u) {
+        diagf("    diag: trunc scan seen=%llu checked=%llu unver=%llu trail=%llu\n",
+              static_cast<unsigned long long>(s->crc_frames_seen),
+              static_cast<unsigned long long>(s->crc_frames_checked),
+              static_cast<unsigned long long>(s->crc_frames_unverified),
+              static_cast<unsigned long long>(s->crc_trailing_bytes));
+        return false;
+    }
+    ConvertOptions co;
+    co.input = src; co.output = dst;
+    co.from_fps = Rational(25); co.to_fps = Rational(25);
+    co.repair = true;
+    const auto r = convert(co);
+    if (!r) return false;
+    gd.arm(dst);
+    std::uint64_t n = 0;
+    return r->input_frames == 5u && r->output_frames == 5u
+        && r->silenced_frames == 1u
+        && ac3_file_all_crc_valid(dst, &n) && n == 5u;
+}
+
+// --- from == to: byte-exact copy (documented contract) ------------------
+bool check_convert_identity()
+{
+    const auto tpl = get_silence_frame(48000, 192, 2, 0, 2, false);
+    if (tpl.size() != 768u) return false;
+    const auto base = st_temp_base("ident");
+    if (base.empty()) return false;
+    std::filesystem::path src = base; src += "_s.ac3";
+    std::filesystem::path dst = base; dst += "_d.ac3";
+    TempFileGuard gs, gd;
+    std::vector<unsigned char> v;
+    st_append_frames(v, tpl, 8);
+    if (!write_bytes_file(src, v)) return false;
+    gs.arm(src);
+    ConvertOptions co;
+    co.input = src; co.output = dst;
+    co.from_fps = Rational(25); co.to_fps = Rational(25);
+    const auto r = convert(co);
+    if (!r) return false;
+    gd.arm(dst);
+    if (r->input_frames != 8u || r->output_frames != 8u) return false;
+    std::vector<unsigned char> out(v.size());
+    std::ifstream in(dst, std::ios::binary);
+    in.read(reinterpret_cast<char*>(out.data()),
+            static_cast<std::streamsize>(out.size()));
+    return static_cast<std::size_t>(in.gcount()) == out.size() && out == v;
+}
+
 }  // namespace
 bool run_selftest(bool verbose, std::string_view filter)
 {
@@ -2735,6 +2811,8 @@ run("path_util: atomic replace (force)", &check_atomic_replace_force);
     run("silence cache: all 19 A/52 bitrates", &check_silence_all_bitrates);
 run("RAII move ops (guard/AlignedArray)", &check_raii_move_ops);
     run("repair: resync discards consume budget", &check_resync_budget);
+    run("convert: truncated tail with valid header", &check_truncated_tail_valid_header);
+    run("convert: from==to byte-exact identity", &check_convert_identity);
     run("full CRC scan with --frame-size, no header", &check_full_scan_override);
 
     for (const auto& d : g_st_dirs) {

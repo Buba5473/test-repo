@@ -65,7 +65,7 @@ INCLUDES=(
     "-I${ROOT}/third_party/libaften"
     "-I${ROOT}/third_party/libaften/pcm"
 )
-# Общие макросы: единый источник для C и C++ (раньше дублировались).
+# Общие макросы: единый источник для C и C++.
 BASE_COMMON=( -DAFTEN_STATIC -DMAX_NUM_THREADS=32 )
 BASE_CXX=( "${BASE_COMMON[@]}" -std=c++23 -DAC3SYNCER_VERSION='"0"' )
 BASE_C=( "${BASE_COMMON[@]}" -std=c99 -DHAVE_INTTYPES_H )

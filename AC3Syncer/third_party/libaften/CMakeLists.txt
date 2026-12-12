@@ -205,13 +205,15 @@ endif()
 if(NOT MSVC)
 # The typed reads live in pcm/convert.c (float*/double*/int32_t* over a
 # buffer whose effective type was set by memcpy from uint32_t/uint64_t
-# in pcm.c). Both translation units need the flag, not just the
-# byte-order normaliser: with -O3 + LTO the mismatch is a real aliasing
+# in pcm.c). a52enc.c (fmt_convert_from_*) and util.c (channel remap) read the
+# same caller buffer through typed pointers, so they need the flag too: with -O3 + LTO the mismatch is a real aliasing
 # hazard for f32/f64 sources.
 set_source_files_properties(
 "${_aften_dir}/pcm/pcm.c"
 "${_aften_dir}/pcm/convert.c"
-PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing")
+    "${_aften_dir}/a52enc.c"
+    "${_aften_dir}/util.c"
+    PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing")
 endif()
 
 # --- Third-party code: silence warnings ------------------------------------

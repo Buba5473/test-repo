@@ -43,13 +43,22 @@
 
 ```
 third_party/libaften/cli_tables.h
-        ├── src/pcm_format.hpp        → kRawFormats   (CLI AC3Syncer)
-        ├── src/encode.hpp            → kDrcProfiles  (CLI AC3Syncer)
-        └── third_party/libaften/af10.c               (CLI af10)
+        ├── src/pcm_format.hpp              → kRawFormats     (CLI AC3Syncer)
+        ├── src/encode.hpp                  → kDrcProfiles, kMaxSegmentMs
+        ├── src/ac3.hpp                     → kAc3Bitrates, AC3_SYNCWORD
+        ├── third_party/libaften/a52.h      → объявление a52_bitratetab
+        ├── third_party/libaften/a52enc.c   → a52_bitratetab, syncword кадра
+        ├── third_party/libaften/bitalloc.c → границы frmsizetab
+        └── third_party/libaften/af10.c     → raw/DRC-имена, --skip/--limit-ms
 ```
 
 Коды в списках — значения `PcmSampleFormat` / `DynRngProfile`;
 `src/encode.cpp` сверяет их `static_assert`'ами на этапе компиляции.
+Из того же файла выводятся производные константы A/52:
+`AC3SYNCER_AC3_BITRATE_COUNT`, `…_FRMSIZECOD_COUNT` / `…_FRMSIZECOD_MAX`,
+`AC3SYNCER_AC3_SYNCWORD`, `AC3SYNCER_MAX_SEGMENT_MS`. Таблицы размеров
+кадра дополнительно кросс-сверяются `--selftest` через
+`a52_frame_size_bits()`.
 
 ## 🚀 Быстрый старт
 
@@ -62,9 +71,13 @@ cmake --build build --target af10 -j
 
 Результат: `build/af10` (`build/af10.exe` на Windows).
 
-> Цель `af10` — чистый C, но корневой `CMakeLists.txt` объявляет
-> `project(... LANGUAGES C CXX)`, поэтому C++-компилятор всё равно требуется
-> на этапе конфигурации.
+> Цель `af10` — чистый C. С `-DAC3SYNCER_BUILD_MAIN=OFF` корневой CMake
+> включает только язык C, и C++-компилятор не требуется вовсе.
+
+```bash
+cmake -S . -B b10 -DAC3SYNCER_BUILD_MAIN=OFF -DAC3SYNCER_BUILD_AF10=ON
+cmake --build b10 --target af10 -j
+```
 
 ### Сборка в MSYS2 UCRT64 (статическая поставка)
 
@@ -405,6 +418,7 @@ int main(void)
 | Опция | По умолчанию | Эффект |
 |---|---|---|
 | `AC3SYNCER_BUILD_AF10` | `OFF` | Собирает цель `af10` |
+| `AC3SYNCER_BUILD_MAIN` | `ON` | C++-фронтенд AC3Syncer; `OFF` = только af10, язык CXX не включается |
 | `AC3SYNCER_DOUBLE` | `OFF` | `FLOAT = double`; **меняет layout структур**, SIMD-кернелы отключаются |
 | `AC3SYNCER_ENABLE_LTO` | `ON` | LTO для библиотеки и целей |
 | `AC3SYNCER_WARNINGS_AS_ERRORS` | `OFF` | `-Werror` / `/WX` (для CI) |
@@ -641,17 +655,22 @@ AC3Syncer --info --repair out.ac3     # полный CRC-скан всего ф�
 Он помечает код, который реализован и покрыт тестами, но не выбирается ни
 одним внутренним пресетом. Живой, задействованный код маркеров не несёт.
 
+Места указываются файлом, а не номером строки: точные позиции
+находятся командой `grep -rn 'AC3SYNCER-API-RESERVE:' third_party/libaften`
+(девять совпадений). Номера строк намеренно не приводятся — они
+устаревают при любой правке.
+
 | Место | Резерв | Условие активации |
 |---|---|---|
-| `coupling.h:21` | Полный channel coupling | Появление bit-exact harness против референсного декодера |
-| `coupling.h:38` | `A52_CPL_MAX_BANDS` | Реализация coupling-раскладки полос |
-| `a52.h:98` | `cplfleak` / `cplsleak` | Читаются только coupling-веткой |
-| `bitalloc.c:329` | Возбуждение coupling-канала | `bndstrt != 0` (сейчас всегда 0) |
-| `bitalloc.c:349` | Delta bit allocation | `deltnseg > 0` и ненулевые указатели |
-| `filter.h:32` | `BANDPASS`, `ALLPASS` | Пресет, выбирающий эти типы |
-| `aften-types.h:117` | `ssse3`, `fma` | Кернел + доказанная bit-exactness |
-| `threading.h:228` | `windows_event_reset()` | Переход на manual-reset события |
-| `threading.h:286` | `thread_create` при `NO_THREADS` | Снятие clamp'а `n_threads = 1` |
+| `coupling.h` | Полный channel coupling | Появление bit-exact harness против референсного декодера |
+| `coupling.h` | `A52_CPL_MAX_BANDS` | Реализация coupling-раскладки полос |
+| `a52.h` | `cplfleak` / `cplsleak` | Читаются только coupling-веткой |
+| `bitalloc.c` | Возбуждение coupling-канала | `bndstrt != 0` (сейчас всегда 0) |
+| `bitalloc.c` | Delta bit allocation | `deltnseg > 0` и ненулевые указатели |
+| `filter.h` | `BANDPASS`, `ALLPASS` | Пресет, выбирающий эти типы |
+| `aften-types.h` | `ssse3`, `fma` | Кернел + доказанная bit-exactness |
+| `threading.h` | `windows_event_reset()` | Переход на manual-reset события |
+| `threading.h` | `thread_create` при `NO_THREADS` | Снятие clamp'а `n_threads = 1` |
 
 Задействовано и маркеров **не несёт**: `str_predef[0]` (`--expstr-best`),
 `FILTER_ID_FIR` + `taps` (`--bw-filter-fir`), `FILTER_ID_ONEPOLE`
@@ -711,9 +730,13 @@ It is the reference front-end proving the fork is self-contained and
 relinkable (LGPL §6). The full-featured pipeline (UTF-8 paths, atomic replace,
 i18n, encode+convert combo) lives in `AC3Syncer --encode`.
 
-Note: the `af10` target is pure C, but the root `CMakeLists.txt` declares
-`project(... LANGUAGES C CXX)`, so a C++ compiler is still required at
-configure time.
+Note: the `af10` target is pure C; with `-DAC3SYNCER_BUILD_MAIN=OFF` the
+root CMake enables only C and no C++ compiler is required.
+
+```bash
+cmake -S . -B build-c -DAC3SYNCER_BUILD_MAIN=OFF -DAC3SYNCER_BUILD_AF10=ON
+cmake --build build-c --target af10 -j
+```
 
 ## Usage
 

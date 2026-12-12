@@ -180,6 +180,11 @@ if [[ "$BUILD_AF10" == "yes" ]]; then
     AF10_CMAKE="ON"
 fi
 
+MAIN_CMAKE="ON"
+if [[ "$AF10_ONLY" == "yes" ]]; then
+    MAIN_CMAKE="OFF"
+fi
+
 log "Конфигурация CMake: тип=${BUILD_TYPE}, arch=${ARCH}, LTO=${ENABLE_LTO}, af10=${AF10_CMAKE}"
 cmake -S . -B "$BUILD_DIR" \
     -G Ninja \
@@ -189,6 +194,7 @@ cmake -S . -B "$BUILD_DIR" \
     -DAC3SYNCER_WARNINGS_AS_ERRORS=OFF \
     -DAC3SYNCER_ENABLE_LTO="$ENABLE_LTO" \
     -DAC3SYNCER_BUILD_AF10="$AF10_CMAKE" \
+    -DAC3SYNCER_BUILD_MAIN="$MAIN_CMAKE" \
     -DCMAKE_CXX_FLAGS="$OPT_FLAGS" \
     -DCMAKE_C_FLAGS="$OPT_FLAGS" \
     -DCMAKE_EXE_LINKER_FLAGS="$LINK_FLAGS"

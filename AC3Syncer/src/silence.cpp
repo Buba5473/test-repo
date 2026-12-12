@@ -57,9 +57,8 @@ bool     valid = false;
 
 // LRU вместо единственного слота: в VBR-потоке битрейт меняется
 // покадрово, и один слот перезапускал бы энкодер на каждый битый фрейм.
-// Слотов ровно по числу стандартных битрейтов A/52: VBR-поток
-// меняет битрейт покадрово, и 4 слота перезапускали бы энкодер
-// на каждый битый кадр. Ключ кэша выводится из kAc3Bitrates.
+// Слотов ровно по числу стандартных битрейтов A/52 (kAc3Bitrates),
+// чтобы весь рабочий набор помещался в кэш.
 inline constexpr std::size_t kCacheSlots = kAc3Bitrates.size();
 // CLI-only: single caller thread. TLS keeps the span lifetime contract simple
 // and contention-free; a shared cache would require shared_ptr/copy-out API.

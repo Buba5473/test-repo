@@ -66,7 +66,8 @@ typedef struct A52GlobalThreadSync
      * ordering wait bail out so workers reach the ABORT check. */
     volatile int shutdown;
     /* Set once the global sync primitives are ready;
-     * guards the OOM teardown in aften_encode_close(). */int ts_global_ready;
+     * guards the OOM teardown in aften_encode_close(). */
+int ts_global_ready;
 int drain_done;
     MUTEX samples_mutex;
 } A52GlobalThreadSync;
@@ -156,7 +157,8 @@ typedef struct A52GlobalThreadSync
     int current_thread_num;
     int threads_to_abort;
     volatile int samples_thread_num;
-    volatile int shutdown;int ts_global_ready;
+    volatile int shutdown;
+int ts_global_ready;
 int drain_done;
     CS samples_cs;
 } A52GlobalThreadSync;

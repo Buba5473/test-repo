@@ -360,6 +360,7 @@ Exit codes:
 "warning: could not remove temporary file '{}': {}",
 "--frame-size cannot be combined with --encode",
 "  frame {}: truncated body ({} of {} bytes), replaced with silence",
+"hint: run --info --repair for a full-file CRC and VBR scan",
 };
 
 // ---------------------------------------------------------------------------
@@ -681,6 +682,7 @@ constexpr std::string_view kRuData[] = {
 "предупреждение: не удалось удалить временный файл '{}': {}",
 "--frame-size нельзя использовать вместе с --encode",
 "  фрейм {}: усечённое тело ({} из {} байт), заменён тишиной",
+"подсказка: --info --repair выполнит полную CRC-проверку и VBR-скан всего файла",
 };
 
 // std::to_array выводит размер из инициализатора, поэтому пропущенная
@@ -789,6 +791,9 @@ extract_cli_tokens(std::string_view s)
     return out;
 }
 
+// Validation-only scanner: returns full format specs and may allocate.
+// count_format_placeholders() (i18n.hpp) is the noexcept, allocation-
+// free hot-path arity check; the two intentionally differ in contract.
 [[nodiscard]] std::vector<std::string>
 extract_format_specs(std::string_view s)
 {

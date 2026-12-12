@@ -103,6 +103,8 @@ s.bitrate_kbps));
     }
     if (s.crc_trailing_bytes != 0)
         std::println("{}", trf(Msg::InfoTrailingBytes, s.crc_trailing_bytes));
+if (!s.crc_was_full_scan)
+std::println("{}", tr(Msg::InfoScanHint));
 }
 
 void print_result(const ac3syncer::ConvertStats& s) {

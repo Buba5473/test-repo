@@ -238,6 +238,7 @@ ResultEncodeStream,
 WarnTempLeft,
 CliFrameSizeNotForEncode,
 VerbTruncatedFrame,
+InfoScanHint,
 _Count
 
 };

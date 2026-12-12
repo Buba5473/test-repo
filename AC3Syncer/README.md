@@ -93,6 +93,7 @@ cmake --build build -j
 | `AC3SYNCER_ENABLE_LTO` | `ON` | Включить LTO (единое правило для AC3Syncer и libaften) |
 | `AC3SYNCER_DOUBLE` | `OFF` | libaften: `FLOAT` = double (меняет layout структур; SIMD-кернелы float-only) |
 | `AC3SYNCER_BUILD_AF10` | `OFF` | Собрать `af10` — standalone AC-3 энкодер на форке libaften (только C, без модулей AC3Syncer) |
+| `AC3SYNCER_BUILD_MAIN` | `ON` | C++-фронтенд AC3Syncer; `OFF` = только af10 (C++-компилятор не нужен) |
 | `CMAKE_BUILD_TYPE` | `Release` | Тип сборки |
 
 Пример жёсткой сборки для CI:
@@ -261,7 +262,7 @@ Bitrate:      448 kbps
 Channels:     6
 Bitstream:    bsid 8, bsmod 0, acmod 7, LFE 1
 Dialnorm:     31
-DRC:          absent (first frame) (first frame) (first frame) (first frame)
+DRC:          absent (first frame)
 Duration:     1339.104 s
     CRC:          valid
 ```
@@ -414,9 +415,7 @@ CRC не восстанавливают непрерывность overlap-add. 
 - **`--from == --to`.** При совпадении частот кадров
 выходной файл становится побайтовой копией входа; в stderr
 выводится соответствующее предупреждение.
-- **`--repair` и временная шкала.** Пропущенные фреймы (без шаблона
-тишины) потребляют бюджет аккумулятора, поэтому расписание
-дублей/пропусков остаётся привязанным к входной длительности.
+- **`--repair` и временная шкала.** Кадры, потерянные при ресинхронизации, заменяются тишиной при наличии шаблона (длительность сохраняется); без шаблона они потребляют бюджет аккумулятора, и расписание дублей/пропусков остаётся привязанным к входной длительности.
 - **`--limit-ms` и padding.** Лимит считается в сэмплах точно, но
 неполный последний AC-3 фрейм дополняется нулями до 1536 сэмплов;
 выход может превышать лимит менее чем на 32 мс.
@@ -534,8 +533,10 @@ Foundation), распространяемый под **BSD-3-Clause**. Полн�
 
 - `exponent_select()` ставит SSE2-кернел только после побитовой сверки
   с портативным (`exponent_extract_matches_reference`) — как MDCT.
-- `kAc3Bitrates` — единственный список битрейтов; парная таблица
-  `kBitrateKbps` выводится из него, `--selftest` сверяет все 38 кодов.
+- Список битрейтов A/52 живёт в `cli_tables.h` (`AC3SYNCER_AC3_BITRATE_LIST`):
+  из него выводятся `kAc3Bitrates`, `a52_bitratetab`, парная таблица
+  `kBitrateKbps` и производные `…_BITRATE_COUNT` / `…_FRMSIZECOD_COUNT`;
+  `--selftest` сверяет все 38 кодов и 114 размеров кадра.
 - `--dialnorm2` / `--copyright` / `--origbs` / `--bsid` выставлены из CLI.
 **Оптимизации:**
 - Шаблоны тишины генерируются из установившегося участка потока (2 кадра
@@ -692,6 +693,7 @@ Windows).
 | `AC3SYNCER_ENABLE_LTO` | `ON` | Enable LTO (same rule for AC3Syncer and libaften) |
 | `AC3SYNCER_DOUBLE` | `OFF` | libaften: `FLOAT` = double (changes struct layout; SIMD kernels are float-only) |
 | `AC3SYNCER_BUILD_AF10` | `OFF` | Build `af10` — standalone AC-3 encoder on the libaften fork (pure C, no AC3Syncer modules) |
+| `AC3SYNCER_BUILD_MAIN` | `ON` | C++ AC3Syncer front-end; `OFF` = af10-only (no C++ compiler needed) |
 | `CMAKE_BUILD_TYPE` | `Release` | Build type |
 
 Strict CI build:
@@ -858,7 +860,7 @@ Bitrate:      448 kbps
 Channels:     6
 Bitstream:    bsid 8, bsmod 0, acmod 7, LFE 1
 Dialnorm:     31
-DRC:          absent (first frame) (first frame) (first frame) (first frame)
+DRC:          absent (first frame)
 Duration:     1339.104 s
     CRC:          valid
 ```
@@ -1006,9 +1008,7 @@ unacceptable, a full re-encoding time-stretch is required
 - **`--from == --to`.** When framerates match, the output file becomes a
 byte-for-byte copy of the input; a corresponding warning is printed on
 stderr.
-- **`--repair` timeline.** Skipped frames (no silence template) still
-consume accumulator budget, so the duplicate/drop schedule stays aligned
-to the input duration.
+- **`--repair` timeline.** Frames lost on re-sync are reconstructed as silence when a template exists (duration preserved); without a template they consume accumulator budget, so the duplicate/drop schedule stays aligned to the input duration.
 - **`--limit-ms` padding.** The limit is sample-exact, but a partial final
 AC-3 frame is zero-padded to 1536 samples; output may exceed the limit by
 less than 32 ms.

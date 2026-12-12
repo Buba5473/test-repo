@@ -114,12 +114,12 @@ crc = t[7][i0] ^ t[6][i1] ^ t[5][data[i+2]] ^ t[4][data[i+3]]
 // поэтому вычисляется ровно один раз при первом обращении.
 [[nodiscard]] std::uint32_t
 crc1_inv_for(std::uint8_t fscod, std::uint8_t frmsizecod) noexcept {
-    static const std::array<std::uint32_t, 3 * 38> cache = [] {
-        std::array<std::uint32_t, 3 * 38> c{};
+    static const std::array<std::uint32_t, 3 * AC3SYNCER_AC3_FRMSIZECOD_COUNT> cache = [] {
+        std::array<std::uint32_t, 3 * AC3SYNCER_AC3_FRMSIZECOD_COUNT> c{};
         for (std::uint8_t f = 0; f < 3; ++f) {
-            for (std::uint8_t sz = 0; sz < 38; ++sz) {
+            for (std::uint8_t sz = 0; sz < AC3SYNCER_AC3_FRMSIZECOD_COUNT; ++sz) {
                 const std::uint16_t w = crc1_size_words(f, sz);
-                c[static_cast<std::size_t>(f) * 38 + sz] = w
+                c[static_cast<std::size_t>(f) * AC3SYNCER_AC3_FRMSIZECOD_COUNT + sz] = w
                     ? pow_poly(CRC16_POLY >> 1,
                                16u * static_cast<std::uint32_t>(w) - 16u,
                                CRC16_POLY)
@@ -128,7 +128,7 @@ crc1_inv_for(std::uint8_t fscod, std::uint8_t frmsizecod) noexcept {
         }
         return c;
     }();
-    return cache[static_cast<std::size_t>(fscod) * 38 + frmsizecod];
+    return cache[static_cast<std::size_t>(fscod) * AC3SYNCER_AC3_FRMSIZECOD_COUNT + frmsizecod];
 }
 
 struct FrameCrcs {
@@ -140,7 +140,7 @@ struct FrameCrcs {
 calculate_frame_crcs(std::span<const std::uint8_t> frame,
                      std::uint8_t fscod,
                      std::uint8_t frmsizecod) noexcept {
-    if (fscod > 2 || frmsizecod > 37) return std::nullopt;
+    if (fscod > 2 || frmsizecod > AC3SYNCER_AC3_FRMSIZECOD_MAX) return std::nullopt;
         // Границы CRC1/CRC2 выводятся из frmsizecod. Если фактическая длина
         // буфера не совпадает с табличной, вычисление бессмысленно.
         const auto expected = frame_size_from_codes(fscod, frmsizecod);
@@ -169,8 +169,7 @@ std::optional<bool>
 verify_frame_crc(std::span<const std::uint8_t> frame) noexcept {
     // Единый источник истины по заголовку: parse_ac3_header() отсекает
     // зарезервированные fscod/frmsizecod и bsid > 8 (DolbyNet/E-AC-3),
-    // где границы CRC1/CRC2 определяются иначе. Дублирующий разбор
-    // байта 4 удалён; проверка длины буфера живёт в calculate_frame_crcs().
+    // где границы CRC1/CRC2 определяются иначе. Проверка длины буфера живёт в calculate_frame_crcs().
     const auto h = parse_ac3_header(frame);
     if (!h)
         return std::nullopt;
