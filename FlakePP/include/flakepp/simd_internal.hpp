@@ -1,0 +1,85 @@
+// Flake++ — simd_internal.hpp
+// Internal helpers shared by the per-ISA SIMD implementations.
+// NOT part of the public API — included only from src/simd/*.cpp.
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include "flakepp/simd.hpp"
+#include "flakepp/core.hpp"
+
+#include <algorithm>
+#include <span>
+
+namespace flakepp::simd::detail {
+
+// Check whether 32-bit accumulation in the SIMD residual path would
+// overflow. If true, callers must use compute_residual_scalar_fallback().
+[[nodiscard]] inline bool needs_scalar_fallback(
+    std::span<const i32> samples,
+    std::span<const i32> coeffs,
+    int order) noexcept {
+    if (order <= 0) return false;
+    // Tighter bound: use the actual sum of |coeffs| rather than
+    // max|coeff| * order. For typical 16-bit audio with Q15
+    // coefficients whose real values sum to ~1.0, sum|coeffs| is
+    // about 2^shift, so sum|coeffs| * max_s stays within i32 and the
+    // SIMD path runs. The previous formula fired for virtually every
+    // 16-bit block, effectively disabling SIMD on real-world audio.
+    i64 abs_c_sum = 0;
+    for (i32 c : coeffs) {
+        const i64 a = (c < 0) ? -static_cast<i64>(c) : static_cast<i64>(c);
+        abs_c_sum += a;
+    }
+    i64 max_s = 0;
+    for (i32 s : samples) {
+        const i64 a = (s < 0) ? -static_cast<i64>(s) : static_cast<i64>(s);
+        if (a > max_s) max_s = a;
+    }
+    constexpr i64 kI32Max = 0x7FFFFFFFll;
+    return abs_c_sum * max_s > kI32Max;
+}
+
+// Scalar 64-bit fallback for compute_residual when SIMD would overflow.
+inline void compute_residual_scalar_fallback(
+    std::span<const i32> samples,
+    std::span<const i32> coeffs,
+    int shift,
+    std::span<i32> residual) {
+    // Delegate to the canonical scalar kernel: single source of truth
+    // for the 64-bit accumulation loop.
+    ::flakepp::simd::scalar::compute_residual(samples, coeffs,
+                                               shift, residual);
+}
+
+
+// Shared tail loop for compute_residual. The four per-ISA implementations
+// end their vector loop early and fall through to a scalar remainder of
+// 0..N samples. Centralised here to avoid four verbatim copies of the
+// same 64-bit accumulation code.
+inline void compute_residual_tail(
+    std::span<const i32> samples,
+    std::span<const i32> coeffs,
+    int shift,
+    std::span<i32> residual,
+    std::size_t start) {
+    const int order = static_cast<int>(coeffs.size());
+    const std::size_t n = std::min(samples.size(), residual.size());
+    for (std::size_t i = start; i < n; ++i) {
+        i64 sum = 0;
+        for (int j = 0; j < order; ++j) {
+            sum += static_cast<i64>(coeffs[static_cast<std::size_t>(j)]) *
+                   static_cast<i64>(
+                       samples[i - static_cast<std::size_t>(j) - 1]);
+        }
+        // Left shift of a negative i64 is UB; multiply instead.
+        const i64 pred = (shift > 0)
+            ? (sum >> shift)
+            : (shift < 0)
+                ? (sum * (i64{1} << static_cast<unsigned>(-shift)))
+                : sum;
+        residual[i] = static_cast<i32>(
+            static_cast<i64>(samples[i]) - pred);
+    }
+}
+
+} // namespace flakepp::simd::detail
