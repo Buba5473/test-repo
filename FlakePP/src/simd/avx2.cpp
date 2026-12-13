@@ -1,0 +1,72 @@
+// Flake++ — avx2.cpp
+// AVX2-векторизованные версии примитивов.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Файл компилируется с -mavx2 -mfma -mbmi -mbmi2 (см. SimdDispatch.cmake).
+
+#include "flakepp/simd.hpp"
+#include "flakepp/core.hpp"
+#include "flakepp/simd_internal.hpp"
+
+#include <algorithm>
+#include <immintrin.h>
+
+namespace flakepp::simd::detail {
+
+// ---------------------------------------------------------------------------
+// compute_residual_avx2
+// ---------------------------------------------------------------------------
+//
+// Векторизация по выходным позициям: 8 выходов за итерацию.
+// Семантика идентична scalar::compute_residual — 32-битное накопление
+// с теми же оговорками (см. sse41.cpp).
+void compute_residual_avx2(std::span<const i32> samples,
+                            std::span<const i32> coeffs,
+                            int shift,
+                            std::span<i32> residual) {
+    const int order = static_cast<int>(coeffs.size());
+    const std::size_t n = std::min(samples.size(), residual.size());
+
+    // Проверка безопасности 32-битного накопления:
+    //   sum_j |coeffs[j]| * |samples[i-j-1]| <= order * max|coeff| * max|sample|.
+    // Если эта оценка превышает INT32_MAX/2, используем скалярный путь.
+    // Это защищает от переполнения при 24-битном аудио и больших коэф.
+    if (shift < 0 ||
+        needs_scalar_fallback(samples, coeffs, order)) {
+        compute_residual_scalar_fallback(samples, coeffs, shift, residual);
+        return;
+    }
+    const std::size_t warmup = std::min<std::size_t>(
+        static_cast<std::size_t>(std::max(order, 0)), n);
+
+    for (std::size_t i = 0; i < warmup; ++i) residual[i] = 0;
+
+    const __m128i shift_v = _mm_cvtsi32_si128(shift);
+
+    std::size_t i = warmup;
+    for (; i + 8 <= n; i += 8) {
+        __m256i acc = _mm256_setzero_si256();
+
+        for (int j = 0; j < order; ++j) {
+            const __m256i c = _mm256_set1_epi32(coeffs[static_cast<std::size_t>(j)]);
+            const __m256i s = _mm256_loadu_si256(
+                reinterpret_cast<const __m256i*>(
+                    samples.data() + i - static_cast<std::size_t>(j) - 1));
+            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(c, s));
+        }
+
+        if (shift > 0) {
+            acc = _mm256_sra_epi32(acc, shift_v);
+        }
+
+        const __m256i orig = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(samples.data() + i));
+        const __m256i res = _mm256_sub_epi32(orig, acc);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(residual.data() + i), res);
+    }
+
+    ::flakepp::simd::detail::compute_residual_tail(
+        samples, coeffs, shift, residual, i);
+}
+
+} // namespace flakepp::simd::detail
