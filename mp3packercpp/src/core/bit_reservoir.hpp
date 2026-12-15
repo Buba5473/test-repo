@@ -131,7 +131,8 @@ struct BitCount {
     [[nodiscard]] constexpr BitCount operator+(BitCount o) const noexcept {
         return BitCount{value + o.value};
     }
-    [[nodiscard]] constexpr BitCount operator-(BitCount o) const noexcept {
+    [[nodiscard]] MP3PACKER_API_EXTENSION constexpr BitCount
+        operator-(BitCount o) const noexcept {
         return BitCount{value - o.value};
     }
     constexpr BitCount& operator+=(BitCount o) noexcept {
@@ -237,6 +238,10 @@ std::uint16_t max_main_data_begin{511};
     ///   < 0 — flush up to this many bytes now
     ///         (add padding, favour -r);
     ///     0 — no preference (solver decides).
+    /// Consumed under every non-flush policy. NOTE: when
+    /// maximize_carryover is set the base already equals the full surplus,
+    /// so a positive hint is neutral by construction — it only biases
+    /// non-maximizing configurations (external ReservoirConfig users).
     std::int16_t reservoir_hint{0};
 
     /// Returns the surplus bits in this frame's slot
@@ -381,8 +386,10 @@ make_reservoir_config(PlacementPolicy p) noexcept
     ReservoirConfig rc;
     switch (p) {
         case PlacementPolicy::Balanced:
-            // Balanced: reservoir accumulates naturally (same path
-            // as PushForward, without surplus hints).
+            // Balanced and PushForward share the maximizing path. PushForward
+            // additionally emits surplus hints, which are neutral while
+            // maximize_carryover is set; its observable CLI effect is gating
+            // --fill-reservoir. Both therefore yield identical bytes.
             rc.maximize_carryover     = true;
             rc.prefer_immediate_flush = false;
             break;
@@ -451,6 +458,9 @@ struct ReservoirStats {
     BitCount     peak_reservoir_bits{0};
     BitCount     total_borrowed_bits{0};
     std::chrono::microseconds solve_time{0};
+    /// Diagnostic prefix-sum allocations that failed. The solver result
+    /// stays valid: forward_pass() never reads those buffers.
+    std::size_t prefix_sum_failures{0};
     // fill_reservoir diagnostics now live on OptimizeStats
     // (frames_fill_reservoir_enlarged) — the solver no longer
     // participates in that transform.
@@ -487,11 +497,8 @@ struct ReservoirStats {
 // ============================================================================
 //  Canonical reservoir pre-flight walk — SINGLE SOURCE OF TRUTH
 // ---------------------------------------------------------------------------
-//  BitReservoirSolver::can_satisfy() and optimizer.hpp's
-//  detail::find_reservoir_failure() used to carry two independent copies of
-//  this accounting, with a comment asking maintainers to keep them in sync.
-//  They now share one walk, so the diagnostic numbers can never drift from
-//  what the pre-check actually computed.
+//  can_satisfy() and detail::find_reservoir_failure() share this single
+//  walk, so diagnostics cannot drift from what the pre-check computed.
 //
 //  Necessary condition only: policy-specific padding decisions are made by
 //  forward_pass(). solve() remains the authoritative entry point.
@@ -541,7 +548,7 @@ reservoir_step(const FrameInput& f, const FrameInput* next,
             : ((s.cap >= s.need) ? pool
                : ((pool >= s.borrow) ? (pool - s.borrow) : 0u));
         carry = reservoir_clamp(base, soft, next);
-        if (!maximize && f.reservoir_hint != 0) {
+        if (f.reservoir_hint != 0) {
             const u32 pad_avail = (s.cap >= s.need) ? (s.cap - s.need) : 0u;
             if (f.reservoir_hint > 0) {
                 const u32 want = static_cast<u32>(f.reservoir_hint) * 8u;
@@ -556,6 +563,12 @@ reservoir_step(const FrameInput& f, const FrameInput* next,
             }
             carry = reservoir_clamp(carry, soft, next);
         }
+        // Invariant: padding is computed as cap + mdb - need - carry in
+        // unsigned arithmetic, so the carry must never exceed the frame's
+        // true surplus. A positive hint on top of an already-maximal base
+        // would otherwise wrap s.padding around UINT32_MAX.
+        const u32 surplus_cap = s.cap + s.mdb - s.need;
+        if (carry > surplus_cap) carry = surplus_cap;
         if (f.forces_flush) carry = 0;
     }
     s.carry   = carry;
@@ -713,6 +726,12 @@ public:
     [[nodiscard]] PrefixSumsView last_prefix_sums() const noexcept {
         return PrefixSumsView{prefix_surplus_, prefix_need_};
     }
+    /// False when the last compute_prefix_sums() was skipped (window above
+    /// kMaxWindowFrames) or its buffers could not be allocated. Diagnostics
+    /// degrade; solve() results are unaffected.
+    [[nodiscard]] bool prefix_sums_available() const noexcept {
+        return prefix_sums_ok_;
+    }
     /// API extension (external use only): reconfigure between solves.
     void set_config(ReservoirConfig cfg) noexcept {
         cfg_ = cfg;
@@ -772,6 +791,7 @@ private:
     // They are sized once and grown as needed; see compute_prefix_sums().
     std::vector<std::uint32_t> prefix_surplus_;
     std::vector<std::uint32_t> prefix_need_;
+    bool prefix_sums_ok_{true};
 };
 
 

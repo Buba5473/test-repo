@@ -526,8 +526,8 @@ public:
     //    * Fast bitrate probing for `--dry-run`.
     //    * Validating input before allocating buffers.
     //
-    [[nodiscard]] static std::expected<FrameHeader, ParseError>
-    probe_first_frame(ByteView data) noexcept;
+    [[nodiscard]] MP3PACKER_API_EXTENSION static std::expected<FrameHeader, ParseError>
+        probe_first_frame(ByteView data) noexcept;
 
     // -------------------------------------------------------------------
     //  Sync scanning
@@ -612,9 +612,8 @@ parse_vbri_header(std::span<const u8> raw_main_data) noexcept;
 // ---------------------------------------------------------------------------
 //  Scalefactor transmission layout — ONE traversal
 // ---------------------------------------------------------------------------
-//  Bit counting and value decoding used to walk the band/window/
-//  scfsi structure with two independent loops; any drift shifted
-//  the whole Huffman decode. Both now read one ordered layout.
+//  Bit counting and value decoding read ONE ordered layout, so they
+//  cannot drift and shift the Huffman decode.
 namespace detail {
 struct ScalefactorLayout {
     std::array<u8, 40> len{};   ///< bits per TRANSMITTED scalefactor

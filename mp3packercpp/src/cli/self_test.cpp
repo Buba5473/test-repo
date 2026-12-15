@@ -932,7 +932,19 @@ Check check_region_api_parity()
     if (!parsed.has_value()) return fail_check(kName, "parse failed");
     const auto& df = parsed->frames[0];
     const auto& gc = df.side_info.gr_ch[0][0];
-    const auto regs = compute_big_values_regions(
+        // Корпусный кадр обязан быть самосогласованным: если bv-декод съел
+        // не все записанные биты, count1-бюджет получит мусор и крахнет не
+        // тест, а парсер. Поймаем расхождение здесь, как fail_check.
+        {
+            const auto bv = df.big_values_view(0, 0);
+            if (bv.size() != s.big_values) {
+                return fail_check(kName, "corpus bv size mismatch");
+            }
+            if (gc.part2_3_length == 0 || gc.part2_3_length > 4095) {
+                return fail_check(kName, "corpus part2_3 out of range");
+            }
+        }
+        const auto regs = compute_big_values_regions(
         gc.big_values, gc.window_switching != 0, gc.block_type,
         gc.table_select, gc.table_select_b, gc.table_select_c,
         gc.region0_count, gc.region1_count, df.header.sample_rate_hz());

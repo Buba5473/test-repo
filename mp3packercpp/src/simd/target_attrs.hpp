@@ -54,25 +54,25 @@
 //  ISA forwarders (kernels compiled in)
 // ---------------------------------------------------------------------------
 #if MP3PACKER_HAS_TARGET_ATTR
-#  define MP3PACKER_DEFINE_HUFFMAN_ISA_FORWARDERS(UPPER, lower)                 \
-    MP3PACKER_TARGET_##UPPER                                                  \
-    std::expected<std::size_t, core::HuffmanError>                            \
-    huffman_decode_big_values_##lower(                                        \
-        core::BitReader& reader,                                              \
-        std::uint8_t table_index,                                             \
-        std::size_t num_pairs,                                                \
-        std::span<core::QuantPair> out) noexcept {                            \
-        return core::decode_big_values_batched(                               \
-            reader, table_index, num_pairs, out);                             \
-    }                                                                         \
-    MP3PACKER_TARGET_##UPPER                                                  \
-    std::expected<std::size_t, core::HuffmanError>                            \
-    huffman_encode_big_values_##lower(                                        \
-        core::BitWriter& writer,                                              \
-        std::uint8_t table_index,                                             \
-        std::span<const core::QuantPair> pairs) noexcept {                    \
-        return core::encode_big_values_batched(                               \
-            writer, table_index, pairs);                                      \
+#  define MP3PACKER_DEFINE_HUFFMAN_ISA_FORWARDERS(UPPER, lower)           \
+    MP3PACKER_SIMD_SEAM MP3PACKER_TARGET_##UPPER                          \
+    std::expected<std::size_t, core::HuffmanError>                        \
+    huffman_decode_big_values_##lower(                                    \
+        core::BitReader& reader,                                          \
+        std::uint8_t table_index,                                         \
+        std::size_t num_pairs,                                            \
+        std::span<core::QuantPair> out) noexcept {                        \
+        return core::decode_big_values_batched(                           \
+            reader, table_index, num_pairs, out);                         \
+    }                                                                     \
+    MP3PACKER_SIMD_SEAM MP3PACKER_TARGET_##UPPER                          \
+    std::expected<std::size_t, core::HuffmanError>                        \
+    huffman_encode_big_values_##lower(                                    \
+        core::BitWriter& writer,                                          \
+        std::uint8_t table_index,                                         \
+        std::span<const core::QuantPair> pairs) noexcept {                \
+        return core::encode_big_values_batched(                           \
+            writer, table_index, pairs);                                  \
     }
 #endif
 

@@ -189,7 +189,7 @@ struct BitrateAnalysis {
     /// true if ANY source frame carries a CRC.
     bool has_crc{false};
 
-    // Dominant-bitrate statistics, used to distinguish ABR from
+    // Dominant-bitrate statistics, which distinguish ABR from
     // true VBR. ABR encoders (e.g. LAME --abr) target an average
     // bitrate and deviate by only one or two steps; VBR encoders
     // spread the frames across a much wider range.
@@ -221,8 +221,7 @@ struct VbrToCbrConfig {
     enum class TargetMode : u8 {
         /// Use `explicit_target_kbps` exactly; every frame must fit.
         Explicit          = 0,
-        /// Match the source's maximum bitrate.
-        /// API extension: not reachable from the CLI.
+        /// Match the source's maximum bitrate. CLI: `--cbr max`.
         MatchMaximum      = 1,
         /// Smallest sufficient index at or above the dominant
         /// bitrate. Preserves the encoder's dominant rate while
@@ -268,6 +267,8 @@ struct CbrToVbrConfig {
     /// room inside the first audio frame. Kept for external callers
     /// that overwrite the first frame themselves.
     MP3PACKER_API_EXTENSION bool write_xing_header{true};
+    /// Keep the source bitrate indices instead of lowering each frame to
+    /// its minimum slot. CLI: `--vbr-keep-bitrate`.
     bool keep_original_bitrate{false};
 
     /// Data placement policy (-r / -R semantics). Biases per-frame
@@ -432,7 +433,7 @@ compute_pattern_stats(std::uint32_t bitrate_kbps,
     return s;
 }
 
-[[nodiscard]] inline std::size_t
+[[nodiscard]] MP3PACKER_API_EXTENSION inline std::size_t
 padding_pattern_error(std::uint32_t bitrate_kbps,
                       std::uint32_t sample_rate_hz,
                       std::size_t   n,
@@ -610,10 +611,9 @@ solve_and_fill(
 // ---------------------------------------------------------------------------
 //  Main-data capacity — ONE ISO implementation
 // ---------------------------------------------------------------------------
-//  vbr_cbr.cpp::main_data_capacity(), select_min_bitrate_for_payload() and
-//  BitrateController::compute_frame_size() each rebuilt this formula. They
-//  now share it, so the three modules cannot disagree about how many bytes
-//  a frame's main-data region holds.
+//  main_data_capacity(), select_min_bitrate_for_payload() and
+//  BitrateController::compute_frame_size() all route through here, so the
+//  three modules cannot disagree about main-data size.
 // ---------------------------------------------------------------------------
 [[nodiscard]] inline usize
 main_data_capacity_for(MpegVersion   version,
@@ -635,8 +635,39 @@ main_data_capacity_for(MpegVersion   version,
     return h.main_data_bytes();
 }
 
+/// Chosen slot: bitrate index plus whether the padding byte is needed.
+struct MinBitrateSlot {
+    std::uint8_t idx{0};
+    bool         padding{false};
+};
+/// Smallest slot that fits `payload_bytes`. At 44.1 kHz one padding byte
+/// often avoids jumping to the next (15..50 byte larger) bitrate index,
+/// so `allow_padding` tries the padded variant of each index before
+/// moving on. Returns idx == 0 when no legal slot fits.
+[[nodiscard]] inline MinBitrateSlot
+select_min_bitrate_slot(MpegVersion   version,
+                        ChannelMode   mode,
+                        std::uint32_t sample_rate_hz,
+                        std::size_t   payload_bytes,
+                        bool          has_crc,
+                        bool          allow_padding) noexcept
+{
+    for (std::uint8_t i = kMinBitrateIndex; i <= kMaxBitrateIndex; ++i) {
+        if (main_data_capacity_for(version, mode, sample_rate_hz,
+                                   i, false, has_crc) >= payload_bytes) {
+            return MinBitrateSlot{i, false};
+        }
+        if (allow_padding
+            && main_data_capacity_for(version, mode, sample_rate_hz,
+                                      i, true, has_crc) >= payload_bytes) {
+            return MinBitrateSlot{i, true};
+        }
+    }
+    return MinBitrateSlot{};
+}
 /// Smallest bitrate index whose main-data capacity fits `payload_bytes`
 /// (plus optional XING reserve). Returns 0 if no valid index fits.
+/// Thin wrapper over select_min_bitrate_slot(): one scan implementation.
 [[nodiscard]] inline std::uint8_t
 select_min_bitrate_for_payload(MpegVersion   version,
                                ChannelMode   mode,
@@ -648,13 +679,9 @@ select_min_bitrate_for_payload(MpegVersion   version,
     constexpr std::size_t kXingReserve = 200;
     const std::size_t effective_payload =
         leave_room_for_xing ? payload_bytes + kXingReserve : payload_bytes;
-    for (std::uint8_t i = kMinBitrateIndex; i <= kMaxBitrateIndex; ++i) {
-        if (main_data_capacity_for(version, mode, sample_rate_hz,
-                                   i, false, has_crc) >= effective_payload) {
-            return i;
-        }
-    }
-    return 0;
+    return select_min_bitrate_slot(version, mode, sample_rate_hz,
+                                   effective_payload, has_crc,
+                                   /*allow_padding=*/false).idx;
 }
 } // namespace detail
 

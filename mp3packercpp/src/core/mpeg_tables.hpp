@@ -130,8 +130,9 @@ frame_bytes(MpegVersion    v,
     return static_cast<std::size_t>(base) + (padding ? 1u : 0u);
 }
 
-/// Байт служебных полей кадра до main data:
-/// 4-байтовый заголовок + side-info (без опционального CRC).
+/// Bytes of frame overhead before main data: 4-byte header + side info
+/// (optional CRC excluded). Consumed by theoretical_minimum_size() and
+/// available to any caller that needs the same geometry.
 [[nodiscard]] constexpr std::size_t
 frame_overhead_bytes(MpegVersion v, ChannelMode m) noexcept
 {

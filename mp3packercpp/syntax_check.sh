@@ -95,8 +95,14 @@ HAS_PY=0; command -v python3 >/dev/null 2>&1 && HAS_PY=1
 # Проверяем фактическое значение макроса, а не версию компилятора: это
 # работает одинаково для GCC/Clang и ловит GCC 13 (202100L) сразу.
 CXX_LANG=$(printf '' | "$CXX" -std=c++23 -x c++ -E -dM - 2>/dev/null \
-           | awk '$2=="__cplusplus"{print $3}')
-if [[ -z "$CXX_LANG" ]] || (( CXX_LANG < 202302 )); then
+    | awk '$2=="__cplusplus"{print $3}')
+# __cplusplus expands to a C++ long literal ("202302L"). Bash arithmetic
+# cannot parse the suffix: (( 202302L < 202302 )) aborts the comparison
+# with "value too great for base", and the failing (( )) returned
+# non-zero, i.e. "new enough" — silently DISABLING this gate for every
+# compiler, including GCC 13 (202100L). Compare the decimal digits only.
+CXX_LANG_NUM=${CXX_LANG%%[^0-9]*}
+if [[ -z "$CXX_LANG_NUM" ]] || (( CXX_LANG_NUM < 202302 )); then
   echo "error: $CXX does not provide C++23 (__cplusplus=${CXX_LANG:-unknown})" >&2
   echo "       mp3packercpp requires GCC 14+ / Clang 18+." >&2
   echo "       Set CXX=<compiler> or install a newer toolchain." >&2

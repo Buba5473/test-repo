@@ -1060,8 +1060,17 @@ prepare_metadata_frame(std::span<std::uint8_t> frame_bytes,
     return true;
 }
 
+void
+zero_fill_range(std::span<std::uint8_t> buf, usize from, usize to) noexcept
+{
+    if (from >= buf.size()) return;
+    const usize end = (to > buf.size()) ? buf.size() : to;
+    if (end <= from) return;
+    std::fill(buf.begin() + static_cast<std::ptrdiff_t>(from),
+              buf.begin() + static_cast<std::ptrdiff_t>(end),
+              static_cast<std::uint8_t>(0));
+}
 } // namespace detail
-
 // ============================================================================
 //  Compile-time validation
 // ============================================================================

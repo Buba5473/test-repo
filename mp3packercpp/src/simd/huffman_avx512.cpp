@@ -182,9 +182,11 @@ compute_region_cost_avx512(
     const core::HuffmanTable&        table) noexcept
 {
     const std::size_t n = pairs.size();
+    // Reject absent encode tables before the empty-input fast exit so the
+    // contract matches compute_region_cost_scalar() on every ISA.
+    if (table.encode.empty()) return kImpossibleCost;
     if (n == 0) return 0;
     if (n > core::kMaxBigValues) return kImpossibleCost;
-    if (table.encode.empty()) return kImpossibleCost;
 
     const __m512i vmax_x = _mm512_set1_epi32(static_cast<int>(table.max_x));
     const __m512i vmax_y = _mm512_set1_epi32(static_cast<int>(table.max_y));
@@ -305,6 +307,13 @@ compute_region_cost_avx512_batch(
     const __m512i vone  = _mm512_set1_epi32(1);
     std::size_t i = 0;
     for (; i + 16 <= n; i += 16) {
+        // Parity with the AVX2 / SSE4.1 batch kernels: once every table in
+        // this batch is impossible, the rest of the region is wasted work.
+        bool any_active = false;
+        for (std::size_t t = 0; t < m; ++t) {
+            if (out_costs[t] != kImpossibleCost) { any_active = true; break; }
+        }
+        if (!any_active) break;
         const __m512i raw16 = _mm512_loadu_si512(
             reinterpret_cast<const __m512i*>(pairs.data() + i));
         // AoS->SoA via shifts (no permutexvar/insert).

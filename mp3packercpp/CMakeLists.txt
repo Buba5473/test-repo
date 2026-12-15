@@ -333,9 +333,18 @@ set(MP3PACKER_MINIMP3_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minimp3"
 # Pinned ref for reproducibility; override with -DMP3PACKER_MINIMP3_TAG=<commit>.
 set(MP3PACKER_MINIMP3_TAG "master" CACHE STRING
     "minimp3 git ref used by FetchContent (pin a commit hash for reproducible builds)")
+option(MP3PACKER_REQUIRE_PINNED_DEPS
+    "Fail configuration when a fetched dependency is not pinned to a commit" OFF)
 if(MP3PACKER_FETCH_MINIMP3 AND MP3PACKER_MINIMP3_TAG STREQUAL "master")
-    message(WARNING
-        "MP3PACKER_MINIMP3_TAG is 'master' — pin a commit hash for reproducible builds")
+    if(MP3PACKER_REQUIRE_PINNED_DEPS)
+        message(FATAL_ERROR
+            "MP3PACKER_MINIMP3_TAG is 'master'. Pin a commit hash via "
+            "-DMP3PACKER_MINIMP3_TAG=<sha> for reproducible builds.")
+    else()
+        message(WARNING
+            "MP3PACKER_MINIMP3_TAG is 'master' — pin a commit hash for "
+            "reproducible builds (-DMP3PACKER_REQUIRE_PINNED_DEPS=ON to enforce)")
+    endif()
 endif()
 if(MP3PACKER_FETCH_MINIMP3 AND NOT EXISTS "${MP3PACKER_MINIMP3_DIR}/minimp3.h")
     FetchContent_Declare(minimp3
@@ -423,6 +432,7 @@ add_library(mp3packercore STATIC
     src/core/parse.cpp
     src/core/optimizer.cpp
 src/core/optimizer_verify.cpp
+src/core/asan_defaults.cpp
 
     # Platform support
     src/platform/unicode_path.cpp
@@ -610,24 +620,26 @@ endif()
 # ============================================================================
 if(MP3PACKER_BUILD_TESTS)
     enable_testing()
+    # Hoisted: gtest_discover_tests must be available even when the
+    # unit-test GLOB is empty and that block is skipped.
+    include(GoogleTest)
 
     # --- Unit tests (core) -------------------------------------------------
     file(GLOB MP3PACKER_UNIT_TEST_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/*.cpp")
-    add_executable(mp3packer_tests
-        ${MP3PACKER_UNIT_TEST_SOURCES})
-    target_link_libraries(mp3packer_tests
-        PRIVATE mp3packer::core GTest::gtest_main
-    )
-    include(GoogleTest)
-    gtest_discover_tests(mp3packer_tests
-        PROPERTIES LABELS "unit"
-    )
+    if(MP3PACKER_UNIT_TEST_SOURCES)
+        add_executable(mp3packer_tests ${MP3PACKER_UNIT_TEST_SOURCES})
+        target_link_libraries(mp3packer_tests
+            PRIVATE mp3packer::core GTest::gtest_main)
+        gtest_discover_tests(mp3packer_tests PROPERTIES LABELS "unit")
+    else()
+        message(STATUS "mp3packercpp: tests/unit empty — mp3packer_tests skipped")
+    endif()
 
     # --- CLI tests (dir_processor + main dispatch) ------------------------
-    if(MP3PACKER_BUILD_CLI)
-        file(GLOB MP3PACKER_CLI_TEST_SOURCES CONFIGURE_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/*.cpp")
+    file(GLOB MP3PACKER_CLI_TEST_SOURCES CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli/*.cpp")
+    if(MP3PACKER_BUILD_CLI AND MP3PACKER_CLI_TEST_SOURCES)
         add_executable(mp3packer_cli_tests
             ${MP3PACKER_CLI_TEST_SOURCES}
             src/cli/dir_processor.cpp
@@ -653,16 +665,14 @@ if(MP3PACKER_BUILD_TESTS)
     # --- Golden / regression tests ----------------------------------------
     file(GLOB MP3PACKER_GOLDEN_TEST_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/golden/*.cpp")
-    add_executable(mp3packer_golden
-        ${MP3PACKER_GOLDEN_TEST_SOURCES})
-    target_link_libraries(mp3packer_golden
-        PRIVATE mp3packer::core GTest::gtest_main
-    )
-    # MP3PACKER_HAVE_MINIMP3 propagates from mp3packercore
-    # (PUBLIC), so no per-target define is needed here.
-    gtest_discover_tests(mp3packer_golden
-        PROPERTIES LABELS "golden"
-    )
+    if(MP3PACKER_GOLDEN_TEST_SOURCES)
+        add_executable(mp3packer_golden ${MP3PACKER_GOLDEN_TEST_SOURCES})
+        target_link_libraries(mp3packer_golden
+            PRIVATE mp3packer::core GTest::gtest_main)
+        gtest_discover_tests(mp3packer_golden PROPERTIES LABELS "golden")
+    else()
+        message(STATUS "mp3packercpp: tests/golden empty — mp3packer_golden skipped")
+    endif()
 
     # --- Fuzz tests (Clang + libFuzzer) ------------------------------------
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -674,7 +684,9 @@ if(MP3PACKER_BUILD_TESTS)
             fuzz_huffman_vs_exhaustive
             fuzz_probe_frame
             fuzz_reservoir_solve
-        )
+            fuzz_tags
+            fuzz_cli_args
+            )
 
         foreach(fuzz_name IN LISTS MP3PACKER_FUZZ_TARGETS)
             set(fuzz_src
@@ -684,8 +696,16 @@ if(MP3PACKER_BUILD_TESTS)
                 continue()
             endif()
             add_executable(mp3packer_${fuzz_name}
-                ${fuzz_src}
+            ${fuzz_src}
             )
+            # The CLI-arg target exercises cli/args.cpp, which is not part of
+            # mp3packercore; compile it (and its i18n dependency) into the target.
+            if(fuzz_name STREQUAL "fuzz_cli_args")
+                target_sources(mp3packer_${fuzz_name} PRIVATE
+                    src/cli/args.cpp
+                    src/cli/i18n.cpp
+                )
+            endif()
             target_link_libraries(mp3packer_${fuzz_name}
                 PRIVATE mp3packer::core
             )
@@ -873,7 +893,10 @@ if(MP3PACKER_BUILD_TESTS)
     #  must build every test target AND the CLI (integration scripts
     #  invoke $<TARGET_FILE:mp3packer>). Depending on mp3packer_tests
     #  alone made `--target check` fail on a fresh build directory.
-    set(MP3PACKER_CHECK_DEPS mp3packer_tests)
+    set(MP3PACKER_CHECK_DEPS "")
+    if(TARGET mp3packer_tests)
+        list(APPEND MP3PACKER_CHECK_DEPS mp3packer_tests)
+    endif()
     if(TARGET mp3packer_cli_tests)
         list(APPEND MP3PACKER_CHECK_DEPS mp3packer_cli_tests)
     endif()

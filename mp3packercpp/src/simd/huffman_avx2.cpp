@@ -212,14 +212,15 @@ compute_region_cost_avx2(
     const std::size_t n = pairs.size();
 
     // ---- Fast exits -------------------------------------------------------
+    // Reject absent encode tables before the empty-input fast exit so
+    // every ISA agrees with compute_region_cost_scalar().
+    if (table.encode.empty()) {
+        return kImpossibleCost;
+    }
     if (n == 0) {
         return 0;
     }
     if (n > core::kMaxBigValues) {
-        return kImpossibleCost;
-    }
-    // Empty encode table (indices 4, 14) has a null gather base.
-    if (table.encode.empty()) {
         return kImpossibleCost;
     }
 

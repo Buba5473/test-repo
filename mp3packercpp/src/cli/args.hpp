@@ -144,6 +144,23 @@ struct CliOptions {
     std::uint64_t self_test_seed{42};
     /// Garbage-input iterations (--fuzz-lite); 0 = disabled.
     std::size_t self_test_fuzz_iters{0};
+    // ---- Revived library knobs ----------------------------------
+    /// Cap on candidate Huffman tables per region (0 = exhaustive).
+    u32 huffman_max_candidates{0};
+    /// 0 = preserve source padding, 1 = byte-aligned, 2 = two-byte-aligned.
+    u8 padding_granularity{0};
+    /// Drain the reservoir after every frame (original mp3packer -z).
+    bool minimize_reservoir{false};
+    /// --vbr: keep source bitrate indices instead of lowering them.
+    bool vbr_keep_bitrate{false};
+    /// --cbr max: match the source's maximum bitrate.
+    bool cbr_match_max{false};
+    /// LAME-tag encoder identifier (<= 9 chars). Empty = library default.
+    std::string encoder_name;
+    /// Synthesize a "LAME<maj>.<min>" identifier instead of encoder_name.
+    bool lame_identity{false};
+    /// Head-room added to max_payload when AUTO-selecting a CBR target.
+    u32 cbr_safety_margin{4};
 };
 
 // ============================================================================

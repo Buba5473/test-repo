@@ -34,7 +34,21 @@
 #include "core/types.hpp"
 
 namespace mp3packer::core {
-
+namespace detail {
+/// Reserve capacity for `n` workers. Returns false on OOM so the caller
+/// can degrade instead of letting an exception cross a noexcept boundary.
+[[nodiscard]] inline bool
+reserve_workers(std::vector<std::thread>& workers, std::size_t n) noexcept
+{
+    try { workers.reserve(n); } catch (...) { return false; }
+    return true;
+}
+/// Join every joinable worker. Shared by both parallel loops.
+inline void join_all(std::vector<std::thread>& workers) noexcept
+{
+    for (auto& t : workers) if (t.joinable()) t.join();
+}
+} // namespace detail
 template <typename WorkFn>
 bool run_parallel_ranges(usize n, u32 threads, WorkFn&& work) noexcept
 {
@@ -59,11 +73,7 @@ bool run_parallel_ranges(usize n, u32 threads, WorkFn&& work) noexcept
     std::atomic<bool> failed{false};
     std::vector<std::thread> workers;
 
-    try {
-        workers.reserve(ranges.size() - 1);
-    } catch (...) {
-        return false;
-    }
+    if (!detail::reserve_workers(workers, ranges.size() - 1)) return false;
 
     for (usize i = 1; i < ranges.size(); ++i) {
         try {
@@ -78,7 +88,7 @@ bool run_parallel_ranges(usize n, u32 threads, WorkFn&& work) noexcept
                 try { work(ranges[j], j); }
                 catch (...) { failed.store(true, std::memory_order_relaxed); }
             }
-            for (auto& w : workers) if (w.joinable()) w.join();
+            detail::join_all(workers);
             return !failed.load();
         }
     }
@@ -86,7 +96,7 @@ bool run_parallel_ranges(usize n, u32 threads, WorkFn&& work) noexcept
     try { work(ranges[0], usize{0}); }
     catch (...) { failed.store(true, std::memory_order_relaxed); }
 
-    for (auto& w : workers) if (w.joinable()) w.join();
+    detail::join_all(workers);
     return !failed.load();
 }
 
@@ -110,13 +120,13 @@ bool run_parallel_indexed(usize n, u32 threads, WorkFn&& work) noexcept
     };
     if (threads == 1) { runner(0); return !failed.load(); }
     std::vector<std::thread> workers;
-    try { workers.reserve(threads - 1); } catch (...) { return false; }
+    if (!detail::reserve_workers(workers, threads - 1)) return false;
     for (u32 w = 1; w < threads; ++w) {
         try { workers.emplace_back([&runner, w]() { runner(w); }); }
         catch (...) { break; }
     }
     runner(0);
-    for (auto& t : workers) if (t.joinable()) t.join();
+    detail::join_all(workers);
     return !failed.load();
 }
 

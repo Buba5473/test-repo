@@ -108,6 +108,7 @@ using namespace mp3packer::cli::args;
 using mp3packer::cli::detail::format_bytes_human;
 using mp3packer::cli::detail::format_bytes_delta;
 using mp3packer::cli::detail::format_duration;
+using mp3packer::cli::detail::display_path;
 using mp3packer::core::detail::measure_frame;
 
 // ============================================================================
@@ -212,6 +213,9 @@ void print_version(int verbosity)
         std::print("  SSE4.1 : {}\n", simd::has_sse41()  ? "yes" : "no");
         std::print("  AVX2   : {}\n", simd::has_avx2()   ? "yes" : "no");
         std::print("  AVX-512: {}\n", simd::has_avx512() ? "yes" : "no");
+                std::print("Language: {} ({})\n",
+           i18n::lang_code(i18n::current_language()),
+           i18n::lang_display_name(i18n::current_language()));
     }
 }
 
@@ -378,8 +382,9 @@ build_optimizer_config(const CliOptions& cli)
             break;
         case CliMode::Cbr:
             cfg.output_mode = OutputMode::ForceCbr;
-            cfg.vbr_to_cbr.target_mode =
-                VbrToCbrConfig::TargetMode::Explicit;
+            cfg.vbr_to_cbr.target_mode = cli.cbr_match_max
+                ? VbrToCbrConfig::TargetMode::MatchMaximum
+                : VbrToCbrConfig::TargetMode::Explicit;
             cfg.vbr_to_cbr.explicit_target_kbps = cli.cbr_target_kbps;
             cfg.vbr_to_cbr.variable_padding = true;
             cfg.regenerate_xing_header = false;
@@ -443,6 +448,11 @@ build_optimizer_config(const CliOptions& cli)
     cfg.enable_fill_reservoir      = cli.fill_reservoir
     && cli.mode != CliMode::Recompress;  // no fill on the Huffman-only path
     cfg.fill_reservoir_max_raise   = cli.fill_reservoir_max_raise;
+    // The converters run their OWN reservoir solve. Without propagating the
+    // policy, -r / -R were silently ignored for --cbr / --abr / --vbr.
+    cfg.vbr_to_cbr.placement = cfg.bitrate_ctrl.placement;
+    cfg.cbr_to_vbr.placement = cfg.bitrate_ctrl.placement;
+    cfg.vbr_to_cbr.safety_margin = cli.cbr_safety_margin;
 
     // ---- Huffman recompression ------------------------------------------
     // --estimate models the real Huffman pass. --layout-only still runs
@@ -454,6 +464,10 @@ build_optimizer_config(const CliOptions& cli)
     cfg.huffman.brute_force          = true;
     cfg.huffman.use_simd             = true;
     cfg.huffman.min_savings          = 8;
+    // --max-candidates revives the pruned candidate path
+    // (candidate_tables_for + RecompressionConfig::max_candidates).
+    cfg.huffman.brute_force    = (cli.huffman_max_candidates == 0);
+    cfg.huffman.max_candidates = cli.huffman_max_candidates;
     if (cli.mode == CliMode::LayoutOnly) {
         cfg.huffman.brute_force         = false;
         cfg.huffman.keep_original_table = true;
@@ -467,7 +481,9 @@ build_optimizer_config(const CliOptions& cli)
     cfg.parse.parse_xing          = true;
     cfg.parse.parse_vbri          = true;
     cfg.parse.decode_huffman      = true;
-    cfg.parse.decode_scalefactors = false;
+    // -vv decodes scalefactor values so --verify compares them instead of
+    // trivially matching two empty arrays.
+    cfg.parse.decode_scalefactors = (cli.verbosity >= 2);
     cfg.parse.tolerate_bad_frames =
         cli.tolerate_bad_frames
         || cli.repair
@@ -515,12 +531,20 @@ build_optimizer_config(const CliOptions& cli)
 
     // ---- VBRI preservation ----------------------------------------
     cfg.xing.preserve_vbri_body = cli.preserve_vbri_body;
+    // encoder_name is a string_view into `cli`, which outlives every cfg
+    // built from it (CliOptions lives for the whole run).
+    if (!cli.encoder_name.empty()) cfg.xing.encoder_name = cli.encoder_name;
+    cfg.xing.synthesize_lame_identity = cli.lame_identity;
 
     // ---- feature toggles --------------------------------
     cfg.packer.streamable                  = cli.streamable;
     cfg.packer.force_no_padding            = cli.no_padding;
     cfg.parse.verify_crc                   = cli.verify_crc;
     cfg.bitrate_ctrl.force_uniform_padding = cli.uniform_padding;
+    cfg.bitrate_ctrl.padding_granularity =
+        static_cast<PaddingGranularity>(cli.padding_granularity);
+    cfg.reservoir.minimize_reservoir     = cli.minimize_reservoir;
+    cfg.cbr_to_vbr.keep_original_bitrate = cli.vbr_keep_bitrate;
     // ---- Cancellation -----------------------------------------------------
     cfg.cancel_flag = &g_cancel_requested;
     cfg.parse.cancel_flag = &g_cancel_requested;
@@ -532,6 +556,14 @@ build_optimizer_config(const CliOptions& cli)
     // own verify_round_trip stays a library knob: it rejects stale
     // source CRCs, which is wrong when recompute_crc is off.
     cfg.verify_reservoir_invariants = cli.verify_round_trip;
+    // --verify must reach EVERY verification layer. Without these the
+    // per-granule Huffman round-trip (verify_granule_recompression), the
+    // converters' reservoir plans and the directive-application check were
+    // all unreachable from the CLI, despite being documented as active.
+    cfg.huffman.verify_round_trip       = cli.verify_round_trip;
+    cfg.vbr_to_cbr.verify_round_trip    = cli.verify_round_trip;
+    cfg.cbr_to_vbr.verify_round_trip    = cli.verify_round_trip;
+    cfg.bitrate_ctrl.verify_application = cli.verify_round_trip;
 
     // ---- Progress interval ------------------------------------------------
     cfg.progress_interval = (cli.verbosity >= 2) ? 1 : 64;
@@ -618,6 +650,15 @@ void print_analysis(const OptimizeStats& stats, const CliOptions& cli)
                                    stats.bytes_saved, stats.percent_saved));
     std::print("{}\n", i18n::trf(i18n::Str::MsgAnalysisCompression,
                                    stats.compression_ratio));
+    if (stats.chunked_fallback) {
+        std::print(stderr, "{}\n", i18n::tr(i18n::Str::WarnChunkedFallback));
+    }
+    if (stats.shrink_rolled_back) {
+        std::print(stderr, "{}\n", i18n::tr(i18n::Str::WarnShrinkRolledBack));
+    }
+    if (stats.fill_reservoir_incomplete) {
+        std::print(stderr, "{}\n", i18n::tr(i18n::Str::WarnFillIncomplete));
+    }
     if (stats.theoretical_min_bytes > 0
         && stats.theoretical_min_bytes < stats.output_bytes)
     {
@@ -693,7 +734,22 @@ void print_analysis(const OptimizeStats& stats, const CliOptions& cli)
         std::print("{}\n", i18n::trf(i18n::Str::MsgAnalysisPackTime,
                                        stats.pack_time.count()));
         std::print("{}\n", i18n::trf(i18n::Str::MsgAnalysisTotalTime,
-                                       stats.total_time.count()));
+        stats.total_time.count()));
+    }
+    // -vv configuration block: exercises to_string(PlacementPolicy),
+    // to_string(PaddingGranularity), to_string(VbrHeaderType) and
+    // simd::to_string(Isa), which had no in-tree caller before.
+    if (cli.verbosity >= 2) {
+        const OptimizerConfig dc = build_optimizer_config(cli);
+        std::print("\n{}\n", i18n::tr(i18n::Str::MsgSectionDiagnostics));
+        std::print("{}\n", i18n::trf(i18n::Str::MsgDiagPlacement,
+                   to_string(dc.bitrate_ctrl.placement)));
+        std::print("{}\n", i18n::trf(i18n::Str::MsgDiagPadding,
+                   to_string(dc.bitrate_ctrl.padding_granularity)));
+        std::print("{}\n", i18n::trf(i18n::Str::MsgDiagVbrHeader,
+                   to_string(dc.vbr_header_type)));
+        std::print("{}\n", i18n::trf(i18n::Str::MsgDiagIsa,
+                   simd::to_string(simd::detect_isa())));
     }
 
     std::print("\n");
@@ -825,7 +881,7 @@ if (cli.verbosity >= 0) {
                 parsed_rc->lyrics->version_string(),
                 parsed_rc->lyrics->total_size));
         }
-        if (cli.verbosity >= 2 && !parsed_rc->frames.empty()) {
+        if (cli.verbosity >= 2 && !parsed_rc->empty()) {
             std::print("{}\n", i18n::trf(i18n::Str::MsgStreamLayer,
                 to_string(parsed_rc->frames[0].header.layer)));
             std::print("{}\n", i18n::trf(i18n::Str::MsgStreamEmphasis,
@@ -1204,7 +1260,7 @@ run_validate(const CliOptions& cli, ByteView input)
 
     if (cli.verbosity >= 0) {
         std::print("{}\n", i18n::trf(
-            i18n::Str::MsgValidateTitle, cli.input_path.string()));
+            i18n::Str::MsgValidateTitle, display_path(cli.input_path)));
         std::print("{}\n", i18n::trf(
             i18n::Str::MsgValidateFrames, total_frames));
         std::print("{}\n", i18n::trf(
@@ -1288,7 +1344,7 @@ run_optimize_single(const CliOptions& cli, ByteView input)
 
     if (cli.verbosity >= 0) {
         std::print("{}\n", i18n::trf(i18n::Str::MsgOptimizing,
-                                       cli.input_path.string(),
+        display_path(cli.input_path),
                                        input.size()));
     }
 
@@ -1381,7 +1437,7 @@ run_optimize_single(const CliOptions& cli, ByteView input)
         if (fs::exists(out_path, skip_ec) && !skip_ec) {
             if (cli.verbosity >= 0) {
                 std::print("{}\n", i18n::trf(
-                    i18n::Str::MsgBatchSkipped, out_path.string()));
+                    i18n::Str::MsgBatchSkipped, display_path(out_path)));
             }
             return kExitOk;
         }
@@ -1419,7 +1475,7 @@ run_optimize_single(const CliOptions& cli, ByteView input)
     if (cli.verbosity >= 0) {
         print_analysis(result.stats, cli);
         std::print("{}\n", i18n::trf(i18n::Str::MsgWrote,
-                                       out_path.string(),
+        display_path(out_path),
                                        result.output.size()));
     }
 
@@ -1464,7 +1520,7 @@ run_optimize_directory(const CliOptions& cli)
             && !fs::is_directory(*cli.output_path, ec))
         {
             print_error_fmt(i18n::Str::ErrBatchOutputNotDir,
-                            cli.output_path->string());
+            display_path(*cli.output_path));
             return kExitUsage;
         }
         dcfg.output_dir = *cli.output_path;
@@ -1525,7 +1581,7 @@ run_optimize_directory(const CliOptions& cli)
     // ---- Report enumeration ----------------------------------------------
     if (cli.verbosity >= 0) {
         std::print("{}\n", i18n::trf(i18n::Str::MsgEnumerating,
-                                       cli.input_path.string()));
+        display_path(cli.input_path)));
         }
     // One tree walk: enumerate() once, volume from the size cache
     // (exact w.r.t. the filter), then phase 2.
@@ -1614,7 +1670,7 @@ run_optimize_directory(const CliOptions& cli)
     }
 
     // ---- Per-file failures at -v -----------------------------------------
-    if (cli.verbosity >= 1 && batch.files_failed > 0) {
+    if (cli.verbosity >= 1 && batch.has_failures()) {
         std::print("{}\n", i18n::tr(i18n::Str::MsgSectionFailures));
         usize count = 0;
         for (const auto& fr : batch.files) {
@@ -1626,7 +1682,7 @@ run_optimize_directory(const CliOptions& cli)
                 break;
             }
             std::print("{}\n", i18n::trf(i18n::Str::MsgBatchFailureLine,
-                                           fr.input_path.string(),
+            display_path(fr.input_path),
                                            fr.error_message));
         }
         std::print("\n");
@@ -1636,8 +1692,8 @@ run_optimize_directory(const CliOptions& cli)
     if (batch.was_cancelled) {
         return kExitCancelled;
     }
-    if (batch.files_failed > 0) {
-        return kExitPartialFailure;
+    if (batch.has_failures()) {
+    return kExitPartialFailure;
     }
     return kExitOk;
 }
@@ -1695,7 +1751,7 @@ return kExitCancelled;
             ++files_err;
             if (cli.verbosity >= 1) {
                 std::print(stderr, "  skip {}: {}\n",
-                    f.string(),
+                    display_path(f),
                     to_string(stats_rc.error()));
             }
             continue;
@@ -1750,7 +1806,7 @@ run_self_test(const CliOptions& cli)
         std::error_code ec;
         if (!fs::is_directory(cli.input_path, ec) || ec) {
             print_error_fmt(i18n::Str::ErrSelfTestNoFiles,
-                            cli.input_path.string());
+            display_path(cli.input_path));
             return kExitInputError;
         }
         cfg.corpus_dir = cli.input_path;
@@ -1853,7 +1909,7 @@ run_single_file_mode(const CliOptions& cli)
     {
         std::print(stderr, "{}\n",
                    i18n::trf(i18n::Str::WarnNotMpeg,
-                             cli.input_path.string()));
+                   display_path(cli.input_path)));
     }
 
     switch (cli.mode) {
@@ -2010,7 +2066,7 @@ int main(int argc, char** argv)
     std::error_code ec;
     if (!fs::exists(cli.input_path, ec)) {
         print_error_fmt(i18n::Str::ErrInputNotFound,
-                        cli.input_path.string());
+        display_path(cli.input_path));
         return kExitInputError;
     }
 

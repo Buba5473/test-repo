@@ -48,9 +48,7 @@ namespace mp3packer::core {
 //  Constants
 // ============================================================================
 
-// The cost-kernel sentinel lives in core/huffman.hpp as
-// core::kImpossibleCost. A file-local copy in an anonymous namespace
-// would make every unqualified use at core scope ambiguous.
+// The cost-kernel sentinel is core::kImpossibleCost (core/huffman.hpp).
 
 // ============================================================================
 //  Region-level decoding
@@ -268,9 +266,20 @@ decode_big_values_batched(BitReader& reader,
 
         while (i < num_pairs && used + 11 <= 32) {
             const std::uint32_t code_idx =
-                (bits >> (32 - 10 - used)) & 0x3FFu;
-            const HuffmanEntry& e = table.decode[code_idx];
-            if (e.length == 0 || e.length == 0xFF) break;
+                        (bits >> (32u - kFastLookupBits - static_cast<std::uint32_t>(used)))
+                        & ((1u << kFastLookupBits) - 1u);
+            #if defined(MP3PACKER_SELFTEST_TRACE) && MP3PACKER_SELFTEST_TRACE
+                        if (code_idx >= table.decode.size()) {
+                            std::fprintf(stderr,
+                                "[huffman] c1-fast: peeked=%u >= decode.size=%zu "
+                                "table_b=%d\n",
+                                code_idx, table.decode.size(), (int)use_table_b);
+                            std::fflush(stderr);
+                            return std::unexpected(HuffmanError::InvalidCode);
+                        }
+            #endif
+                        const HuffmanEntry& e = table.decode[code_idx];
+                        if (e.length == 0 || e.length == 0xFF) break;
 
             int width = e.length;
             if (table.linbits > 0 && static_cast<std::uint8_t>(e.x) == table.max_x)
@@ -352,9 +361,8 @@ decode_count1_batched(BitReader& reader,
     if (out.size() < num_quads) {
         return std::unexpected(HuffmanError::OutputBufferTooSmall);  // Descriptive error
     }
-    // A span can have the right size and a dead pointer
-    // (empty arena vector, stale truncate). Writing through
-    // it used to SIGSEGV at a low address; reject instead.
+    // A span can have the right size and a dead pointer (empty arena
+    // vector, stale truncate). Writing through it would fault; reject.
     if (num_quads != 0 && out.data() == nullptr) {
         return std::unexpected(HuffmanError::OutputBufferTooSmall);  // Descriptive error
     }
@@ -374,9 +382,12 @@ decode_count1_batched(BitReader& reader,
         if (reader.bits_remaining() < 32) {
             while (i < num_quads && consumed < max_bits) {
                 if (reader.bits_remaining() == 0) break;
-                const std::uint32_t peeked = reader.peek(kFastLookupBits);
-                const HuffmanEntry& e = table.decode[peeked];
-                if (e.length == 0 || e.length == 0xFF) {
+                            const std::uint32_t peeked = reader.peek(kFastLookupBits);
+                            if (peeked >= table.decode.size()) {
+                                return std::unexpected(HuffmanError::InvalidCode);
+                            }
+                            const HuffmanEntry& e = table.decode[peeked];
+                            if (e.length == 0 || e.length == 0xFF) {
                     return std::unexpected(HuffmanError::InvalidCode);  // Descriptive error
                 }
                 const std::uint32_t mag =
@@ -438,8 +449,11 @@ decode_count1_batched(BitReader& reader,
             continue;
         }
         // Fallback: single-symbol decode.
-        const std::uint32_t peeked = reader.peek(kFastLookupBits);
-        const HuffmanEntry& e = table.decode[peeked];
+                const std::uint32_t peeked = reader.peek(kFastLookupBits);
+                if (peeked >= table.decode.size()) {
+                    return std::unexpected(HuffmanError::InvalidCode);
+                }
+                const HuffmanEntry& e = table.decode[peeked];
         if (e.length == 0 || e.length == 0xFF) {
             return std::unexpected(HuffmanError::InvalidCode);  // Descriptive error
         }
@@ -769,23 +783,19 @@ HuffmanRecompressor::recompress_region(
         std::array<const HuffmanTable*, 8> tbl_ptrs{};
         std::array<std::size_t, 8>         tbl_costs{};
 
-        for (std::uint8_t base = 0;
-             base < 32u;
-             base = static_cast<std::uint8_t>(base + batch_size))
+        // Prefilter with the SAME pruning implementation the non-brute-force path
+        // uses: candidate_tables_for() already drops every table whose
+        // (max_x, max_y) + linbits cannot represent this region, so whole batches
+        // of impossible tables are never loaded or gathered. Exhaustive semantics
+        // are preserved: every feasible table is still evaluated.
+        const auto candidates = candidate_tables_for(pairs);
+        for (std::size_t base = 0; base < candidates.size(); base += batch_size)
         {
-            const std::size_t n = std::min(
-                batch_size, static_cast<std::size_t>(32u - base));
-
+            const std::size_t n = std::min(batch_size, candidates.size() - base);
             for (std::size_t k = 0; k < n; ++k) {
-                tbl_ptrs[k] = &get_huffman_table(
-                    static_cast<std::uint8_t>(base + k));
-                // Pass nullptr for empty tables — batch kernels
-                // already handle nullptr correctly.
-                if (tbl_ptrs[k]->encode.empty()) {
-                    tbl_ptrs[k] = nullptr;  // absent encode tables: 4 and 14
-                }
+                const auto* t = &get_huffman_table(candidates[base + k]);
+                tbl_ptrs[k] = t->encode.empty() ? nullptr : t;
             }
-
             const std::uint8_t local_idx = cfg_.use_simd
                 ? simd::dispatch::compute_region_cost_batch(
                       pairs,
@@ -795,16 +805,14 @@ HuffmanRecompressor::recompress_region(
                       pairs,
                       std::span<const HuffmanTable*>{tbl_ptrs.data(), n},
                       std::span<std::size_t>{tbl_costs.data(), n});
-
             if (local_idx != kInvalidTable
                 && tbl_costs[local_idx] < res.best_bits)
             {
                 res.best_bits  = tbl_costs[local_idx];
-                res.best_table = static_cast<std::uint8_t>(
-                    base + local_idx);
+                res.best_table = candidates[base + local_idx];
             }
         }
-    } else {
+        } else {
         // Non-brute-force path: consult the candidate mask, then
         // cap the list to RecompressionConfig::max_candidates when
         // set. Brute-force mode deliberately ignores this cap (the
@@ -830,14 +838,9 @@ HuffmanRecompressor::recompress_region(
         && res.best_table != original_table
         && res.best_bits < res.original_bits)
     {
-        std::vector<u8> scratch;
-        try {
-            scratch.resize(pairs.size() * 8u + 16u, 0u);
-        } catch (...) {
-            res.best_table = original_table;
-            res.best_bits  = res.original_bits;
-            return res;
-        }
+        // Region size is bounded by kMaxBigValues, so a stack buffer removes the
+        // per-region heap allocation and its OOM rollback path.
+        std::array<u8, kMaxBigValues * 8u + 16u> scratch{};
 
         BitWriter w{std::span<u8>{scratch.data(), scratch.size()}};
         auto enc = encode_big_values(w, res.best_table, pairs);

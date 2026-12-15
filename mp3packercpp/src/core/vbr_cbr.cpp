@@ -239,7 +239,9 @@ select_cbr_target(const BitrateAnalysis&          analysis,
         const std::size_t cap = main_data_capacity(
             version, mode_ch, analysis.sample_rate_hz, explicit_kbps,
             analysis.has_crc);
-        if (cap < need)
+        // safety_margin is head-room for AUTO selection only. An explicit
+        // --cbr request must succeed whenever the payload genuinely fits.
+        if (cap < static_cast<std::size_t>(analysis.max_payload_bytes))
             return std::unexpected(VbrCbrError::TargetBitrateTooLow);
         return explicit_kbps;
     }

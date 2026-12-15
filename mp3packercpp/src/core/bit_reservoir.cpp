@@ -47,6 +47,7 @@
 #include "core/bit_reservoir.hpp"
 #include "core/types.hpp"   // kMaxFrameBytes
 #include "core/frame_packer.hpp"
+#include "core/mpeg_tables.hpp"
 #include "simd/dispatch.hpp"
 
 #include <algorithm>
@@ -250,19 +251,24 @@ void prefix_sum_u32_threaded(std::uint32_t* data,
         running = saturating_add_u32(running, bs);
     }
 
-    const bool ok3 = run_blocks(
-        [&](std::size_t b, std::size_t s, std::size_t e) noexcept {
-            const std::uint32_t off = block_sums[b];
-            for (std::size_t i = s; i < e; ++i)
-                data[i] = saturating_add_u32(data[i], off);
-        });
+    // ONE offset-add implementation for the threaded body and the inline
+    // fallback. Worker bodies are allocation-free and touch only disjoint
+    // data ranges plus their own block_sums slot; thread::join() supplies
+    // the happens-before edge between phases, so no atomics are needed.
+    auto add_offsets = [&](std::size_t b, std::size_t s,
+                         std::size_t e) noexcept {
+        const std::uint32_t off = block_sums[b];
+        for (std::size_t i = s; i < e; ++i)
+            data[i] = saturating_add_u32(data[i], off);
+    };
+    const bool ok3 = run_blocks(add_offsets);
     if (!ok3) {
+        // run_blocks() returns false only BEFORE any block ran, so
+        // re-running every block inline cannot double-add offsets.
         for (std::size_t b = 0; b < nthreads; ++b) {
             const std::size_t start = b * block;
             const std::size_t end   = std::min(start + block, n);
-            const std::uint32_t off = block_sums[b];
-            for (std::size_t i = start; i < end; ++i)
-                data[i] = saturating_add_u32(data[i], off);
+            add_offsets(b, start, end);
         }
     }
 }
@@ -272,7 +278,19 @@ void prefix_sum_u32_threaded(std::uint32_t* data,
 // AVX2 scan covers a few hundred thousand entries in well under a
 // millisecond. Only the top half of the diagnostic window range
 // (kMaxWindowFrames == 262144) can amortise that cost.
-inline constexpr std::size_t kThreadedPrefixSumMinFrames = 131072;
+// Per-thread work required to amortise one spawn. nthreads is capped at 8
+// by the caller, so the effective threshold never exceeds 131072 (the
+// self-test parity check stays non-vacuous) and drops on small hosts.
+inline constexpr std::size_t kThreadedPrefixSumPerThread = 16384;
+inline constexpr std::size_t kThreadedPrefixSumMinFrames = 32768;
+[[nodiscard]] inline std::size_t
+threaded_prefix_sum_threshold(std::size_t nthreads) noexcept
+{
+    const std::size_t scaled =
+        kThreadedPrefixSumPerThread * (nthreads != 0 ? nthreads : 1);
+    return scaled > kThreadedPrefixSumMinFrames
+         ? scaled : kThreadedPrefixSumMinFrames;
+}
 
 } // anonymous namespace
 
@@ -288,34 +306,42 @@ void BitReservoirSolver::compute_prefix_sums(
     // (see static_assert in the header). Beyond it, skip the
     // diagnostic sums rather than wrap/saturate inconsistently
     // across scalar / AVX2 / threaded kernels.
+    prefix_sums_ok_ = false;
     if (n > kMaxWindowFrames) {
-    prefix_surplus_.clear();
-    prefix_need_.clear();
-    return;
+        prefix_surplus_.clear();
+        prefix_need_.clear();
+        return;
     }
     try {
     if (prefix_surplus_.size() < n) prefix_surplus_.resize(n);
         if (prefix_need_.size()    < n) prefix_need_.resize(n);
     } catch (...) {
+        // Observable, not silent: prefix_sums_available() and
+        // last_stats().prefix_sum_failures expose the degradation.
+        ++stats_.prefix_sum_failures;
         prefix_surplus_.clear();
         prefix_need_.clear();
         return;
     }
+    prefix_sums_ok_ = true;
 
     for (std::size_t i = 0; i < n; ++i) {
         const FrameInput& f = input[i];
-        // FrameInput::surplus_bits() — the method had
-        // no callers after the reservoir solver was refactored
-        // to read slot_bits/main_data_bits directly. Using it here
-        // keeps the clamp logic in exactly one place.
+        // FrameInput::surplus_bits() keeps the clamp logic in exactly one place.
         prefix_surplus_[i] = f.surplus_bits().value;
         prefix_need_[i]    = f.main_data_bits.value;
     }
 
-    if (cfg_.use_threads && n >= kThreadedPrefixSumMinFrames) {
+    // hardware_concurrency() may hit /sys (get_nprocs): query it only when
+    // threading is actually requested, never on the scalar path.
+    std::size_t nthreads = 1;
+    bool threaded = cfg_.use_threads && n >= kThreadedPrefixSumMinFrames;
+    if (threaded) {
         const std::size_t hw = std::thread::hardware_concurrency();
-        const std::size_t nthreads =
-            std::min<std::size_t>(hw == 0 ? 1 : hw, 8);
+        nthreads = std::min<std::size_t>(hw == 0 ? 1 : hw, 8);
+        threaded = n >= threaded_prefix_sum_threshold(nthreads);
+    }
+    if (threaded) {
         prefix_sum_u32_threaded(prefix_surplus_.data(), n, 0u, nthreads);
         prefix_sum_u32_threaded(prefix_need_.data(),    n, 0u, nthreads);
     } else {
@@ -468,8 +494,11 @@ BitReservoirSolver::solve(
     }
 
     if (cfg_.verify_round_trip) {
-            compute_prefix_sums(input);
-            auto vrc = verify_round_trip(input, output);
+        // Diagnostic only: verify_round_trip() re-derives the accounting via
+        // reservoir_step() and never reads these buffers, so a skipped or
+        // failed allocation must not fail an otherwise valid solve.
+        compute_prefix_sums(input);
+        auto vrc = verify_round_trip(input, output);
         if (!vrc.has_value()) {
             return std::unexpected(vrc.error());
         }
@@ -558,7 +587,9 @@ ByteCount theoretical_minimum_size(std::span<const FrameInput> input) noexcept
     // stereo layout). Mono / LSF streams have smaller side info, so
     // this overload over-estimates their overhead; use the
     // geometry-aware overload for a tight bound. CRC is not included.
-    constexpr std::uint64_t overhead_bits = (4ull + 32ull) * 8ull;
+    const std::uint64_t overhead_bits =
+            mpeg_tables::frame_overhead_bytes(MpegVersion::Mpeg1,
+                                              ChannelMode::Stereo) * 8ull;
     total_bits += input.size() * static_cast<std::size_t>(overhead_bits);
 
     const std::uint64_t bytes = (total_bits + 7u) >> 3u;
@@ -585,11 +616,12 @@ MpegVersion version, ChannelMode mode) noexcept
 if (input.empty()) return ByteCount{0};
 std::uint64_t total_bits = 0;
 for (const FrameInput& f : input) total_bits += f.main_data_bits.value;
-const std::uint64_t side_info =
-(version == MpegVersion::Mpeg1)
-? ((mode == ChannelMode::Mono) ? 17ull : 32ull)
-: ((mode == ChannelMode::Mono) ?  9ull : 17ull);
-total_bits += input.size() * (4ull + side_info) * 8ull;
+// ONE overhead formula: mpeg_tables::frame_overhead_bytes() is the same
+// helper FrameHeader::side_info_bytes() feeds, so the three copies of the
+// 32/17/17/9 table cannot drift.
+const std::uint64_t overhead =
+        mpeg_tables::frame_overhead_bytes(version, mode);
+    total_bits += input.size() * overhead * 8ull;
 const std::uint64_t bytes = (total_bits + 7u) >> 3u;
 return ByteCount{static_cast<std::uint32_t>(
 std::min<std::uint64_t>(bytes,

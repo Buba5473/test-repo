@@ -361,7 +361,7 @@ namespace testing {
 void clear_force() noexcept;
 
 /// Is an override currently active?
-[[nodiscard]] bool is_forced() noexcept;
+[[nodiscard]] MP3PACKER_API_EXTENSION bool is_forced() noexcept;
 
 } // namespace testing
 
@@ -391,7 +391,7 @@ struct CpuFeatures {
 /// Query the full CPU feature set. This is slower than `detect_isa()`
 /// because it performs all CPUID leaves unconditionally — use it for
 /// diagnostics, not in hot paths.
-[[nodiscard]] CpuFeatures query_cpu_features() noexcept;
+[[nodiscard]] MP3PACKER_API_EXTENSION CpuFeatures query_cpu_features() noexcept;
 
 /// Format the detected ISA as a compact string, e.g.:
 ///     "avx-512 (512-bit SIMD)"

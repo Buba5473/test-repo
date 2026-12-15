@@ -37,13 +37,13 @@
 //  because file I/O is the bottleneck and par_unseq gives no guarantee
 //  about thread binding or scheduling. The model:
 //
-//    * Split the file list into `threads` contiguous chunks.
-//    * Spawn one `std::thread` per chunk.
-//    * Each thread iterates its chunk sequentially.
-//    * Progress and cancellation use atomic counters + atomics.
+//    * One shared atomic cursor hands out file indices on demand
+//      (dynamic work-stealing), so heterogeneous file sizes do not
+//      leave a long tail on one worker.
+//    * A claim array makes cancellation race-free.
+//    * Progress and cancellation use atomic counters.
 //
-//  This gives predictable per-thread behavior and lets us reason about
-//  memory usage: each thread holds at most one input + one output buffer.
+//  Each worker holds at most one input + one output buffer.
 //
 //  License: MIT
 // ============================================================================
@@ -78,6 +78,12 @@
 #endif
 
 namespace mp3packer::cli {
+// display_path / display_basename объявлены в mp3packer::cli::detail
+// (dir_processor.hpp + нижняя секция этого TU). Неквалифицированные
+// вызовы внутри методов требуют using-деклараций: поиск имён из
+// mp3packer::cli не спускается во вложенный namespace detail.
+using mp3packer::cli::detail::display_path;
+using mp3packer::cli::detail::display_basename;
 
 // ============================================================================
 //  Anonymous namespace: internal helpers
@@ -147,18 +153,9 @@ resolve_thread_count(u32 requested) noexcept
 //  Range splitting
 // ---------------------------------------------------------------------------
 //
-//  Given `n` items and `k` workers, produce `k` contiguous ranges covering
-//  all items. Ranges differ in size by at most 1.
-//
-//  A contiguous-chunk strategy is cache-friendly for processing sequentially
-//  ordered files (which happens after sorting by size). Work-stealing would
-//  be better for highly heterogeneous file sizes, but for typical music
-//  libraries with similar file sizes, contiguous chunks are equivalent and
-//  cheaper.
-//
-
-// Range splitting lives in core/range_split.hpp (shared with
-// Mp3Optimizer\'s parallel Huffman recompression).
+//  Range splitting lives in core/range_split.hpp, shared with the
+//  optimizer's parallel Huffman recompression. The batch loop itself
+//  uses run_parallel_indexed() for dynamic work-stealing.
 
 } // anonymous namespace
 
@@ -465,7 +462,8 @@ DirProcessor::count_files(const fs::path& root) const noexcept
 {
     // Delegate to the free function that shares the same
     // recursive-iterator + extension-match logic.
-    return count_mp3_files(root, cfg_.recursive);
+    return count_mp3_files(root, cfg_.recursive,
+                           cfg_.include_hidden, cfg_.follow_symlinks);
 }
 
 // ============================================================================
@@ -532,19 +530,14 @@ DirProcessor::emit_progress(const BatchProgress& info) noexcept
         atomic_cancelled_.store(true, std::memory_order_relaxed);
         if (cfg_.cancel_flag) {
             cfg_.cancel_flag->store(true, std::memory_order_relaxed);
+            external_cancel_latched_ = true;
         }
     };
 
-    if (cfg_.serialize_progress) {
-        std::lock_guard lock{progress_mutex_};
-        if (!progress_cb_(info)) {
-            request_cancel();
-        }
-    } else {
-        if (!progress_cb_(info)) {
-            request_cancel();
-        }
-    }
+    // ONE call site: the mutex is taken only when serialization is requested.
+        std::unique_lock lock{progress_mutex_, std::defer_lock};
+        if (cfg_.serialize_progress) lock.lock();
+        if (!progress_cb_(info)) request_cancel();
 }
 
 // ============================================================================
@@ -737,6 +730,12 @@ DirProcessor::run_parallel_workers(std::vector<fs::path> files,
     atomic_bytes_saved_.store(0, std::memory_order_relaxed);
     atomic_consecutive_failures_.store(0, std::memory_order_relaxed);
     atomic_cancelled_.store(false, std::memory_order_relaxed);
+    // A previous batch's progress callback may have latched the caller's
+    // flag. Reset only what WE set, so this batch is not born cancelled.
+    if (external_cancel_latched_ && cfg_.cancel_flag) {
+        cfg_.cancel_flag->store(false, std::memory_order_relaxed);
+    }
+    external_cancel_latched_ = false;
 
     // ---- Sort by size descending if requested ----------------------------
     //  This improves tail-latency: large files start first, so by the time
@@ -808,7 +807,7 @@ results[i].error_message =
 mp3packer::core::file_io::detail::safe_format(
 "output path collision",
 "output path collision with {}",
-files[it->second].string());
+detail::display_path(files[it->second]));
 }
 }
 } catch (...) {
@@ -855,11 +854,7 @@ return std::unexpected(BatchError::InternalError);
     auto emit_for = [&](usize i) {
         BatchProgress p{};
         p.file_index = i + 1; p.file_count = n;
-        {
-            const auto short_name = mp3packer::platform::upath::abbreviate_for_display(files[i].filename(), 60);
-            const auto esc = mp3packer::platform::upath::escape_for_display(mp3packer::platform::upath::from_utf8(short_name));
-            p.current_file.assign(reinterpret_cast<const char*>(esc.data()), esc.size());
-        }
+        p.current_file = detail::display_basename(files[i].filename(), 60);
         p.status = results[i].status;
         p.files_succeeded = atomic_files_succeeded_.load(std::memory_order_relaxed);
         p.files_failed    = atomic_files_failed_.load(std::memory_order_relaxed);
@@ -1127,7 +1122,9 @@ DirProcessor::process(const fs::path& root) noexcept
 //  lookup live here exactly once.
 template <typename Fn>
 std::expected<void, BatchError>
-for_each_mp3_file(const fs::path& root, bool recursive, Fn&& fn) noexcept
+for_each_mp3_file(const fs::path& root, bool recursive,
+                  bool include_hidden, bool follow_symlinks,
+                  Fn&& fn) noexcept
 {
     std::error_code ec;
     if (!fs::exists(root, ec)) {
@@ -1146,6 +1143,18 @@ for_each_mp3_file(const fs::path& root, bool recursive, Fn&& fn) noexcept
         auto visit = [&](const fs::path& p) {
             std::error_code file_ec;
             if (!fs::is_regular_file(p, file_ec) || file_ec) return;
+            // Same default policy as DirProcessor::accept_file(), so the
+            // pre-flight count cannot disagree with enumerate() about hidden
+            // files or symlinked entries.
+            if (!follow_symlinks) {
+                std::error_code link_ec;
+                if (fs::is_symlink(p, link_ec) && !link_ec) return;
+            }
+            if (!include_hidden) {
+                const std::u8string name =
+                    mp3packer::platform::upath::basename_utf8(p);
+                if (!name.empty() && name[0] == u8'.') return;
+            }
             if (!has_extension(p, kDefaultExtension)) return;
             const auto sz = fs::file_size(p, file_ec);
             if (file_ec) return;
@@ -1171,20 +1180,24 @@ for_each_mp3_file(const fs::path& root, bool recursive, Fn&& fn) noexcept
 }
 
 std::expected<usize, BatchError>
-count_mp3_files(const fs::path& root, bool recursive) noexcept
+count_mp3_files(const fs::path& root, bool recursive,
+                bool include_hidden, bool follow_symlinks) noexcept
 {
     usize count = 0;
-    auto rc = for_each_mp3_file(root, recursive,
+    auto rc = for_each_mp3_file(root, recursive, include_hidden,
+                                follow_symlinks,
                                 [&](const fs::path&, u64) { ++count; });
     if (!rc.has_value()) return std::unexpected(rc.error());
     return count;
 }
 
 std::expected<u64, BatchError>
-total_mp3_bytes(const fs::path& root, bool recursive) noexcept
+total_mp3_bytes(const fs::path& root, bool recursive,
+                bool include_hidden, bool follow_symlinks) noexcept
 {
     u64 total = 0;
-    auto rc = for_each_mp3_file(root, recursive,
+    auto rc = for_each_mp3_file(root, recursive, include_hidden,
+                                follow_symlinks,
                                 [&](const fs::path&, u64 sz) { total += sz; });
     if (!rc.has_value()) return std::unexpected(rc.error());
     return total;
@@ -1195,9 +1208,27 @@ total_mp3_bytes(const fs::path& root, bool recursive) noexcept
 // ============================================================================
 
 namespace detail {
-
 namespace {
-
+/// ONE u8->string conversion for every terminal-safe display helper.
+[[nodiscard]] std::string u8_to_string(std::u8string_view s)
+{
+    return std::string{reinterpret_cast<const char*>(s.data()), s.size()};
+}
+} // anonymous namespace
+std::string
+display_path(const fs::path& p)
+{
+    return u8_to_string(mp3packer::platform::upath::escape_for_display(p));
+}
+std::string
+display_basename(const fs::path& p, std::size_t max_bytes)
+{
+    const auto short_name =
+        mp3packer::platform::upath::abbreviate_for_display(p, max_bytes);
+    return u8_to_string(mp3packer::platform::upath::escape_for_display(
+        mp3packer::platform::upath::from_utf8(short_name)));
+}
+namespace {
 inline constexpr std::array<const char*, 5> kByteUnits = {
     "B", "KiB", "MiB", "GiB", "TiB"
 };

@@ -554,19 +554,13 @@ make_lame_tag(const XingWriterConfig& cfg,
 
     // Encoder string.
     //
-    // Priority:
-    //   1. Explicit non-default cfg.encoder_name (custom identifier).
-    //   2. "LAME<maj>.<min>" synthesized from cfg.lame_major_version /
-    //      cfg.lame_minor_version when encoder_name is the default.
-    //
-    // The default encoder_name is "mp3packr"; treating it as
-    // "not customized" lets a caller that only tweaks the version
-    // fields get the expected on-disk identifier without having to
-    // also override encoder_name.
-    if (cfg.encoder_name != "mp3packr") {
+    // encoder_name is authoritative. A lossless re-packer identifies
+    // itself, not LAME; callers needing a LAME-shaped identifier opt in
+    // explicitly via synthesize_lame_identity.
+    if (!cfg.synthesize_lame_identity) {
         set_encoder_field(tag.encoder, cfg.encoder_name);
     } else {
-        // Build "LAME<major>.<minor:03>" without heap allocation:
+        // Opt-in path: build "LAME<major>.<minor:03>" without heap allocation:
         // `make_lame_tag()` is `noexcept` and `std::format` may
         // throw `std::bad_alloc`, which would terminate the process.
         char synthesized[16] = {};
@@ -835,8 +829,7 @@ xing_reserve_size(const XingWriterConfig& cfg) noexcept
         return cfg.estimate_serialized_size(
             cfg.include_toc && cfg.compute_toc,
             cfg.write_lame_tag);
-    // FullFrame was removed; legacy callers passing the old value (1)
-    // land in the default branch and get the safe upper bound.
+    // Unknown or legacy strategy values fall through to the safe upper bound.
     case XingWriterConfig::ReserveStrategy::MaxSize:
     default:
         return kXingHeaderMaxSize + kLameTagSize;
@@ -870,9 +863,8 @@ if (!mp3packer::core::detail::prepare_metadata_frame(
         return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
     }
 
-    // Offset начала main data. main_data_offset() — публичный
-    // хелпер из frame_packer.hpp; раньше та же формула была
-    // скопирована сюда и в write_xing_header().
+    // Offset начала main data: публичный хелпер main_data_offset()
+    // из frame_packer.hpp — единая формула для всех вызывающих.
     const usize main_offset = mp3packer::core::main_data_offset(header);
 
     if (main_offset >= frame_bytes.size()) {
@@ -891,14 +883,8 @@ if (!mp3packer::core::detail::prepare_metadata_frame(
 
     // Zero-fill the rest of the frame (so the decoder sees padding bits
     // instead of leftover audio data).
-    const usize zero_start = main_offset + written;
-    if (zero_start < frame_bytes.size()) {
-        const auto offset =
-            static_cast<std::ptrdiff_t>(zero_start);
-        std::fill(frame_bytes.begin() + offset,
-                  frame_bytes.end(),
-                  static_cast<u8>(0));
-    }
+    mp3packer::core::detail::zero_fill_range(
+            frame_bytes, main_offset + written, frame_bytes.size());
 
     return {};
 }
@@ -1051,25 +1037,15 @@ if (!mp3packer::core::detail::prepare_metadata_frame(
     // Without this, stale bytes from the caller's buffer leak
     // into the output stream — only works if the caller pre-zeroed
     // the frame, which is an undocumented precondition.
-    std::fill(
-        frame_bytes.begin() + static_cast<std::ptrdiff_t>(main_start),
-        frame_bytes.begin() + static_cast<std::ptrdiff_t>(main_start + kVbriOff),
-        u8{0});
+    mp3packer::core::detail::zero_fill_range(
+            frame_bytes, main_start, main_start + kVbriOff);
 
     auto rc = write_vbri_header(frame_bytes, main_offset, vbri);
     if (!rc.has_value()) {
         return std::unexpected(rc.error());
     }
-    const usize written = *rc;
-
-    const usize zero_start = main_offset + written;
-    if (zero_start < frame_bytes.size()) {
-        const auto offset =
-            static_cast<std::ptrdiff_t>(zero_start);
-        std::fill(frame_bytes.begin() + offset,
-                  frame_bytes.end(),
-                  static_cast<u8>(0));
-    }
+    mp3packer::core::detail::zero_fill_range(
+            frame_bytes, main_offset + *rc, frame_bytes.size());
     return {};
 }
 
@@ -1102,22 +1078,15 @@ if (!mp3packer::core::detail::prepare_metadata_frame(
         return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
     }
     // Zero the 32-byte gap (see non-preserved variant).
-    std::fill(
-        frame_bytes.begin() + static_cast<std::ptrdiff_t>(main_start),
-        frame_bytes.begin() + static_cast<std::ptrdiff_t>(main_start + kVbriOff),
-        u8{0});
+    mp3packer::core::detail::zero_fill_range(
+            frame_bytes, main_start, main_start + kVbriOff);
     std::memcpy(frame_bytes.data() + main_offset,
                 vbri.raw_body.data(), vbri.raw_body.size());
     write_be32(frame_bytes.data() + main_offset + 10, vbri.byte_count);
     write_be32(frame_bytes.data() + main_offset + 14, vbri.frame_count);
     // Zero-fill any remaining bytes.
-    const usize zero_start = main_offset + vbri.raw_body.size();
-    if (zero_start < frame_bytes.size()) {
-        std::fill(frame_bytes.begin()
-                          + static_cast<std::ptrdiff_t>(zero_start),
-                      frame_bytes.end(),
-                      static_cast<u8>(0));
-    }
+    mp3packer::core::detail::zero_fill_range(
+            frame_bytes, main_offset + vbri.raw_body.size(), frame_bytes.size());
     return {};
 }
 

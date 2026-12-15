@@ -267,6 +267,13 @@ bool val_lang(ParseCtx& c)
 
 bool val_cbr(ParseCtx& c)
 {
+    // "max" revives VbrToCbrConfig::TargetMode::MatchMaximum.
+    if (c.value == "max") {
+        c.o.cbr_match_max   = true;
+        c.o.cbr_target_kbps = 0;
+        return set_mode<CliMode::Cbr>(c);
+    }
+    c.o.cbr_match_max = false;
     // validate the value BEFORE switching mode.
     const auto parsed = parse_bitrate_arg(c.value);
     if (!parsed.has_value()) {
@@ -304,6 +311,53 @@ bool val_seek_toc(ParseCtx& c)
     return true;
 }
 
+bool val_max_candidates(ParseCtx& c)
+{
+    u32 n = 0;
+    if (!parse_uint_strict(c.value, n) || n > 32u) {
+        c.result.error =
+            i18n::trf(i18n::Str::ErrInvalidMaxCandidates, c.value);
+        return false;
+    }
+    c.o.huffman_max_candidates = n;
+    return true;
+}
+bool val_padding_granularity(ParseCtx& c)
+{
+    if (c.value == "slot")  { c.o.padding_granularity = 0; return true; }
+    if (c.value == "byte")  { c.o.padding_granularity = 1; return true; }
+    if (c.value == "2byte") { c.o.padding_granularity = 2; return true; }
+    c.result.error =
+        i18n::trf(i18n::Str::ErrInvalidPaddingGranularity, c.value);
+    return false;
+}
+bool val_encoder_name(ParseCtx& c)
+{
+    if (c.value.empty() || c.value.size() > 9u) {
+        c.result.error =
+            i18n::trf(i18n::Str::ErrInvalidEncoderName, c.value);
+        return false;
+    }
+    for (unsigned char ch : c.value) {
+        if (ch < 0x20u || ch > 0x7Eu) {
+            c.result.error =
+                i18n::trf(i18n::Str::ErrInvalidEncoderName, c.value);
+            return false;
+        }
+    }
+    c.o.encoder_name = std::string{c.value};
+    return true;
+}
+bool val_cbr_margin(ParseCtx& c)
+{
+    u32 n = 0;
+    if (!parse_uint_strict(c.value, n) || n > 64u) {
+        c.result.error = i18n::trf(i18n::Str::ErrInvalidCbrMargin, c.value);
+        return false;
+    }
+    c.o.cbr_safety_margin = n;
+    return true;
+}
 // ---------------------------------------------------------------------------
 //  The option table
 //  ---------------------------------------------------------------------------
@@ -345,6 +399,13 @@ constexpr OptionRule kOptionRules[] = {
     {"--max-frames",   {"", ""},                 true,  false, &val_max_frames},
     {"--chunk-frames", {"", ""},                 true,  false, &val_chunk_frames},
     {"--fill-reservoir-max-raise", {"", ""},     true,  false, &val_fill_max_raise},
+    {"--max-candidates", {"", ""},               true,  false, &val_max_candidates},
+    {"--padding-granularity", {"", ""},          true,  false, &val_padding_granularity},
+    {"--minimize-reservoir", {"-z", ""},         false, false, &set_bool<&CliOptions::minimize_reservoir, true>},
+    {"--vbr-keep-bitrate", {"", ""},             false, false, &set_bool<&CliOptions::vbr_keep_bitrate, true>},
+    {"--encoder-name", {"", ""},                true,  true,  &val_encoder_name},
+    {"--cbr-margin", {"", ""},                  true,  false, &val_cbr_margin},
+    {"--lame-identity", {"", ""},               false, false, &set_bool<&CliOptions::lame_identity, true>},
 
     // ---- values that also accept "--name=value" --------------------------
     {"--vbr-header",   {"", ""},                 true,  true,  &val_vbr_header},

@@ -10,6 +10,16 @@
 //  Если будущий инструмент захочет удалить неиспользуемые расширения,
 //  он может опираться на этот маркер.
 //
+// MP3PACKER_SIMD_SEAM marks a per-ISA entry point that deliberately
+// forwards to the portable multi-symbol core implementation. Huffman
+// bit emission/decoding is inherently sequential (each code's length
+// determines where the next begins), so no SIMD kernel exists for it.
+// The seam is kept so a future multi-symbol kernel can be plugged in
+// without touching parse.cpp / frame_packer.cpp. Audit: grep the macro.
+#ifndef MP3PACKER_SIMD_SEAM
+#  define MP3PACKER_SIMD_SEAM  /* sequential-by-nature ISA forwarder */
+#endif
+
 #ifndef MP3PACKER_API_EXTENSION
 #  define MP3PACKER_API_EXTENSION  /* расширение API (только для внешнего использования) */
 #endif
@@ -574,7 +584,7 @@ inline constexpr u32 kMpegSyncMask     = 0xFFE00000u;
 inline constexpr u32 kMpegSyncPrefix16 = 0xFFE0u;
 
 /// Mask for the top 16 bits of a 32-bit header word.
-inline constexpr u32 kMpegSyncPrefix16Mask = 0xFFFF0000u;
+inline constexpr MP3PACKER_API_EXTENSION u32 kMpegSyncPrefix16Mask = 0xFFFF0000u;
 
 /// Maximum size of a single MPEG-1/2 Layer III frame in bytes,
 /// including the 4-byte header. The largest valid value occurs at

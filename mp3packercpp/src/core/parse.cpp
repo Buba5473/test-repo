@@ -100,7 +100,7 @@ inline constexpr u32 kNumSfbShortTotal = static_cast<u32>(kMaxScalefactors);
 //  Scalefactor-length tables (MPEG-1)
 // ---------------------------------------------------------------------------
 //
-//  The number of bits used to encode scalefactors depends on:
+//  The number of bits needed for scalefactors depends on:
 //    - scalefac_compress (4 bits, MPEG-1)
 //    - block type (long vs. short)
 //    - sample rate (for long blocks: which bands use slen1 vs. slen2)
@@ -194,7 +194,8 @@ decode_syncsafe28(const u8* p) noexcept
 
 /// Read the ID3v2 header from the start of `data`.
 [[nodiscard]] std::optional<Id3v2Tag>
-try_read_id3v2(ByteView data, usize max_size) noexcept
+try_read_id3v2(ByteView data, usize max_size,
+             bool* out_too_large = nullptr) noexcept
 {
     if (data.size() < kId3v2HeaderSize) {
         return std::nullopt;
@@ -211,13 +212,15 @@ try_read_id3v2(ByteView data, usize max_size) noexcept
     tag.body_offset   = kId3v2HeaderSize;
 
     if (tag.size > max_size) {
-        return std::nullopt;
-    }
+            // Report the reason so parse_chunked() can map it to Id3v2TooLarge
+            // without decoding the size field a second time.
+            if (out_too_large != nullptr) *out_too_large = true;
+            return std::nullopt;
+        }
     // A conforming ID3v2 size field is syncsafe: bit 7 of every
     // byte is clear. Any high bit set means the tagger wrote a
     // plain big-endian size, which decode_syncsafe28() masked.
-    // The old size<=3 probe was unreachable: a syncsafe value
-    // <= 3 implies all four bytes are <= 3, so BE reads equal.
+    
     const u8* sz = data.data() + 6;
     if (((sz[0] | sz[1] | sz[2] | sz[3]) & 0x80u) != 0u) {
         const u32 be_size = read_be32(sz);
@@ -273,8 +276,8 @@ decode_slen_mpeg2(std::uint32_t sfc) noexcept
 //  MPEG-2 LSF scalefactor group layout (ISO/IEC 13818-3 §2.7.1)
 // ---------------------------------------------------------------------------
 //  Shared by compute_scalefactor_bits_mpeg2() (bit counting) and the
-//  scalefactor value decoder in decode_frame(). Previously the 6/5/5/5,
-//  4/4/2/2 and mixed 1/4/2/2 groupings were open-coded in both places.
+//  scalefactor value decoder in decode_frame(): the 6/5/5/5, 4/4/2/2 and
+//  mixed 1/4/2/2 groupings are defined exactly once.
 // ---------------------------------------------------------------------------
 struct Mpeg2SfGroup { u8 count; u8 slen_index; };
 
@@ -516,13 +519,36 @@ inline void rollback_reservoir_for_metadata(ParseContext&      ctx,
                                            const FrameHeader& h) noexcept
 {
     (void)h;
-    // Exact restore of the pre-append (head, size) pair. The old
-    // `size -= added` left `head` advanced whenever append_to_reservoir()
-    // had wrapped, so the logical window silently lost its oldest bytes.
+    // Exact restore of the pre-append (head, size) pair: a plain
+    // `size -= added` would leave `head` advanced after a wrap.
     ctx.reservoir_head = ctx.reservoir_head_prev;
     ctx.reservoir_size = ctx.reservoir_size_prev;
 }
 
+// ---------------------------------------------------------------------------
+//  Frame-scoped arena rollback (RAII)
+// ---------------------------------------------------------------------------
+//  A frame reserves arena space per granule/channel. Truncating to the
+//  CURRENT granule's offset leaves earlier granules of the same discarded
+//  frame in the arena forever. Snapshot all three sizes at frame entry.
+struct ArenaFrameGuard {
+    FrameArena* a{nullptr};
+    usize bv{0}, c1{0}, sf{0};
+    bool committed{false};
+    explicit ArenaFrameGuard(FrameArena* ar) noexcept
+        : a(ar)
+        , bv(ar ? ar->big_values.size() : 0)
+        , c1(ar ? ar->count1.size() : 0)
+        , sf(ar ? ar->scalefac_bits.size() : 0) {}
+    void rollback() noexcept {
+        if (a == nullptr) return;
+        a->truncate_big_values(bv);
+        a->truncate_count1(c1);
+        a->truncate_scalefac_bits(sf);
+    }
+    void commit() noexcept { committed = true; }
+    ~ArenaFrameGuard() { if (!committed) rollback(); }
+};
 // ---------------------------------------------------------------------------
 //  Decode one frame into a DecodedFrame
 // ---------------------------------------------------------------------------
@@ -623,6 +649,8 @@ decode_frame(ParseContext&         ctx,
     BitReader mr{std::span<const u8>{main_data.data(), main_data.size()}};
 
     // ---- Per-granule/channel decode --------------------------------------
+    // Rolls the WHOLE frame back on any error path below.
+    ArenaFrameGuard arena_guard{ctx.arena.get()};
     const usize granules  = header.granules();
     const usize channels  = header.channels();
 
@@ -677,7 +705,7 @@ decode_frame(ParseContext&         ctx,
                         done += take;
                     }
                     if (!mr.ok()) {
-                        ctx.arena->truncate_scalefac_bits(sf_ref.offset);
+                        arena_guard.rollback();   // scalefactor bits truncated
                         return std::unexpected(ParseError::TruncatedMainData);
                     }
                 }
@@ -779,8 +807,7 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
                 ptrace("bv-res", gr, ch, bv_span.size());
                 auto bv_rc = decode_big_values_regions_into(mr, regs, bv_span);
                 if (!bv_rc.has_value()) {
-                    ctx.arena->truncate_big_values(bv_ref.offset);
-                    ctx.arena->truncate_scalefac_bits(sf_ref.offset);
+                    arena_guard.rollback();   // big_values decode failed
                     {
                         if (cfg.debug_parse) {
                 const auto _err_view = to_string(bv_rc.error());
@@ -856,7 +883,15 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
                 max_quads, remaining_bits);
             std::fflush(stderr);
 #endif
-                auto batch_rc = decode_count1_batched(
+                #if defined(MP3PACKER_SELFTEST_TRACE) && MP3PACKER_SELFTEST_TRACE
+                            std::fprintf(stderr,
+                                "[parse] c1-budget: part3=%u before=%u remaining=%u "
+                                "max_quads=%u bv_pairs=%u\n",
+                                part3_bits, before_batch, remaining_bits,
+                                max_quads, n_big_pairs);
+                            std::fflush(stderr);
+                #endif
+                            auto batch_rc = decode_count1_batched(
                         mr,
                         gc.count1table_select,
                         max_quads,
@@ -867,9 +902,7 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
                         // granule/channel: count1, big_values, scalefac.
                         // Each vector returns to its own pre-reserve size,
                         // so earlier granules stay intact.
-                        ctx.arena->truncate_count1(c1_ref.offset);
-                        ctx.arena->truncate_big_values(bv_ref.offset);
-                        ctx.arena->truncate_scalefac_bits(sf_ref.offset);
+                        arena_guard.rollback();   // count1 decode failed
                         return std::unexpected(
                             ParseError::HuffmanDecodeFailed);
                     }
@@ -981,7 +1014,7 @@ const u16 expected = *expected_rc;
     if (current_main > 0) {
         append_to_reservoir(ctx, data.data() + main_data_pos, current_main);
     }
-
+    arena_guard.commit();
     return frame;
 }
 
@@ -1163,21 +1196,18 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
 
     // ---- Detect leading ID3v2 tag -----------------------------------------
     if (cfg_.skip_id3v2) {
-        if (data.size() >= kId3v2HeaderSize
-            && std::memcmp(data.data(), kId3v2Magic.data(), 3) == 0)
-        {
-            const u32 tag_size = decode_syncsafe28(data.data() + 6);
-            if (tag_size > cfg_.max_id3v2_size) {
-                return std::unexpected(ParseError::Id3v2TooLarge);  // Descriptive error
+            // ONE decode: try_read_id3v2 owns the syncsafe/BE fallback, the
+            // sanity cap and the footer, and reports why it declined.
+            bool too_large = false;
+            if (auto id3 = try_read_id3v2(data, cfg_.max_id3v2_size, &too_large)) {
+                meta.id3v2 = *id3;
+                ctx.stats.has_id3v2 = true;
+                ctx.stats.bytes_skipped_id3v2 = id3->total_size();
+                ctx.cursor = id3->total_size();
+            } else if (too_large) {
+                return std::unexpected(ParseError::Id3v2TooLarge);
             }
         }
-        if (auto id3 = try_read_id3v2(data, cfg_.max_id3v2_size)) {
-            meta.id3v2 = *id3;
-            ctx.stats.has_id3v2 = true;
-            ctx.stats.bytes_skipped_id3v2 = id3->total_size();
-            ctx.cursor = id3->total_size();
-        }
-    }
 
     // ---- Detect trailing ID3v1 / APE / Lyrics3 ----------------------------
     if (data.size() >= kId3v1TagSize) {
@@ -1251,9 +1281,9 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
         chunk = std::vector<DecodedFrame>{};
         return ok;
     };
-    // Shared bad-frame handler for the sync-mismatch and bad-header paths.
-    // Both used to carry ~35 identical lines of resync / tolerate / strict
-    // logic. Returns: 0 = skip one byte and continue, 1 = trailing garbage
+    // Shared bad-frame handler for the sync-mismatch and bad-header paths
+    // (one resync / tolerate / strict implementation).
+    // Returns: 0 = skip one byte and continue, 1 = trailing garbage
     // (stop the stream), 2 = hard error (caller supplies its ParseError).
     auto handle_bad_frame = [&](const char* tail_what,
                                 const char* gap_what) -> int {
@@ -1320,6 +1350,7 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
                             ctx.cursor, nested->total_size(),
                             ctx.stats.frames_parsed);
                     }
+                    ctx.stats.bytes_skipped_id3v2 += nested->total_size();
                     ctx.cursor += nested->total_size();
                     continue;
                 }
@@ -1373,8 +1404,9 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
                     return std::unexpected(ParseError::InconsistentStream);  // Descriptive error
                 }
                 ctx.stats.frames_skipped++;
-                ctx.channel_mode = h.mode;
-                ctx.stats.channel_mode = h.mode;
+                // The reference mode must NOT follow a SKIPPED frame: adopting a corrupt
+                // Mono header would make every following valid Stereo frame mismatch
+                // again, skipping alternate frames to end of file.
                 ctx.stats.bytes_skipped_bad += h.frame_bytes();
                 ctx.cursor += h.frame_bytes();
                 continue;

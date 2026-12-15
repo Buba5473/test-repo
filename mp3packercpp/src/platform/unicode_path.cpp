@@ -283,6 +283,20 @@ is_invalid_windows_char(std::uint8_t b) noexcept
         || b == '*';
 }
 
+/// ONE classification shared by sanitize_filename() (replaces the char)
+/// and validate_component() (rejects the name): control characters, the
+/// path separator, and — on Windows — the reserved punctuation set.
+[[nodiscard]] constexpr bool
+invalid_component_cp(std::uint32_t cp) noexcept
+{
+    if (cp < 0x20u) return true;
+    if (cp == static_cast<std::uint32_t>(u8'/')) return true;
+#if MP3PACKER_PLATFORM_WINDOWS
+    if (cp < 0x80u
+        && is_invalid_windows_char(static_cast<std::uint8_t>(cp))) return true;
+#endif
+    return false;
+}
 /// Is the given ASCII byte a slash character (either direction)?
 [[nodiscard]] constexpr bool
 is_slash(char8_t c) noexcept
@@ -322,9 +336,8 @@ ascii_iequals(std::u8string_view a, std::u8string_view b) noexcept
 // ---------------------------------------------------------------------------
 //
 //  HFS+ stores filenames in NFD; APFS preserves the given form but
-//  compares normalization-insensitively. Instead of shipping a partial
-//  Unicode Character Database (the previous stub did nothing at all),
-//  we delegate to the platform's own complete implementation.
+//  compares normalization-insensitively. We delegate to the platform's
+//  own complete implementation instead of shipping a partial UCD.
 //
 //  On Linux/BSD/Windows no normalization is applied — that is the
 //  correct behaviour for those filesystems, not a missing feature.
@@ -333,9 +346,9 @@ ascii_iequals(std::u8string_view a, std::u8string_view b) noexcept
 // ---------------------------------------------------------------------------
 //  Shared CoreFoundation plumbing
 // ---------------------------------------------------------------------------
-//  UTF-8 -> CFString -> mutable copy -> transform -> UTF-8. cf_normalize()
-//  and unicode_to_lower() used to carry ~30 identical lines of
-//  create / copy / get-bytes / release each; only the transform differed.
+//  UTF-8 -> CFString -> mutable copy -> transform -> UTF-8. One plumbing
+//  helper serves cf_normalize() and unicode_to_lower(); only the
+//  transform differs.
 //
 //  keep_original_on_failure selects the fallback: normalization returns
 //  an empty string (caller keeps the original path), case folding returns
@@ -445,7 +458,6 @@ unicode_to_lower(std::u8string_view s) noexcept
 //  UTF-8 boundary helpers (shared by sanitize / abbreviate)
 // ---------------------------------------------------------------------------
 //  Truncating a UTF-8 string must never split a multi-byte sequence.
-//  The back-off / advance loops used to be open-coded four times.
 /// Last lead-byte boundary at or before `pos`. Returns s.size() when
 /// pos is already at (or past) the end — nothing to truncate.
 [[nodiscard]] constexpr std::size_t
@@ -1006,26 +1018,7 @@ sanitize_filename(const fs::path& p,
             continue;
         }
 
-        const std::uint32_t v = *cp;
-        bool replace = false;
-
-        if (v < 0x20u) {
-            // NUL and control characters (0x01..0x1F) are forbidden on
-            // every platform — they corrupt logs and shell pipelines.
-            replace = true;
-        }
-        else if (v == static_cast<std::uint32_t>(u8'/')) {
-            // Path separator: cannot appear inside a filename.
-            replace = true;
-        }
-#if MP3PACKER_PLATFORM_WINDOWS
-        else if (v < 0x80u
-                 && is_invalid_windows_char(static_cast<std::uint8_t>(v)))
-        {
-            replace = true;
-        }
-#endif
-
+        const bool replace = invalid_component_cp(*cp);
         if (replace) {
             out.push_back(repl);
         } else {
@@ -1179,16 +1172,9 @@ validate_component(std::u8string_view name) noexcept
             return std::unexpected(PathError::InvalidUtf8);  // Descriptive error
         }
 
-#if MP3PACKER_PLATFORM_WINDOWS
-        // Windows forbids < > : " / \ | ? * in filenames. On POSIX
-        // these are all legal; only '/' and NUL are forbidden, and
-        // '/' is caught by sanitize_filename.
-        if (*cp < 0x80u && is_invalid_windows_char(
-                static_cast<std::uint8_t>(*cp)))
-        {
-            return std::unexpected(PathError::InvalidCharacter);  // Descriptive error
+        if (invalid_component_cp(*cp)) {
+            return std::unexpected(PathError::InvalidCharacter);
         }
-#endif
         i += consumed;
     }
 

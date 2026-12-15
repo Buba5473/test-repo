@@ -382,11 +382,15 @@ struct XingWriterConfig {
     /// Encoder identifier to embed in the LAME tag. Must be 9 characters
     /// or fewer (will be NUL-padded, not NUL-terminated if 9 chars).
     std::string_view encoder_name{"mp3packr"};
+    /// Synthesize a "LAME<major>.<minor>" identifier from the version
+    /// fields below instead of writing encoder_name. OFF by default: a
+    /// re-packer must not claim to be a different encoder. Source tags
+    /// are still copied verbatim by preserve_source_lame_tag().
+    bool synthesize_lame_identity{false};
 
-    /// Major / minor version numbers embedded into the synthesized
-    /// `"LAME<major>.<minor:03>"` identifier when `encoder_name` is
-    /// the default `"mp3packr"`. Ignored when `encoder_name` is set
-    /// to a custom identifier.
+    /// Consulted only when synthesize_lame_identity is set: major/minor
+    /// version numbers embedded into the synthesized
+    /// `"LAME<major>.<minor:03>"` identifier. Ignored otherwise.
     u8 lame_major_version{3};
     u8 lame_minor_version{100};
 
@@ -410,7 +414,7 @@ struct XingWriterConfig {
 
     /// When true and the source carried a VBRI, the
     /// optimizer prefers write_vbri_into_first_frame_preserved()
-    /// (reuse raw_body, patch counts) over the from-scratch
+    /// (reuse raw_body, update counts) over the from-scratch
     /// write_vbri_into_first_frame(). See VbriHeaderFull::raw_body
     /// for the stale-TOC caveat. Default: false — a fresh VBRI with
     /// a correct TOC is safer for size-changing outputs.
@@ -602,13 +606,11 @@ write_lame_tag(MutableByteView          out,
 
 /// Build a LAME tag from writer configuration and stream stats.
 ///
-/// `abr_bitrate_kbps` overrides the tag's `abr_bitrate` field for
-/// ABR conversions. The previous version hard-coded 128 kbps
-/// regardless of the actual target — LAME-compatible validators
-/// would reject such a tag as inconsistent with the real stream.
-/// Pass the actual output average (e.g. stats.output_bitrate_avg_kbps)
-/// for ABR; leave 0 for other VBR methods or when unknown (falls
-/// back to the legacy 128).
+/// `abr_bitrate_kbps` overrides the tag's `abr_bitrate` field for ABR
+/// conversions. Pass the actual output average (e.g.
+/// stats.output_bitrate_avg_kbps); a hard-coded value would be
+/// rejected by LAME-compatible validators as inconsistent with the
+/// real stream. Leave 0 for other VBR methods or when unknown.
 [[nodiscard]] LameTag
 make_lame_tag(const XingWriterConfig& cfg,
               u32                     frame_count,

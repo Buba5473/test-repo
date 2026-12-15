@@ -740,9 +740,9 @@ static constexpr uint8_t huff_val_r14[] = {
 // ---- count1 table A ----
 // The (1,1,1,1) magnitude symbol (index 15) MUST be (0x0001, 6):
 // Kraft = 1.0, prefix-free, and matches FFmpeg master
-// mpa_quad_codes[0] / mpa_quad_bits[0]. Historical copies with
-// (0x000E, 4) violate Kraft; hand-edited (0x000F, 6) collides
-// with A[12] = (0x0007, 5)'s prefix.
+// mpa_quad_codes[0] / mpa_quad_bits[0]. The alternatives are wrong:
+// (0x000E, 4) violates Kraft and (0x000F, 6) collides with the
+// prefix of A[12] = (0x0007, 5).
 static constexpr uint32_t huff_count1_code_A[] = {
     0x0001, 0x0005, 0x0004, 0x0005, 0x0006, 0x0005, 0x0004, 0x0004,
     0x0007, 0x0003, 0x0006, 0x0000, 0x0007, 0x0002, 0x0003, 0x0001,
@@ -1121,7 +1121,7 @@ constexpr HuffmanTable _make_count1_view(
     return v;
 }
 
-// ---- Template-metaprogrammed instantiation (replaces 32 lines) ----
+// ---- Template-metaprogrammed instantiation ----
 template <std::size_t... Is>
 constexpr auto make_fast_array(std::index_sequence<Is...>) noexcept {
     return std::tuple{_build_fast<Is>()...};

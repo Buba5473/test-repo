@@ -197,7 +197,7 @@ mp3packer [опции] /music/library/ [-o /optimized/]
 | `--shrink` | Включить понижение (по умолчанию) |
 | `-b, --min-bitrate N` | Поднять минимальный битрейт до N kbps |
 | `-r` | Push-backward: сбрасывать резервуар на каждом кадре (byte-aligned, стримингово-дружелюбно) |
-| `-R` | Push-forward: копить максимум в резервуаре (минимальный файл) |
+| `-R` | Push-forward: максимизирующее размещение резервуара. Байтовая раскладка совпадает с дефолтом; флаг открывает `--fill-reservoir` |
 | `--max-frames N` | Ограничить число обрабатываемых кадров на файл (0 = без лимита) |
 | `--dry-run` | Модификатор: выбранный режим без записи результата (сам по себе — как `--estimate`) |
 
@@ -785,6 +785,74 @@ cmake --build build-bench --parallel
 
 ---
 
+## Модель памяти и семантика размещения
+
+| Аспект | Поведение |
+| :--- | :--- |
+| Входной файл | Читается в память целиком (`read_file_bytes`). |
+| `--chunk-frames N` | Ограничивает структуры кадров/упаковки до O(N · frame_size), **не** входной буфер. |
+| Fallback chunking | `--verify`, `--fill-reservoir` и переклассификация CBR→VBR отключают chunking; печатается предупреждение (`OptimizeStats::chunked_fallback`). |
+| `-R` | Максимизирующее размещение + гейт `--fill-reservoir`. Байтовая раскладка совпадает с дефолтом: при `maximize_carryover` подсказки резервуара нейтральны по построению. |
+| `-r`, `-z` | Сбрасывают резервуар на каждом кадре. |
+| `soft_reservoir_limit` | Соблюдается и солвером, и упаковщиком (`ByteReservoirPool::borrowable`). |
+| План резервуара | `pack_all_frames()` исполняет план солвера; байтовый greedy — fallback для конвертеров/`--recompress`. План инвалидируется на каждом чанке. |
+| `--estimate` | Использует тот же итеративный shrink, что и `--optimize`, включая частичное понижение. |
+| `--seek-toc` | Смещение относительно начала аудио; прибавьте размер ID3v2. |
+| LAME-тег | По умолчанию `mp3packr`; «LAME…» — только по `synthesize_lame_identity`. |
+
+### Реанимированные ручки библиотеки
+
+`--max-candidates`, `--padding-granularity`, `-z/--minimize-reservoir`,
+`--vbr-keep-bitrate`, `--cbr max`, `-vv` → `decode_scalefactors`.
+Подсказки резервуара (`reservoir_hint`) потребляются солвером и значимы для
+внешних конфигураций с `maximize_carryover = false`.
+
+---
+
+## Обработка ошибок и диагностика
+
+| Ситуация | Поведение |
+| :--- | :--- |
+| OOM в диагностических prefix sums | Буферы очищаются, `prefix_sums_available()` → false, `ReservoirStats::prefix_sum_failures` растёт. **Результат `solve()` остаётся валидным** — `verify_round_trip()` перепроверяет через `reservoir_step()` и этих буферов не читает. |
+| Окно > `kMaxWindowFrames` | Prefix sums пропускаются (не ошибка), флаг доступности снят. |
+| Ошибка декодирования гранулы | `ArenaFrameGuard` откатывает **весь кадр** по снапшоту трёх размеров арены; «мусорных хвостов» от отброшенных кадров не остаётся. |
+| Битый заголовок с другим режимом каналов | Кадр пропускается, **эталонный режим не меняется** — каскадного пропуска каждого второго валидного кадра нет. |
+| Потоки в prefix sums | Тела воркеров не аллоцируют и пишут в дизъюнктные диапазоны; `thread::join()` даёт happens-before между фазами. `hardware_concurrency()` вызывается только на threaded-пути. |
+| Shrink не сошёлся | Бинарный поиск сохраняет **наибольший выполнимый префикс** пониженной раскладки; полный откат — только если и исходная раскладка невыполнима. |
+
+### Отклонённые оптимизации (с обоснованием)
+
+| Предложение | Почему не применено |
+| :--- | :--- |
+| `vpermb` / `vpermi2b` вместо `vpgatherdd` | Требует AVX512-**VBMI**, которого проект сознательно не требует ради Skylake-X / Cascade Lake. После отсечения батчей через `candidate_tables_for()` большая часть выигрыша исчезает. |
+| Плотный `uint16 cost_base` | Ломает ABI `HuffmanTable` и требует регенерации таблиц. Дизайн: `span<const u16>` на 257 элементов (последний — sentinel против OOB gather со scale=2), gather 32-битных слов + маска низких 16 бит. |
+| Двухуровневая таблица длинных кодов | Путь редкий (escape-символы таблиц 13/15). Дизайн: compile-time индекс `(code,len,x,y)`, отсортированный по коду, бинарный поиск вместо линейных 256 итераций; требует нового поля в публичной структуре. |
+| `fmt` как fallback для `std::print` | Дублировало бы весь форматирующий слой; C++23 — сознательное требование (см. Troubleshooting). |
+| Возврат `std::expected` из `compute_prefix_sums` | Сломало бы публичный `void … noexcept` и всех вызывающих; заменено наблюдаемым флагом + счётчиком. |
+
+---
+
+## Полнота верификации и размещения (stage 4)
+
+| Аспект | Поведение |
+| :--- | :--- |
+| `--verify` | Доходит до **всех** слоёв: структурный re-parse, per-granule `verify_granule_recompression`, план резервуара в конвертерах, `bitrate_ctrl.verify_application`. |
+| `-r` / `-R` | Пробрасываются в `vbr_to_cbr.placement` и `cbr_to_vbr.placement`, поэтому действуют и при `--cbr` / `--abr` / `--vbr`. |
+| `--cbr-margin N` | Запас авто-выбора CBR-цели; явный `--cbr N` его не использует. |
+| `--encoder-name` / `--lame-identity` | Управление идентификатором в LAME-теге. |
+| `-vv` | Блок «Конфигурация»: placement, padding, VBR-заголовок, SIMD ISA; `--version -v` печатает язык. |
+| VBRI preserve | `--preserve-vbri-body` работает и в chunked-режиме. |
+
+### Единые реализации (устранённые дубли)
+
+`detail::place_vbr_slot` (эмиссия XING/VBRI для обоих путей), `detail::zero_fill_range` (5 мест), `mpeg_tables::frame_overhead_bytes` (геометрия кадра), `detail::reserve_workers` / `join_all`, `invalid_component_cp` (sanitize + validate), `try_read_id3v2` (единственный ID3-декод), `display_path` / `display_basename`.
+
+### SIMD-заглушки
+
+Шесть per-ISA `huffman_{decode,encode}_big_values_*` помечены макросом **`MP3PACKER_SIMD_SEAM`**: побитовая эмиссия/декод Хаффмана принципиально последовательны (длина кода определяет начало следующего), поэтому SIMD-ядра для них не существует. Шов сохранён для будущего multi-symbol ядра; аудит — `grep MP3PACKER_SIMD_SEAM`.
+
+---
+
 ## Ограничения
 
 ### Что **не** поддерживается
@@ -843,7 +911,7 @@ cmake --build build-bench --parallel
 | CRC re-computation | ✅ | Табличный CRC-16 (0x8005), `core/crc_table.hpp`; покрытие `header[2..3]` + side info (ISO 11172-3 / LAME) |
 | Three-region `table_select` | ✅ | Реализована region-aware рекомпрессия (`recompress_big_values_regions` + `recompress_granule_channel` в `optimizer.cpp`) |
 | Full scalefactor decoding | ✅ | `cfg.decode_scalefactors = true` |
-| `reservoir_hint` от BitrateController | ✅ | Передаётся в solver через `FrameInput::reservoir_hint` |
+| `reservoir_hint` от BitrateController | ✅ | Передаётся и потребляется solver'ом; при `maximize_carryover=true` нейтрален по построению (значим для внешних конфигов с `maximize=false`) |
 | Mode switching (Stereo↔Joint↔Dual) | ✅ | Адаптируется между 2-канальными режимами автоматически; Mono↔Stereo — ошибка (или `--tolerate-bad-frames`) |
 | CRC verification | ✅ | `FramePacker::verify_packed_frame` сравнивает вычисленный CRC с записанным (MPEG-1) |
 

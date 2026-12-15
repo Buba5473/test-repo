@@ -81,6 +81,32 @@ Bitrate control:
   --no-shrink         Keep the input bitrate layout (disable the
                       per-frame bitrate lowering of --optimize).
   --shrink            Re-enable per-frame bitrate lowering (default).
+--max-candidates N  Evaluate at most N candidate Huffman tables per
+                    region (1..32) instead of all 30. Faster, marginally
+                    larger output. 0 (default) = exhaustive search.
+--padding-granularity G
+                    slot (default, preserve source) | byte | 2byte.
+-z, --minimize-reservoir
+                    Drain the reservoir after every frame. Largest
+                    output, smallest decoder buffer requirement.
+--vbr-keep-bitrate  With --vbr: keep the source bitrate indices.
+--cbr max         Match the source's maximum bitrate.
+--cbr-margin N    Head-room (bytes) added to the largest payload when
+                  AUTO-selecting a CBR target (0..64, default 4).
+                  An explicit --cbr N ignores this margin.
+--encoder-name S  LAME-tag encoder identifier (1..9 ASCII chars).
+--lame-identity   Write "LAME<maj>.<min>" instead of the encoder name.
+--vbr-header KIND   VBR metadata flavour for VBR/ABR output:
+                    xing (default) | vbri | none.
+--no-fill-reservoir Disable the fill-reservoir transform (default).
+
+Notes:
+  -R selects the maximizing placement and gates --fill-reservoir; its
+  byte layout matches the default. -r and -z flush the reservoir.
+  --seek-toc prints an offset relative to the AUDIO start (add the ID3v2
+  size for an absolute file offset). The whole input file is read into
+  memory; --chunk-frames bounds frame/packing structures, not that buffer.
+
 Output options:
   -o, --output PATH   Output file (single-file mode) or directory (batch).
   -f, --force         Overwrite existing output files.
@@ -373,6 +399,20 @@ Exit codes:
     "invalid --depth value: '{}' (expected: quick | full)",
     "invalid --fuzz-lite value: '{}' (expected 0..1000000)",
     "invalid ABR bitrate: '{}'",
+    "invalid --max-candidates value: '{}' (expected 0..32)",
+    "invalid --padding-granularity value: '{}' (expected: slot | byte | 2byte)",
+    "warning: --chunk-frames disengaged; the whole stream was buffered "
+    "(fill-reservoir look-ahead, --verify, or a CBR->VBR reclassification)",
+    "warning: no feasible lowered bitrate layout; the input layout was kept",
+    "warning: --fill-reservoir ran out of donor frames or iterations; "
+    "the reservoir may still be infeasible",
+        "invalid --encoder-name value: '{}' (expected 1..9 printable ASCII)",
+        "invalid --cbr-margin value: '{}' (expected 0..64)",
+        "─── Configuration ─────────────────────────────────────",
+        "  Placement         : {}",
+        "  Padding           : {}",
+        "  VBR header        : {}",
+        "  SIMD ISA          : {}",
 }};
 
 // ---------------------------------------------------------------------------
@@ -425,6 +465,33 @@ constexpr std::array<std::string_view, kStrCount> kRu = {{
 
   --no-shrink         Сохранить раскладку битрейтов входа.
   --shrink            Включить покадровое понижение (по умолчанию).
+--max-candidates N  Оценивать не более N таблиц-кандидатов Хаффмана
+                    на регион (1..32) вместо всех 30. Быстрее, файл
+                    чуть больше. 0 (по умолчанию) = полный перебор.
+--padding-granularity G
+                    slot (по умолчанию, сохранить исходный) | byte | 2byte.
+-z, --minimize-reservoir
+                    Сбрасывать резервуар после каждого кадра. Файл
+                    больше, требования к буферу декодера минимальны.
+--vbr-keep-bitrate  С --vbr: сохранить исходные индексы битрейта.
+--cbr max         Совпасть с максимальным битрейтом источника.
+--cbr-margin N    Запас в байтах к максимальному payload при АВТО-выборе
+                  CBR-цели (0..64, по умолчанию 4).
+                  Явный --cbr N этот запас не использует.
+--encoder-name S  Идентификатор энкодера в LAME-теге (1..9 ASCII).
+--lame-identity   Писать "LAME<maj>.<min>" вместо имени энкодера.
+--vbr-header KIND   Тип VBR-метаданных для VBR/ABR-вывода:
+                    xing (по умолчанию) | vbri | none.
+--no-fill-reservoir Отключить transform fill-reservoir (по умолчанию).
+
+Примечания:
+  -R выбирает максимизирующее размещение и разрешает --fill-reservoir;
+  байтовая раскладка совпадает с режимом по умолчанию. -r и -z
+  сбрасывают резервуар. --seek-toc печатает смещение относительно начала
+  АУДИО (прибавьте размер ID3v2 для абсолютного смещения). Входной файл
+  читается в память целиком; --chunk-frames ограничивает структуры
+  кадров/упаковки, но не входной буфер.
+
 Опции вывода:
   -o, --output PATH   Файл вывода (один файл) или каталог (пакетный режим).
   -f, --force         Перезаписывать существующие файлы.
@@ -716,6 +783,21 @@ constexpr std::array<std::string_view, kStrCount> kRu = {{
     "неверное значение --depth: '{}' (ожидается: quick | full)",
     "неверное значение --fuzz-lite: '{}' (ожидается 0..1000000)",
     "неверный битрейт ABR: '{}'",
+    "неверное значение --max-candidates: '{}' (ожидается 0..32)",
+    "неверное значение --padding-granularity: '{}' (ожидается: slot | byte | 2byte)",
+    "предупреждение: --chunk-frames отключён; поток буферизован целиком "
+    "(look-ahead fill-reservoir, --verify или переклассификация CBR->VBR)",
+    "предупреждение: выполнимой пониженной раскладки битрейтов нет; "
+    "сохранена исходная раскладка",
+    "предупреждение: --fill-reservoir исчерпал кадры-доноры или итерации; "
+    "резервуар может остаться невыполнимым",
+        "неверное значение --encoder-name: '{}' (ожидается 1..9 печатных ASCII)",
+        "неверное значение --cbr-margin: '{}' (ожидается 0..64)",
+        "─── Конфигурация ──────────────────────────────────────",
+        "  Размещение        : {}",
+        "  Padding           : {}",
+        "  VBR-заголовок     : {}",
+        "  SIMD ISA          : {}",
 }};
 
 static_assert(kEn.size() == kStrCount);
@@ -771,8 +853,8 @@ std::optional<Lang> parse_lang_code(std::string_view code) noexcept
             : c;
     }
 
-    // A prefix matches only when followed by end-of-string, '_' or '-'. Bare
-    // std::strncmp("en", "engineering", 2) == 0 used to mis-detect non-locale
+    // A prefix matches only when followed by end-of-string, '_' or '-', so
+    // a bare strncmp("en", "engineering", 2) cannot mis-detect non-locale
     // strings as English.
     auto has_lang_prefix = [&](const char* p) -> bool {
         const std::size_t plen = std::strlen(p);

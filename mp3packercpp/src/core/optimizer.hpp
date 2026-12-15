@@ -204,9 +204,8 @@ to_string(VbrHeaderType t) noexcept
 //  Reservoir failure diagnostics
 // ============================================================================
 //
-//  OptimizeError::ReservoirSolveFailed carries no payload, so the CLI
-//  used to report a bare "reservoir solve failed". This record pins the
-//  first frame that cannot be served, with the exact bit accounting.
+//  OptimizeError::ReservoirSolveFailed carries no payload. This record
+//  pins the first frame that cannot be served, with exact bit accounting.
 //  Retrieved via Mp3Optimizer::last_reservoir_failure() after a failed
 //  optimize() / analyze_parsed() call.
 struct ReservoirFailureInfo {
@@ -499,6 +498,16 @@ struct OptimizeStats {
     /// API extension (external use only): mirrors frames_skipped for external consumers; not read in-tree.
     usize warnings{0};
     bool  was_cancelled{false};
+    /// --chunk-frames was requested but the pipeline fell back to the
+    /// whole-stream path (fill look-ahead, --verify, or a CBR->VBR
+    /// reclassification). Peak memory is then O(n), not O(chunk_frames).
+    bool chunked_fallback{false};
+    /// shrink_frame_bitrates() found no feasible lowered layout and kept
+    /// the input bitrate layout.
+    bool shrink_rolled_back{false};
+    /// apply_fill_reservoir() exhausted its donors or iteration budget
+    /// before the reservoir preflight passed.
+    bool fill_reservoir_incomplete{false};
     // Convenience: VBR family includes both VBR and ABR.
     [[nodiscard]] constexpr bool is_vbr_family() const noexcept {
         return output_mode == BitrateMode::VBR
@@ -526,9 +535,9 @@ struct OptimizeResult {
     /// XING header written to the output, if any.
     std::optional<XingHeaderFull> written_xing;
 
-    [[nodiscard]] constexpr bool empty() const noexcept {
-        return output.empty();
-    }
+    [[nodiscard]] MP3PACKER_API_EXTENSION constexpr bool empty() const noexcept {
+            return output.empty();
+        }
 };
 
 // ============================================================================
@@ -940,11 +949,16 @@ namespace detail {
 /// by its main_data_begin field width and its own audio size.
 struct ByteReservoirPool {
     usize bytes{0};
+    /// Cap the carry by the next frame's main_data_begin field width,
+    /// its own audio size AND the configured soft reservoir limit, so
+    /// packer and solver honour soft_reservoir_limit identically.
     [[nodiscard]] constexpr usize
-    borrowable(u16 field_bytes, usize next_audio_bytes) const noexcept {
+    borrowable(u16 field_bytes, usize next_audio_bytes,
+               usize soft_limit_bytes = kMaxMainDataBegin) const noexcept {
         usize r = bytes;
         if (r > static_cast<usize>(field_bytes)) r = field_bytes;
         if (r > next_audio_bytes) r = next_audio_bytes;
+        if (r > soft_limit_bytes) r = soft_limit_bytes;
         return r;
     }
 };
@@ -982,7 +996,7 @@ if (pf.frame_index < stream.frames.size()) {
 return fi;
 }
 
-/// Finalise derived savings fields. Was duplicated 4x in optimizer.cpp.
+/// Finalise derived savings fields (single implementation).
 inline void finalize_stats(OptimizeStats& s) noexcept {
     s.bytes_saved = static_cast<isize>(s.input_bytes)
                   - static_cast<isize>(s.output_bytes);
@@ -1032,11 +1046,8 @@ effective_xing_config(const OptimizerConfig& cfg,
 // ---------------------------------------------------------------------------
 //  XING / VBRI metadata slot — ONE sizing implementation
 // ---------------------------------------------------------------------------
-//  Four call sites used to open-code this: write_xing_header(),
-//  optimize_with_tags_impl(), optimize_streamed() and plan_xing_slot().
-//  Two of them used xing_reserve_size() and two used
-//  estimate_serialized_size(), so a non-default reserve_strategy made
-//  them disagree and the writer could overflow the reserved slot.
+//  Every XING/VBRI slot sizing path goes through here, so a non-default
+//  reserve_strategy cannot make the writer overflow the reserved slot.
 // ---------------------------------------------------------------------------
 
 /// Bytes the metadata body will occupy inside the slot.

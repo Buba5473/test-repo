@@ -295,8 +295,20 @@ enum class Str : u16 {
     ErrInvalidDepth,
     ErrInvalidFuzzLite,
     ErrInvalidAbrBitrate,       ///< fmt: "invalid ABR bitrate: '{}'"
+    ErrInvalidMaxCandidates,        ///< fmt: invalid --max-candidates
+    ErrInvalidPaddingGranularity,   ///< fmt: invalid --padding-granularity
+    WarnChunkedFallback,            ///< --chunk-frames disengaged
+    WarnShrinkRolledBack,           ///< shrink kept the input layout
+    WarnFillIncomplete,             ///< fill-reservoir ran out of budget
+    ErrInvalidEncoderName,        ///< fmt: invalid --encoder-name
+    ErrInvalidCbrMargin,          ///< fmt: invalid --cbr-margin
+    MsgSectionDiagnostics,        ///< -vv configuration block
+    MsgDiagPlacement,             ///< fmt: placement policy
+    MsgDiagPadding,               ///< fmt: padding granularity
+    MsgDiagVbrHeader,             ///< fmt: VBR header flavour
+    MsgDiagIsa,                   ///< fmt: active SIMD ISA
     _Count,
-};
+    };
 
 // ============================================================================
 //  Lookup

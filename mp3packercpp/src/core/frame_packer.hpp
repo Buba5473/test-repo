@@ -112,10 +112,10 @@ namespace mp3packer::core {
 // ============================================================================
 
 /// Size of the MPEG audio frame header in bits.
-inline constexpr std::uint32_t kFrameHeaderBits = 32;
+inline constexpr MP3PACKER_API_EXTENSION std::uint32_t kFrameHeaderBits = 32;
 
 /// Size of the optional CRC field in bits.
-inline constexpr std::uint32_t kCrcBits = 16;
+inline constexpr MP3PACKER_API_EXTENSION std::uint32_t kCrcBits = 16;
 
 /// Number of granules per frame: 2 for MPEG-1, 1 for MPEG-2 LSF.
 inline constexpr std::size_t kGranulesMpeg1 = 2;
@@ -926,6 +926,11 @@ namespace detail {
 [[nodiscard]] bool
 prepare_metadata_frame(std::span<std::uint8_t> frame_bytes,
                        const FrameHeader&      header) noexcept;
+/// Zero [from, to) inside `buf`, clamped to the buffer. ONE implementation
+/// for the metadata-frame tail fill and the 32-byte VBRI gap, which were
+/// open-coded five times across lame_header.cpp.
+void zero_fill_range(std::span<std::uint8_t> buf,
+                     usize from, usize to) noexcept;
 
 } // namespace detail
 

@@ -22,12 +22,11 @@
 //
 //  Parallelism model
 //  -----------------
-//  Мы используем ручной пул потоков (std::thread + непрерывные
-//  диапазоны), а не std::execution::par_unseq: файловый ввод-вывод
-//  является узким местом, а par_unseq не даёт гарантий по
-//  привязке или планированию потоков. Каждый воркер обрабатывает
-//  один файл за раз, поэтому память ограничена
-//  threads * (input_size + output_size) в худшем случае.
+//  Ручной пул потоков (std::thread) с динамическим разбором работ:
+//  общий атомарный курсор + массив claim-флагов. Это устраняет
+//  хвостовой дисбаланс статических диапазонов и делает отмену
+//  гонко-свободной. Каждый воркер обрабатывает один файл за раз,
+//  поэтому память ограничена threads * (input_size + output_size).
 //
 //
 //  Thread safety
@@ -222,7 +221,7 @@ struct FileResult {
         return status == FileStatus::OptimizeFailed
             || status == FileStatus::IoError;
     }
-    [[nodiscard]] constexpr bool skipped() const noexcept {
+    [[nodiscard]] MP3PACKER_API_EXTENSION constexpr bool skipped() const noexcept {
         return status == FileStatus::Skipped;
     }
 };
@@ -257,15 +256,15 @@ namespace filters {
 by_extension(std::string_view ext);
 
 /// Include only files whose size is at least `min_bytes`.
-[[nodiscard]] FileFilter
+[[nodiscard]] MP3PACKER_API_EXTENSION FileFilter
 by_min_size(u64 min_bytes);
 
 /// Include only files whose size is at most `max_bytes`.
-[[nodiscard]] FileFilter
+[[nodiscard]] MP3PACKER_API_EXTENSION FileFilter
 by_max_size(u64 max_bytes);
 
 /// Include only files whose name contains `substr` (case-sensitive).
-[[nodiscard]] FileFilter
+[[nodiscard]] MP3PACKER_API_EXTENSION FileFilter
 by_name_contains(std::string_view substr);
 
 /// Combine two filters with logical AND. Both must accept.
@@ -273,11 +272,11 @@ by_name_contains(std::string_view substr);
 combine_and(FileFilter a, FileFilter b);
 
 /// Combine two filters with logical OR. At least one must accept.
-[[nodiscard]] FileFilter
+[[nodiscard]] MP3PACKER_API_EXTENSION FileFilter
 combine_or(FileFilter a, FileFilter b);
 
 /// Always accept.
-[[nodiscard]] FileFilter
+[[nodiscard]] MP3PACKER_API_EXTENSION FileFilter
 accept_all();
 /// Exclude files whose name ends with `suffix`
 /// (ASCII case-insensitive). The default filter uses this to skip
@@ -480,7 +479,7 @@ struct BatchResult {
     bool was_cancelled{false};
     BatchError fatal_error{BatchError::Ok};
 
-    [[nodiscard]] constexpr bool all_succeeded() const noexcept {
+    [[nodiscard]] MP3PACKER_API_EXTENSION constexpr bool all_succeeded() const noexcept {
         return fatal_error == BatchError::Ok
             && files_failed == 0
             && files_total > 0;
@@ -520,8 +519,8 @@ public:
     //  error (root not found, out of memory, cancelled). Per-file errors
     //  are reported inside the `BatchResult`.
     //
-    [[nodiscard]] std::expected<BatchResult, BatchError>
-    process(const fs::path& root) noexcept;
+    [[nodiscard]] MP3PACKER_API_EXTENSION std::expected<BatchResult, BatchError>
+        process(const fs::path& root) noexcept;
 
     // -------------------------------------------------------------------
     //  Two-phase API
@@ -533,8 +532,8 @@ public:
     enumerate(const fs::path& root) const noexcept;
 
     /// Phase 2: process an explicit list of files.
-    [[nodiscard]] std::expected<BatchResult, BatchError>
-    process_files(std::vector<fs::path> files) noexcept;
+    [[nodiscard]] MP3PACKER_API_EXTENSION std::expected<BatchResult, BatchError>
+        process_files(std::vector<fs::path> files) noexcept;
 /// Phase 2 with an explicit root (preserve_subdirs works).
 [[nodiscard]] std::expected<BatchResult, BatchError>
 process_enumerated(const fs::path& root,
@@ -578,8 +577,8 @@ process_enumerated(const fs::path& root,
     /// count, useful for pre-flight messages before the user has
     /// set up filtering. Callers that need exact counts should
     /// call `enumerate()` and check `.size()`.
-    [[nodiscard]] std::expected<usize, BatchError>
-    count_files(const fs::path& root) const noexcept;
+    [[nodiscard]] MP3PACKER_API_EXTENSION std::expected<usize, BatchError>
+        count_files(const fs::path& root) const noexcept;
 
 private:
     // -------------------------------------------------------------------
@@ -603,12 +602,9 @@ private:
     [[nodiscard]] FileResult
     process_one(const fs::path& input, const fs::path& root) noexcept;
 
-    /// Общий параллельный цикл, используемый `process()` и
-    /// `process_files()`. Делит `files` на `cfg_.threads`
-    /// непрерывных диапазонов; первый диапазон обрабатывается
-    /// на вызывающем потоке, остальные — в воркерах.
-    ///
-    /// `root` используется для вычисления относительных путей
+    /// Общий параллельный цикл (динамический разбор работ через
+    /// run_parallel_indexed), используемый `process()` и
+    /// `process_files()`. `root` нужен для относительных путей
     /// при `preserve_subdirs`. Пустой root означает плоскую
     /// раскладку.
     [[nodiscard]] std::expected<BatchResult, BatchError>
@@ -635,6 +631,10 @@ private:
     std::atomic<i64>       atomic_bytes_saved_{0};
     std::atomic<usize>       atomic_consecutive_failures_{0};
     std::atomic<bool>        atomic_cancelled_{false};
+    // True when WE latched the caller's cancel_flag from a progress
+    // callback. Cleared (and the flag reset) at the next batch start so a
+    // reused DirProcessor is not born cancelled.
+    bool external_cancel_latched_{false};
     std::chrono::steady_clock::time_point batch_start_time_{};
     // sizes recorded by accept_file(), reused by the sort pass.
     mutable std::unordered_map<fs::path, u64> size_cache_{};
@@ -664,22 +664,33 @@ process_directory(const fs::path&     root,
 /// external batch tools that want a fast extension-only count.
 [[nodiscard]] std::expected<usize, BatchError>
 count_mp3_files(const fs::path& root,
-                bool            recursive = true) noexcept;
+                bool            recursive = true,
+                bool            include_hidden = false,
+                bool            follow_symlinks = false) noexcept;
 
 /// Compute the total size of all `.mp3` files under `root`.
 /// Slower than `count_mp3_files` because it stats each file.
 /// Used by the CLI batch driver for the pre-flight volume report;
 /// also public API for external disk-usage estimates.
-[[nodiscard]] std::expected<u64, BatchError>
+[[nodiscard]] MP3PACKER_API_EXTENSION std::expected<u64, BatchError>
 total_mp3_bytes(const fs::path& root,
-                bool            recursive = true) noexcept;
+                bool            recursive = true,
+                bool            include_hidden = false,
+                bool            follow_symlinks = false) noexcept;
 
 // ============================================================================
 //  Formatting helpers (for CLI output)
 // ============================================================================
 
 namespace detail {
-
+/// Escape a path for terminal-safe display (control bytes -> \xNN).
+/// Shared by the batch progress emitter and every single-file CLI
+/// message, so a crafted filename cannot inject terminal escapes.
+[[nodiscard]] std::string display_path(const fs::path& p);
+/// Terminal-safe basename abbreviated to `max_bytes`. Shares the escaping
+/// and u8->string conversion with display_path().
+[[nodiscard]] std::string display_basename(const fs::path& p,
+                                           std::size_t max_bytes = 60);
 /// Format a byte count in a human-readable way. Exposed here so that
 /// `dir_processor.cpp` and `main.cpp` share the same formatter.
 [[nodiscard]] std::string
