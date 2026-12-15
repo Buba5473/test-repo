@@ -50,11 +50,7 @@ std::optional<PageInfo> peek_page(std::span<const u8> data,
     info.total_size = total;
     return info;
 }
-// A body of exactly 255*255 bytes requires 255 segments of
-// 255 bytes, and the last segment (255) means "continued";
-// a terminating 0-byte segment would push nseg to 256, over
-// the limit. Cap one byte short so nseg <= 255 always holds.
-constexpr std::size_t kMaxPageBody = 255 * 255 - 1;
+
 
 void wr_le64(std::vector<u8>& o, u64 v) {
     for (int i = 0; i < 8; ++i) {
@@ -114,7 +110,7 @@ u32 crc32(std::span<const u8> data) {
     return crc;
 }
 
-std::vector<u8> write_page(const Page& p) {
+std::vector<u8> write_page(const Page& p, bool packet_continues) {
     std::vector<u8> out;
     out.reserve(kHeaderSize + kMaxSegments + p.body.size());
     out.push_back('O'); out.push_back('g'); out.push_back('g'); out.push_back('S');
@@ -132,12 +128,22 @@ std::vector<u8> write_page(const Page& p) {
     // (сегмент 255 означает «продолжение следует»).
     const std::size_t body_size = p.body.size();
     std::size_t nseg;
-    if (body_size == 0) {
-        nseg = 1;   // пустой пакет — сегмент [0]
-    } else {
-        nseg = (body_size + 254) / 255;
-        if (body_size % 255 == 0) nseg += 1;
+if (packet_continues) {
+    // Continuation page: every segment is 255 (last segment 255
+    // means "packet continues on the next page"); no terminating
+    // zero segment is emitted (RFC 3533).
+    if (body_size == 0 || body_size % 255 != 0) {
+        throw FormatError(
+            "ogg: continued page body must be a positive "
+            "multiple of 255");
     }
+    nseg = body_size / 255;
+} else if (body_size == 0) {
+    nseg = 1;   // пустой пакет — сегмент [0]
+} else {
+    nseg = (body_size + 254) / 255;
+    if (body_size % 255 == 0) nseg += 1;
+}
     if (nseg > kMaxSegments) {
         // RFC 3533 allows a packet to span multiple pages. The
         // current writer emits one packet per page, so metadata
@@ -163,6 +169,48 @@ std::vector<u8> write_page(const Page& p) {
     out[crc_pos + 2] = static_cast<u8>((c >> 16) & 0xFF);
     out[crc_pos + 3] = static_cast<u8>((c >> 24) & 0xFF);
     return out;
+}
+
+// Emit one logical packet as one or more Ogg pages (RFC 3533).
+// Continuation pages carry header_type 0x01; granule/EOS belong
+// to the page that completes the packet.
+static void append_packet(std::vector<u8>& out, std::span<const u8> body,
+                          u32 serial, u32& seq, u64 granule, bool eos) {
+    // Non-final pages carry 255*255 bytes: 255 segments of 255,
+// last segment 255 => "packet continues on next page".
+// The final page carries the remainder with the normal
+// terminating-segment rule (RFC 3533).
+constexpr std::size_t kFullPage = 255 * 255;
+std::size_t off = 0;
+bool first = true;
+do {
+    const std::size_t remaining = body.size() - off;
+    const bool last = (remaining < kFullPage);
+    const std::size_t take = last ? remaining : kFullPage;
+    Page pg;
+    pg.header_type = first ? 0x00 : 0x01;
+    if (last && eos) pg.header_type |= 0x04;
+    pg.serial = serial;
+    pg.seqno = seq++;
+    pg.granule = last ? granule : static_cast<u64>(-1);
+    pg.body.assign(body.begin() + static_cast<std::ptrdiff_t>(off),
+                   body.begin() + static_cast<std::ptrdiff_t>(off + take));
+    auto bytes = write_page(pg, /*packet_continues=*/!last);
+    out.insert(out.end(), bytes.begin(), bytes.end());
+    off += take;
+    first = false;
+} while (off < body.size());
+// Exact multiple of kFullPage: the loop ended on a continued
+// page; emit an empty terminating page so the packet completes.
+if (!body.empty() && body.size() % kFullPage == 0) {
+    Page pg;
+    pg.header_type = 0x01 | (eos ? 0x04 : 0x00);
+    pg.serial = serial;
+    pg.seqno = seq++;
+    pg.granule = granule;
+    auto bytes = write_page(pg);
+    out.insert(out.end(), bytes.begin(), bytes.end());
+}
 }
 
 std::vector<u8> wrap_flac(std::span<const u8> flac_stream, u32 serial) {
@@ -236,15 +284,9 @@ std::vector<u8> wrap_flac(std::span<const u8> flac_stream, u32 serial) {
 
     u32 seq = 1;
     for (std::size_t i = 1; i < blocks.size(); ++i) {
-        Page hp;
-        hp.header_type = 0x00;
-        hp.granule = 0;
-        hp.serial = serial;
-        hp.seqno = seq++;
-        hp.body.assign(flac_stream.begin() + static_cast<std::ptrdiff_t>(blocks[i].off),
-                       flac_stream.begin() + static_cast<std::ptrdiff_t>(blocks[i].off + blocks[i].total));
-        auto bytes = write_page(hp);
-        out.insert(out.end(), bytes.begin(), bytes.end());
+        append_packet(out, std::span<const u8>(
+            flac_stream.data() + blocks[i].off, blocks[i].total),
+            serial, seq, 0, false);
     }
 
     // Определяем разрядность из STREAMINFO — она нужна
@@ -256,68 +298,34 @@ std::vector<u8> wrap_flac(std::span<const u8> flac_stream, u32 serial) {
                     | (static_cast<int>(b[13]) >> 4)) + 1;
     }
 
-    // Разбиваем аудио на Ogg-страницы по границам FLAC-кадров.
-    // Granule position каждой страницы — суммарное число сэмплов
-    // до последнего кадра включительно.
+    // Each FLAC frame is one packet (RFC 5334); large frames span
+    // multiple pages via append_packet. Granule = cumulative samples
+    // on the page that completes each frame.
     std::size_t fp = audio_start;
     u64 granule = 0;
+    bool any_frame = false;
     while (fp < flac_stream.size()) {
-        const std::size_t page_start = fp;
-        std::size_t page_end = fp;
-        u64 page_samples = 0;
-
-        while (fp < flac_stream.size()) {
-            const std::size_t end = frame::find_frame_end(
-                flac_stream.data(), flac_stream.size(), fp, stream_bps);
-            if (end == frame::npos) break;
-            if (page_end > page_start &&
-                (end - page_start) > kMaxPageBody) {
-                break;
-            }
-            try {
-                BitReader br(flac_stream.data() + fp, end - fp);
-                const auto h = frame::parse_header(br, stream_bps);
-                page_samples += static_cast<u64>(h.block_size);
-            } catch (...) {
-                // Заголовок не разобрался — гранулу не увеличиваем,
-                // но кадр всё равно кладём на страницу.
-            }
-            page_end = end;
-            fp = end;
-        }
-
-        if (page_end == page_start) {
-            // Either no complete frame was found or a single FLAC
-            // frame exceeds the maximum Ogg page body (255*255-1).
-            // Splitting a frame across pages would corrupt the
-            // FLAC-in-Ogg mapping (RFC 5334 requires one frame per
-            // packet). Fail loudly instead of producing a broken file.
-            throw FormatError(
-                "ogg::wrap_flac: FLAC frame exceeds maximum Ogg "
-                "page body; reduce block size or use native FLAC");
-        }
-
-        granule += page_samples;
-        const bool is_last = (fp >= flac_stream.size());
-
-        Page pg;
-        pg.header_type = is_last ? 0x04 : 0x00;
-        pg.serial = serial;
-        pg.seqno = seq++;
-        pg.granule = is_last ? total_samples : granule;
-
-        pg.body.assign(
-            flac_stream.begin() + static_cast<std::ptrdiff_t>(page_start),
-            flac_stream.begin() + static_cast<std::ptrdiff_t>(page_end));
-        auto bytes = write_page(pg);
-        out.insert(out.end(), bytes.begin(), bytes.end());
+        const std::size_t end = frame::find_frame_end(
+            flac_stream.data(), flac_stream.size(), fp, stream_bps);
+        if (end == frame::npos) break;
+        try {
+            BitReader br(flac_stream.data() + fp, end - fp);
+            const auto h = frame::parse_header(br, stream_bps);
+            granule += static_cast<u64>(h.block_size);
+        } catch (...) {}
+        const bool is_last = (end >= flac_stream.size());
+        append_packet(out, std::span<const u8>(
+            flac_stream.data() + fp, end - fp),
+            serial, seq, is_last ? total_samples : granule, is_last);
+        any_frame = true;
+        fp = end;
     }
 
     // Empty audio stream: the loop above never ran, so no page
     // carried the EOS flag. RFC 3533 requires the last page of a
     // logical stream to be flagged EOS, so emit an explicit
     // terminal page with granule = total_samples (0 for empty).
-    if (audio_start >= flac_stream.size()) {
+    if (!any_frame) {
         Page pg;
         pg.header_type = 0x04;
         pg.serial = serial;

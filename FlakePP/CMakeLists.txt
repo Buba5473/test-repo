@@ -378,7 +378,7 @@ target_sources(flakepp_lib PRIVATE
     $<TARGET_OBJECTS:flakepp_intermediate_bonk>)
 target_compile_definitions(flakepp_lib PUBLIC
     FLAKEPP_HAVE_BONK=1)
-message(STATUS \"Flake++: Bonk decoder = ON (object lib)\")
+message(STATUS "Flake++: Bonk decoder = ON (object lib)")
 
 if(FLAKEPP_EMSCRIPTEN)
     # Emscripten: pthreads + growable memory; SIMD-объектные
@@ -388,11 +388,11 @@ if(FLAKEPP_EMSCRIPTEN)
         -pthread -sALLOW_MEMORY_GROWTH=1)
 endif()
 
-# Mimalloc линкуем PUBLIC, чтобы все потребители flakepp_lib
-# (CLI, tools) получили и target, и макрос FLAKEPP_USE_MIMALLOC.
+# Mimalloc линкуем PRIVATE: override остаётся внутри flakepp_lib;
+# потребители получают линковку без глобальной подмены malloc.
 if(FLAKEPP_MIMALLOC_TARGET)
-    target_link_libraries(flakepp_lib PUBLIC ${FLAKEPP_MIMALLOC_TARGET})
-    target_compile_definitions(flakepp_lib PUBLIC FLAKEPP_USE_MIMALLOC=1)
+    target_link_libraries(flakepp_lib PRIVATE ${FLAKEPP_MIMALLOC_TARGET})
+target_compile_definitions(flakepp_lib PRIVATE FLAKEPP_USE_MIMALLOC=1)
 endif()
 
 target_include_directories(flakepp_lib
@@ -416,7 +416,7 @@ if(TARGET flakepp_simd_dispatch)
     target_sources(flakepp_lib PRIVATE
         $<TARGET_OBJECTS:flakepp_simd_dispatch>)
 endif()
-foreach(_flakepp_lvl sse41 avx2 avx512)
+foreach(_flakepp_lvl sse41 avx2 avx512 neon)
     if(TARGET flakepp_simd_${_flakepp_lvl})
         target_sources(flakepp_lib PRIVATE
             $<TARGET_OBJECTS:flakepp_simd_${_flakepp_lvl}>)
@@ -640,6 +640,8 @@ if(FLAKEPP_BUILD_TESTS)
 
     flakepp_add_test(test_reference_decoder
         SOURCES tests/test_reference_decoder.cpp ${FLAKEPP_TEST_COMMON})
+    flakepp_add_test(test_flac_conformance
+        SOURCES tests/test_flac_conformance.cpp ${FLAKEPP_TEST_COMMON})
 
     flakepp_add_test(test_intermediate
         SOURCES tests/test_intermediate.cpp ${FLAKEPP_TEST_COMMON})
@@ -652,6 +654,12 @@ if(FLAKEPP_BUILD_TESTS)
 
     flakepp_add_test(test_demuxer_formats
         SOURCES tests/test_demuxer_formats.cpp ${FLAKEPP_TEST_COMMON})
+
+    flakepp_add_test(test_reanim_fixes
+        SOURCES tests/test_reanim_fixes.cpp ${FLAKEPP_TEST_COMMON})
+
+    flakepp_add_test(test_roadmap
+        SOURCES tests/test_roadmap.cpp ${FLAKEPP_TEST_COMMON})
 
     # Интеграционный round-trip: encode -> verify -> recompress -> verify.
     # Тест самостоятельно скипается, если tests/data/sine.wav отсутствует.
@@ -745,6 +753,15 @@ install(DIRECTORY include/flakepp
 install(EXPORT FlakePPTargets
     FILE FlakePPTargets.cmake
     NAMESPACE FlakePP::
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/FlakePP
+)
+include(CMakePackageConfigHelpers)
+configure_package_config_file(
+    cmake/FlakePPConfig.cmake.in
+    ${CMAKE_CURRENT_BINARY_DIR}/FlakePPConfig.cmake
+    INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/FlakePP
+)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/FlakePPConfig.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/FlakePP
 )
 

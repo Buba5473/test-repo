@@ -214,6 +214,7 @@ DecodedStream decode_stream(std::span<const u8> flac) {
                                fr.samples.begin(), fr.samples.end());
             ++out.frames_seen;
         } catch (...) {
+            ++out.damaged_frames;
             break;
         }
         pos = end;

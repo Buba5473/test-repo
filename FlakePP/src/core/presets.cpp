@@ -70,9 +70,9 @@ constexpr LosslessEntry kLossless[] = {
       "best + LPC windows + variable blocks.",
       "best + LPC-окна + переменные блоки." },
     { "paranoid", 12, 16, 32, true, true, 240, true, true, 4,
-      true, true, 1e-6, 12, true,
-      "Everything: windows, VBS, PARCOR, stochastic. Very slow.",
-      "Всё: окна, VBS, PARCOR, стохастика. Очень медленно." },
+true, false, 1e-6, 12, true,
+"Everything: windows, VBS, PARCOR. Very slow.",
+"Всё: окна, VBS, PARCOR. Очень медленно." },
 };
 
 struct LossyEntry {

@@ -26,7 +26,7 @@ inline constexpr std::size_t kHopSize   = 256;
 [[nodiscard]] std::vector<double>
 transform(std::span<const i32> samples);
 
-// Aggregate MDCT power over `out_bands.size()` log-spaced bands
+// Aggregate MDCT power over `out_bands.size()` linear-spaced bands
 // between 0 and Nyquist. Frames overlap by 50%; power is averaged
 // across frames. Empty / short input leaves out_bands untouched.
 void band_psd(std::span<const i32> samples,

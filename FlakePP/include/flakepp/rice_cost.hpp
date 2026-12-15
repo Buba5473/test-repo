@@ -39,11 +39,11 @@ private:
     // ~4 MB per channel, which matters when encoding stereo in
     // parallel. If a single bin sum exceeds UINT32_MAX (very
     // high-entropy 24-bit material with high Rice parameters),
-    // we set overflow_ and fall back to on-the-fly computation
-    // in range_bits(). The public API is unchanged.
+    // we set overflow_[k] and fall back to on-the-fly computation
+    // in range_bits() for that k only. The public API is unchanged.
     std::array<std::vector<u32>, kMaxK + 1> prefix_;
     std::size_t size_ = 0;
-    bool overflow_ = false;
+    std::array<bool, kMaxK + 1> overflow_{};
     std::span<const i32> residual_;
 };
 

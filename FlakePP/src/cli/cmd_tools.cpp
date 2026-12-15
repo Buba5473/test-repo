@@ -46,7 +46,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <iostream>
 #include <map>
 #include <set>
@@ -81,15 +80,29 @@ int cmd_info(const Options& opt) {
             const auto fmt = flakepp::intermediate::detect(
                 std::span<const flakepp::u8>(head, got));
             if (fmt == flakepp::intermediate::Format::Monkey) {
-                const auto blob = flakepp::io::read_all(opt.input);
+                flakepp::u8 ahead[512] = {};
+                std::ifstream ain(opt.input, std::ios::binary);
+                ain.read(reinterpret_cast<char*>(ahead), sizeof(ahead));
+                const auto agot = static_cast<std::size_t>(ain.gcount());
                 const auto info = flakepp::intermediate::ape::probe(
-                    std::span<const flakepp::u8>(blob.data(), blob.size()));
+                    std::span<const flakepp::u8>(ahead, agot));
+                const bool need_blob =
+                    opt.ape_tags || opt.ape_verify || opt.ape_md5;
+                const auto blob = need_blob
+                    ? flakepp::io::read_all(opt.input)
+                    : std::vector<flakepp::u8>{};
                 std::printf("APE stream info for %s\n", opt.input.c_str());
                 std::printf("  channels          : %d\n", info.channels);
                 std::printf("  sample_rate       : %d Hz\n", info.sample_rate);
                 std::printf("  bits_per_sample   : %d\n", info.bits_per_sample);
                 std::printf("  total_frames      : %llu\n",
                     static_cast<unsigned long long>(info.total_frames));
+                if (opt.ape_tags) {
+                    const auto tags = flakepp::intermediate::ape::read_tags(
+                        std::span<const flakepp::u8>(blob.data(), blob.size()));
+                    for (const auto& t : tags)
+                        std::printf("  %s=%s\n", t.key.c_str(), t.value.c_str());
+                }
                 if (opt.ape_verify) {
                     const auto r = flakepp::intermediate::ape::verify_structure(
                         std::span<const flakepp::u8>(blob.data(), blob.size()));
@@ -216,7 +229,16 @@ int cmd_info(const Options& opt) {
                             std::printf("%02x", b);
                         std::printf("\n");
                     }
-                }                std::printf("incremental metadata for %s (%s):\n",
+                }
+                if (opt.info_properties) {
+                    const auto fcaps =
+                        flakepp::intermediate::capabilities(fmt);
+                    std::printf("  streaming         : %s\n",
+                                fcaps.supports_streaming ? "yes" : "no");
+                    std::printf("  seek              : %s\n",
+                                fcaps.supports_seek ? "yes" : "no");
+                }
+                std::printf("incremental metadata for %s (%s):\n",
                             opt.input.c_str(),
                             flakepp::intermediate::name(fmt));
                 std::printf("  channels          : %d\n",
@@ -500,7 +522,16 @@ int cmd_simd(const Options& opt) {
         std::printf("  %-8s : yes\n", "avx512");
     else
         std::printf("  %-8s : no (CPU or build)\n", "avx512");
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    std::printf("  %-8s : yes (AArch64 baseline)\n", "neon");
+#endif
     std::printf("\nUse --simd=<level> to force a level.\n");
+    const auto caps = flakepp::capabilities();
+    std::printf("\nInput formats:\n");
+    for (const auto& f : caps.input_formats)
+        std::printf("  %-22s decode=%s%s\n", f.name,
+                    f.decode ? "yes" : "no",
+                    f.experimental ? " (experimental)" : "");
     return 0;
 }
 } // namespace flakepp::cli

@@ -46,7 +46,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <iostream>
 #include <map>
 #include <set>
@@ -69,21 +68,15 @@ using flakepp::u64;
 int cmd_recompress(const Options& opt) {
     if (opt.dry_run) {
         if (opt.recursive && fs::is_directory(opt.input)) {
-            std::size_t n = 0;
-            for (const auto& e :
-                 fs::recursive_directory_iterator(opt.input)) {
-                if (!e.is_regular_file()) continue;
-                if (path_excluded(opt, e.path())) continue;
-                const auto ext = e.path().extension().string();
-                if (ext == ".flac" || ext == ".FLAC") {
-                    ++n;
-                    if (!opt.quiet) std::printf(
-                        "  would recompress %s\n",
-                        e.path().string().c_str());
-                }
-            }
-            if (!opt.quiet) std::printf("  total: %zu file(s)\n", n);
-            return 0;
+            const std::vector<std::string> exts = {".flac", ".oga"};
+        const auto files = collect_files(opt.input, exts, opt);
+        for (const auto& f : files) {
+            if (!opt.quiet) std::printf(
+                "  would recompress %s\n", f.string().c_str());
+        }
+        if (!opt.quiet) std::printf(
+            "  total: %zu file(s)\n", files.size());
+        return 0;
         }
         ensure_input_exists(opt.input);
         const auto parsed =
@@ -98,15 +91,8 @@ int cmd_recompress(const Options& opt) {
 
     // Batch-режим: если --recursive и вход — каталог.
     if (opt.recursive && fs::is_directory(opt.input)) {
-        std::vector<fs::path> flacs;
-        for (auto& entry : fs::recursive_directory_iterator(opt.input)) {
-            if (!entry.is_regular_file()) continue;
-            if (path_excluded(opt, entry.path())) continue;
-            const auto ext = entry.path().extension().string();
-            if (ext == ".flac" || ext == ".FLAC") {
-                flacs.push_back(entry.path());
-            }
-        }
+        const std::vector<std::string> exts = {".flac", ".oga"};
+    const auto flacs = collect_files(opt.input, exts, opt);
         if (!opt.quiet) {
             std::cerr << "Batch mode: " << flacs.size()
                       << " FLAC file(s)\n";

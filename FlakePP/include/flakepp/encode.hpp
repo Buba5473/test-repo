@@ -46,9 +46,9 @@ struct EncoderConfig {
 
     // flakepp::presets::apply_lossless(), which offers a
     // wider ladder (ultrafast .. paranoid) plus lossy presets.
-    // After unification (flakepp_patch_consistency step 7), both
-    // apply_profile() and presets::apply_lossless() produce the
-    // same effective config for the same named profile.
+    // apply_profile() delegates to presets::apply_lossless(); both
+// entry points produce the same effective config for the same
+// named profile.
     void apply_profile(Profile p);
 
     // --- Lossy pre-processing (lossyWAV-style, opt-in) ---
@@ -167,6 +167,10 @@ struct EncoderConfig {
     // WavPack-inspired hybrid correction sidecar.
     // Empty = disabled. Requires cfg.lossy == true.
     std::filesystem::path hybrid_correction_path;
+
+    // Per-block lossless fallback target for the hybrid sidecar
+    // (LC3plus-inspired). 0 = disabled. Requires lossy + correction.
+    std::size_t hybrid_target_block_bytes = 0;
 
     // Cap on the number of blocks planned per parallel window.
     // Smaller values reduce peak working memory during planning;
@@ -385,7 +389,10 @@ public:
 
     [[nodiscard]] std::size_t bytes_written() const;
     [[nodiscard]] std::string md5_hex() const;
+    // Legacy alias: returns SAMPLES written (kept for API stability).
     [[nodiscard]] std::size_t frames_written() const noexcept;
+    [[nodiscard]] u64 samples_written() const noexcept;
+    [[nodiscard]] std::size_t frames_emitted() const noexcept;
     [[nodiscard]] u64 total_frames() const noexcept;   // 0 = unknown
     [[nodiscard]] double progress() const noexcept;    // 0..1, or -1
 

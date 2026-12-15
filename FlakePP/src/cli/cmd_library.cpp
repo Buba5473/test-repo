@@ -46,7 +46,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <iostream>
 #include <map>
 #include <set>
@@ -73,50 +72,6 @@ namespace {
 
 // External tools are launched via flakepp::process::run(): no shell
 // is involved, so no argument quoting is needed here.
-#if defined(_WIN32)
-std::string shell_quote(std::string_view s) {
-    if (s.find_first_of("%!\n\r") != std::string_view::npos) {
-        throw FlakeError(
-            "shell_quote: Windows path contains cmd.exe "
-            "metacharacters (%% ! or newline)");
-    }
-    if (s.find_first_of(" \t\"") == std::string_view::npos) {
-        return std::string(s);
-    }
-    std::string out = "\"";
-    for (auto it = s.begin(); ; ++it) {
-        unsigned backslashes = 0;
-        while (it != s.end() && *it == '\\') {
-            ++it;
-            ++backslashes;
-        }
-        if (it == s.end()) {
-            out.append(backslashes * 2, '\\');
-            break;
-        }
-        if (*it == '"') {
-            out.append(backslashes * 2 + 1, '\\');
-            out += '"';
-        } else {
-            out.append(backslashes, '\\');
-            out += *it;
-        }
-    }
-    out += '"';
-    return out;
-}
-#else
-std::string shell_quote(std::string_view s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
-    }
-    out += "'";
-    return out;
-}
-#endif
-
 struct LibStats {
     std::size_t total_files = 0;
     std::size_t verify_ok = 0;
@@ -132,22 +87,8 @@ LibStats run_library(const Options& opt) {
     LibStats stats;
     std::map<std::string, flakepp::replaygain::TrackGain> rg_gains;
     const auto t0 = std::chrono::steady_clock::now();
-    std::error_code ec;
-
-    std::vector<fs::path> files;
-    if (fs::is_directory(opt.input, ec)) {
-        for (auto& entry : fs::recursive_directory_iterator(opt.input, ec)) {
-            if (!entry.is_regular_file()) continue;
-            if (path_excluded(opt, entry.path())) continue;
-            auto ext = entry.path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
-            if (ext == ".flac") files.push_back(entry.path());
-        }
-    }
-    std::sort(files.begin(), files.end());
+const std::vector<std::string> exts = {".flac", ".oga"};
+    auto files = collect_files(opt.input, exts, opt);
     if (!opt.quiet) {
         std::cerr << "Library mode: " << files.size()
                   << " FLAC file(s)\n";
@@ -156,6 +97,12 @@ LibStats run_library(const Options& opt) {
     for (const auto& f : files) {
         if (flakepp::signal::is_cancelled()) break;
         ++stats.total_files;
+// Metadata rewrite passes use MetadataChain::write_new_file,
+        // which is native-FLAC only. Skip them for Ogg inputs.
+        const std::string ext_l = f.extension().string();
+        const bool native_container =
+            (ext_l != ".oga" && ext_l != ".ogg"
+             && ext_l != ".OGA" && ext_l != ".OGG");
         std::error_code size_ec;
         stats.total_before += fs::file_size(f, size_ec);
 
@@ -170,7 +117,7 @@ LibStats run_library(const Options& opt) {
             }
 
             if (!opt.dry_run) {
-                if (opt.prune) {
+if (opt.prune && native_container) {
                     // Drop every block except STREAMINFO and SEEKTABLE.
                     try {
                         auto parsed = flakepp::recompress::parse_flac(f);
@@ -221,7 +168,7 @@ LibStats run_library(const Options& opt) {
                 flakepp::recompress::recompress_in_place(f, rcfg);
                 ++stats.recompressed;
 
-                if (opt.tag_compression) {
+if (opt.tag_compression && native_container) {
                     try {
                         auto parsed2 = flakepp::recompress::parse_flac(f);
                         flakepp::metadata::MetadataChain chain =
@@ -260,7 +207,10 @@ if (opt.aucdtect) {
                 }
                 if (opt.replaygain) {
                     try {
-                        const auto blob = flakepp::io::read_all(f);
+                        auto blob = flakepp::io::read_all(f);
+                        if (blob.size() >= 4 && blob[0] == 'O' &&
+                            blob[1] == 'g' && blob[2] == 'g' && blob[3] == 'S')
+                            blob = flakepp::ogg::unwrap_flac(blob);
                         const auto ds = flakepp::decode::decode_stream(
                             std::span<const flakepp::u8>(blob.data(), blob.size()));
                         if (ds.channels > 0) {
@@ -298,6 +248,9 @@ if (opt.aucdtect) {
         }
         for (const auto& kv : rg_gains) {
             const std::string& path = kv.first;
+const std::string pext = fs::path(path).extension().string();
+            if (pext == ".oga" || pext == ".ogg"
+                || pext == ".OGA" || pext == ".OGG") continue;
             auto gain = kv.second;
             if (album) {
                 const auto& dg =
@@ -350,6 +303,7 @@ int cmd_library(const Options& opt) {
     if (!fs::is_directory(opt.input, ec)) {
         fail("library: input is not a directory: " + opt.input);
     }
+    ensure_effort((opt.effort < 0) ? 8 : opt.effort);
 
     const LibStats stats = run_library(opt);
 

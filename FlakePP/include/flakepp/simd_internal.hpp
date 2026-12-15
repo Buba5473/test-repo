@@ -13,18 +13,19 @@
 namespace flakepp::simd::detail {
 
 // Check whether 32-bit accumulation in the SIMD residual path would
-// overflow. If true, callers must use compute_residual_scalar_fallback().
+// overflow. If true, callers must switch to a 64-bit widening kernel
+// (compute_residual_wide_*) or to compute_residual_scalar_fallback().
 [[nodiscard]] inline bool needs_scalar_fallback(
     std::span<const i32> samples,
     std::span<const i32> coeffs,
-    int order) noexcept {
+    int order,
+    int shift) noexcept {
     if (order <= 0) return false;
-    // Tighter bound: use the actual sum of |coeffs| rather than
-    // max|coeff| * order. For typical 16-bit audio with Q15
-    // coefficients whose real values sum to ~1.0, sum|coeffs| is
-    // about 2^shift, so sum|coeffs| * max_s stays within i32 and the
-    // SIMD path runs. The previous formula fired for virtually every
-    // 16-bit block, effectively disabling SIMD on real-world audio.
+    // fallback-shift: the SIMD kernels accumulate in 32-bit lanes and then
+    // subtract the prediction in 32-bit. BOTH the pre-shift accumulation
+    // and the final residual must fit i32, otherwise the vector path wraps
+    // where the scalar 64-bit path does not (breaking cross-ISA identity).
+    if (shift < 0 || shift > 31) return true;
     i64 abs_c_sum = 0;
     for (i32 c : coeffs) {
         const i64 a = (c < 0) ? -static_cast<i64>(c) : static_cast<i64>(c);
@@ -36,7 +37,9 @@ namespace flakepp::simd::detail {
         if (a > max_s) max_s = a;
     }
     constexpr i64 kI32Max = 0x7FFFFFFFll;
-    return abs_c_sum * max_s > kI32Max;
+    const i64 prod = abs_c_sum * max_s;
+    if (prod > kI32Max) return true;
+    return ((prod >> shift) + max_s) > kI32Max;
 }
 
 // Scalar 64-bit fallback for compute_residual when SIMD would overflow.

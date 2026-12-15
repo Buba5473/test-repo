@@ -18,14 +18,11 @@ enum class Container { Unknown, Dsf, Dff };
 // formed file; callers may pass a partial buffer.
 [[nodiscard]] encode::AudioBuffer probe(std::span<const u8> data);
 
-// FLAKEPP_REFACTOR:dsd_stateful_hpp
 // Stateful DSF block decoder: one DSF 'data' block per call.
 // Emits only newly-decoded PCM frames on each call.
 //
-// LIMITATION: FIR-история не переносится между блоками — при
-// каждом вызове FIR пересчитывается по накопленному буферу
-// (O(n²) по числу блоков). Перенос состояния FIR — отдельный
-// рефакторинг `decimate_1bit_to_pcm_stateful()`.
+// FIR history is carried across blocks via DsdFirState; each
+// call decimates only newly-arrived samples (O(block)).
 class DsfBlockDecoder {
 public:
     DsfBlockDecoder();

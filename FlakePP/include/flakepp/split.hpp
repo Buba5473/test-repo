@@ -31,6 +31,9 @@ struct Config {
     enum class HtoaPolicy { Keep, Discard, Threshold };
     HtoaPolicy htoa = HtoaPolicy::Threshold;
     u64 htoa_threshold_samples = 5 * 44100;
+    // Rate-independent threshold (preferred). When > 0, split_image
+    // computes samples from the actual STREAMINFO sample rate.
+    int htoa_threshold_ms = 5000;
 
     bool no_lock = false;
     bool no_quota_check = false;

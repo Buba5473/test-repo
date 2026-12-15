@@ -16,13 +16,12 @@
 //   * DSD (mode 0 raw decoded to PCM via 8:1 decimation;
 //     mode 1/3 range-coded path is best-effort until a full
 //     port of unpack_dsd.c lands — see TODO in wavpack.cpp)
-//   * Hybrid (lossy) + .wvc correction: profile parsed and
-//     merge helper present; full lockstep merge is TODO.
+//   * Hybrid (lossy) + .wvc correction: lockstep residual merge
+//     implemented (merge_correction_residuals).
 //
-// Streaming API decodes from istream or io::Source. Current
-// implementation buffers the whole stream; true per-block
-// streaming requires factoring the decoder into a stateful
-// WavpackDecoder (tracked).
+// Streaming API decodes from istream or io::Source (buffered).
+// Block-per-packet streaming is available via WavPackDemuxer
+// (intermediate/demuxer.hpp).
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
@@ -40,7 +39,6 @@ namespace flakepp::intermediate::wavpack {
     std::span<const u8> data,
     std::span<const u8> correction = {});
 
-// FLAKEPP_REFACTOR2:wavpack_decode_block_hpp
 [[nodiscard]] encode::AudioBuffer decode_block(
     std::span<const u8> block);
 

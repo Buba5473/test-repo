@@ -52,7 +52,8 @@ if(FLAKEPP_ARCH STREQUAL "x86_64")
 elseif(FLAKEPP_ARCH STREQUAL "aarch64")
     # ARM64: NEON обязателен по стандарту, но runtime-диспетчеризация
     # здесь избыточна — оставляем только scalar для совместимости API.
-    message(STATUS "Flake++: ARM64 detected, NEON path not yet implemented")
+list(APPEND FLAKEPP_SIMD_LEVELS "neon")
+    message(STATUS "Flake++: ARM64 detected, NEON kernel enabled")
 endif()
 
 list(REMOVE_DUPLICATES FLAKEPP_SIMD_LEVELS)
@@ -87,6 +88,9 @@ function(_flakepp_simd_flags level out_var)
         elseif(level STREQUAL "avx512")
             set(_flags "-mavx512f" "-mavx512bw" "-mavx512vl"
                        "-mavx512dq" "-mavx512cd" "-mfma" "-mbmi" "-mbmi2")
+        elseif(level STREQUAL "neon")
+            # NEON is baseline on AArch64; no extra flags needed.
+            set(_flags "")
         endif()
         # Отключаем авто-векторизацию за пределами заданного уровня,
         # чтобы скалярный путь оставался истинно скалярным.
@@ -154,6 +158,8 @@ function(flakepp_add_simd_object_library)
         target_compile_definitions(${ARG_NAME} PRIVATE FLAKEPP_SIMD_LEVEL=2)
     elseif(ARG_LEVEL STREQUAL "avx512")
         target_compile_definitions(${ARG_NAME} PRIVATE FLAKEPP_SIMD_LEVEL=3)
+    elseif(ARG_LEVEL STREQUAL "neon")
+        target_compile_definitions(${ARG_NAME} PRIVATE FLAKEPP_SIMD_LEVEL=4)
     endif()
 
     if(ARG_DEFINES)
@@ -218,6 +224,15 @@ function(flakepp_build_simd_libraries)
         )
     endif()
 
+# --- neon ---
+    if("neon" IN_LIST FLAKEPP_SIMD_LEVELS)
+        flakepp_add_simd_object_library(
+            NAME    flakepp_simd_neon
+            LEVEL   neon
+            SOURCES src/simd/neon.cpp
+        )
+    endif()
+
     # --- dispatch ---
     add_library(flakepp_simd_dispatch OBJECT src/simd/dispatch.cpp)
     set_target_properties(flakepp_simd_dispatch PROPERTIES
@@ -230,7 +245,7 @@ function(flakepp_build_simd_libraries)
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
     # PRIVATE-дефиниции, чтобы dispatch.cpp видел FLAKEPP_HAVE_*.
-    foreach(_lvl sse41 avx2 avx512)
+foreach(_lvl sse41 avx2 avx512 neon)
         if(TARGET flakepp_simd_${_lvl})
             target_compile_definitions(flakepp_simd_dispatch PRIVATE
                 FLAKEPP_HAVE_${_lvl})
@@ -249,7 +264,7 @@ function(flakepp_build_simd_libraries)
         $<TARGET_OBJECTS:flakepp_simd_dispatch>
     )
 
-    foreach(_lvl sse41 avx2 avx512)
+foreach(_lvl sse41 avx2 avx512 neon)
         if(TARGET flakepp_simd_${_lvl})
             target_sources(flakepp_simd INTERFACE
                 $<TARGET_OBJECTS:flakepp_simd_${_lvl}>
@@ -276,7 +291,7 @@ function(flakepp_print_simd_matrix)
     message(STATUS "Flake++ SIMD matrix:")
     message(STATUS "  arch              = ${FLAKEPP_ARCH}")
     message(STATUS "  scalar            = ON (always)")
-    foreach(_lvl sse41 avx2 avx512)
+foreach(_lvl sse41 avx2 avx512 neon)
         if(_lvl IN_LIST FLAKEPP_SIMD_LEVELS)
             message(STATUS "  ${_lvl} = ON")
         else()

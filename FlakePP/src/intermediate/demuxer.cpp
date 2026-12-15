@@ -43,12 +43,12 @@ public:
         // normal metadata chain — then keep the rest as a "pending"
         // buffer.
         std::vector<u8> head;
-        head.reserve(256u * 1024u);
+        head.reserve(64u * 1024u * 1024u);
         u8 chunk[8192];
         bool saw_magic = false;
         bool saw_streaminfo = false;
         std::size_t scan_pos = 0;
-        while (head.size() < 256u * 1024u) {
+        while (head.size() < 64u * 1024u * 1024u) {
             const std::size_t n = src.read(std::span<u8>(chunk, sizeof(chunk)));
             if (n == 0) break;
             head.insert(head.end(), chunk, chunk + n);
@@ -101,8 +101,9 @@ public:
                     scan_pos += 4 + body_len;
                     if (last) {
                         // Everything from scan_pos onwards is audio.
-                        scanner_ = frame::FrameScanner(track_.bits_per_sample);
-                        scanner_.feed(std::span<const u8>(
+                    audio_start_ = scan_pos;
+                    scanner_ = frame::FrameScanner(track_.bits_per_sample);
+                    scanner_.feed(std::span<const u8>(
                             head.data() + scan_pos, head.size() - scan_pos));
                         audio_started_ = true;
                         return;
@@ -113,8 +114,8 @@ public:
         if (!saw_streaminfo) {
             throw FormatError("FlacDemuxer: missing STREAMINFO");
         }
-        scanner_ = frame::FrameScanner(track_.bits_per_sample);
-        audio_started_ = true;
+        throw FormatError(
+            "FlacDemuxer: metadata chain truncated or exceeds 64 MiB");
     }
 
     std::span<const TrackInfo> tracks() const override {
@@ -154,18 +155,45 @@ public:
     }
 
     void seek(u32 track_id, u64 sample, SeekMode mode) override {
-        if (track_id != 0) {
-            throw FormatError("FlacDemuxer: invalid track id");
-        }
-        if (mode == SeekMode::Accurate) {
-            throw FormatError(
-                "FlacDemuxer: accurate seek requires a full index "
-                "(not available in streaming mode); use "
-                "StreamingDecoder or buffer the stream");
-        }
-        // Fast seek: drain until current_samples_ >= sample.
+        if (track_id != 0) throw FormatError("FlacDemuxer: invalid track id");
+        // floor-seek: reset to audio start, drain whole frames that end at or
+        // before the target; roll back the frame that would overshoot.
+        src_->seek(audio_start_);
+        scanner_ = frame::FrameScanner(track_.bits_per_sample);
+        current_samples_ = 0;
+        src_eof_ = false;
+        eof_ = false;
         while (current_samples_ < sample) {
-            if (!next_packet()) break;
+            // A FLAC frame holds <= 65535 samples, so only frames
+            // within one max-block of the target can overshoot.
+            // Copy scanner state only there (was O(frames^2)).
+            const bool near_target =
+                (sample - current_samples_) <= 65535;
+            frame::FrameScanner saved_scanner(16);
+            u64 saved_cur = 0;
+            bool saved_eof = false;
+            std::size_t saved_pos = 0;
+            if (near_target) {
+                saved_scanner = scanner_;
+                saved_cur = current_samples_;
+                saved_eof = src_eof_;
+                saved_pos = src_->tell();
+            }
+            auto pkt = next_packet();
+            if (!pkt) break;
+            if (current_samples_ > sample) {
+                if (near_target) {
+                    scanner_ = std::move(saved_scanner);
+                    current_samples_ = saved_cur;
+                    src_eof_ = saved_eof;
+                    src_->seek(saved_pos);
+                }
+                break;
+            }
+        }
+        if (mode == SeekMode::Accurate && current_samples_ != sample) {
+            throw FormatError(
+                "FlacDemuxer: accurate seek impossible (target inside frame)");
         }
     }
 
@@ -190,6 +218,7 @@ private:
     frame::FrameScanner scanner_{16};
     TrackInfo track_;
     u64 current_samples_ = 0;
+    std::size_t audio_start_ = 0;
     bool audio_started_  = false;
     bool src_eof_        = false;
     bool eof_            = false;
@@ -337,7 +366,6 @@ private:
 // ===========================================================================
 // ApeDemuxer — first frame only (predictor history blocks continuation).
 // ===========================================================================
-// FLAKEPP_REFACTOR2:ape_stream
 // ApeDemuxer: iterates over all audio blocks, not just the first.
 // Uses the same [size:4][crc:4][payload] layout the one-shot
 // decoder expects, so each Packet can be passed straight to
@@ -485,7 +513,6 @@ private:
     u64 current_samples_ = 0;
 };
 
-// FLAKEPP_REFACTOR:demuxer_wire
 class TakPacketDecoder final : public PacketDecoder {
 public:
     void configure(const TrackInfo& info) override {
@@ -646,7 +673,6 @@ public:
     }
     std::optional<Packet> next_packet() override;
     void seek(u32 track_id, u64 sample, SeekMode mode) override;
-    // FLAKEPP_REFACTOR2:mp4_can_seek
     bool can_seek() const noexcept override { return true; }
     StreamTimestamp current_timestamp() const override {
         StreamTimestamp t;
@@ -815,7 +841,6 @@ std::optional<Packet> Mp4Demuxer::next_packet() {
 }
 
 void Mp4Demuxer::seek(u32 track_id, u64 sample, SeekMode mode) {
-    // FLAKEPP_REFACTOR2:mp4_seek
     if (track_id >= tracks_.size()) {
         throw FormatError("Mp4Demuxer: invalid track id");
     }

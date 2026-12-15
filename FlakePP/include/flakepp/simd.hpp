@@ -1,5 +1,6 @@
 // Flake++ — simd.hpp
-// Runtime-диспетчеризация SIMD под AMD64 (SSE4.1 / AVX2 / AVX-512).
+// Runtime-диспетчеризация SIMD: AMD64 (SSE4.1 / AVX2 / AVX-512)
+// и NEON (AArch64).
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
@@ -15,6 +16,7 @@ enum class Level {
     Sse41,
     Avx2,
     Avx512,
+    Neon,
 };
 
 // Текущий выбранный уровень (определяется при первом вызове).
@@ -38,23 +40,18 @@ void restore_signal(std::span<const i32> residual,
                     std::span<i32> samples);
 
 // ---------- Автокорреляция ----------
-// SIMD autocorrelation uses lane-based reduction,
-// which differs from the scalar summation order. For a fixed
-// input the encoder may produce different (but equally valid
-// and lossless) FLAC streams on machines at different SIMD
-// levels. Use set_level(Level::Scalar) for byte-reproducible
-// output across architectures.
+// Autocorrelation is deliberately routed to the scalar kernel on every
+// SIMD level: the encoder's LPC decisions depend on the exact summation
+// order, so lane-based reductions would break byte-identical output
+// across machines. compute_residual is the only vectorised primitive.
 void autocorrelation(std::span<const i32> samples,
                      std::span<double> autoc,
                      int max_order);
 
 // ---------- Скалярные эталоны ----------
-// API-HOOK: write_rice_partition и md5_update — reference-wrapper'ы
-// для внешних тестов и инструментов; диспетчер их не вызывает.
+// Scalar reference kernels for tests and external tools (API-EXTENSION).
 namespace scalar {
-    // tests and external tools. write_rice_partition() and
-    // md5_update() are not called by the codec but are part
-    // of the public reference API.
+    // Canonical scalar implementations; the dispatcher delegates here.
     void compute_residual(std::span<const i32> samples,
                           std::span<const i32> coeffs,
                           int shift,

@@ -21,10 +21,12 @@ constexpr FormatCapabilities kPcmNoSeekNoStream  = {FormatCapabilities::OutputKi
 constexpr FormatCapabilities kPcmHeaderOnlyNoSeek = {FormatCapabilities::OutputKind::Pcm, false, false, true};
 constexpr FormatCapabilities kPcmHeaderOnlyStream = {FormatCapabilities::OutputKind::Pcm, false, true,  true};
 constexpr FormatCapabilities kDsdHeaderOnly       = {FormatCapabilities::OutputKind::Dsd, false, false, true};
+constexpr FormatCapabilities kPcmSeekStream       = {FormatCapabilities::OutputKind::Pcm, true, true, false};
+constexpr FormatCapabilities kDsdHeaderOnlyStream = {FormatCapabilities::OutputKind::Dsd, false, true, true};
 
 const DecoderPlugin kPlugins[] = {
     // ---- ALAC (MP4 container, atoms) ----
-    {Format::Alac, "ALAC (MP4)", kPcmNoSeekNoStream,
+    {Format::Alac, "ALAC (MP4)", kPcmSeekStream,
 #if defined(FLAKEPP_HAVE_ALAC)
      []() noexcept { return true; }, &alac::probe, &alac::decode,
 #else
@@ -41,7 +43,7 @@ const DecoderPlugin kPlugins[] = {
 #endif
     },
     // ---- Monkey's Audio ----
-    {Format::Monkey, "Monkey's Audio (APE)", kPcmHeaderOnlyNoSeek,
+    {Format::Monkey, "Monkey's Audio (APE)", kPcmHeaderOnlyStream,
 #if defined(FLAKEPP_HAVE_MONKEY)
      []() noexcept { return true; }, &ape::probe, &ape::decode,
 #else
@@ -65,7 +67,7 @@ const DecoderPlugin kPlugins[] = {
 #endif
     },
     // ---- DSD ----
-    {Format::Dsd, "DSD (DSF/DFF)", kDsdHeaderOnly,
+    {Format::Dsd, "DSD (DSF/DFF)", kDsdHeaderOnlyStream,
 #if defined(FLAKEPP_HAVE_DSD)
      []() noexcept { return true; }, &dsd::probe, &dsd::decode,
 #else
@@ -73,11 +75,11 @@ const DecoderPlugin kPlugins[] = {
 #endif
     },
     // ---- Shorten / TAK / Bonk: always compiled ----
-    {Format::Shorten, "Shorten (SHN)", kPcmHeaderOnlyStream,
+    {Format::Shorten, "Shorten (SHN)", kPcmHeaderOnlyNoSeek,
      []() noexcept { return true; }, &shorten::probe, &shorten::decode},
-    {Format::Tak, "TAK", kPcmHeaderOnlyNoSeek,
+    {Format::Tak, "TAK", kPcmHeaderOnlyStream,
      []() noexcept { return true; }, &tak::probe, &tak::decode},
-    {Format::Bonk, "Bonk", kPcmHeaderOnlyStream,
+    {Format::Bonk, "Bonk", kPcmHeaderOnlyNoSeek,
      []() noexcept { return true; }, &bonk::probe, &bonk::decode},
 };
 

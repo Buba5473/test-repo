@@ -21,6 +21,9 @@ std::atomic<int> g_forced_level{-1}; // -1 = auto
 Level detect_level() noexcept {
     const CpuFeatures& f = cpu_features();
 
+#if defined(FLAKEPP_HAVE_neon)
+    return Level::Neon;
+#endif
 #if defined(FLAKEPP_HAVE_avx512)
     if (f.avx512f && f.avx512bw && f.avx512vl) return Level::Avx512;
 #endif
@@ -50,6 +53,7 @@ const char* level_name(Level lvl) {
         case Level::Sse41:  return "sse4.1";
         case Level::Avx2:   return "avx2";
         case Level::Avx512: return "avx512";
+    case Level::Neon:   return "neon";
     }
     return "unknown";
 }
@@ -72,6 +76,14 @@ void set_level(Level lvl) {
             "flakepp: CPU lacks SSE4.1; falling back to scalar\n");
         lvl = Level::Scalar;
     }
+#ifndef FLAKEPP_HAVE_neon
+    if (lvl == Level::Neon) {
+        std::fprintf(stderr,
+                     "flakepp: NEON not compiled in; "
+                     "falling back to scalar\n");
+        lvl = Level::Scalar;
+    }
+#endif
 #ifndef FLAKEPP_HAVE_avx512
     if (lvl == Level::Avx512) {
         std::fprintf(stderr,
@@ -115,6 +127,10 @@ void set_level(Level lvl) {
 
 namespace detail {
 
+#ifdef FLAKEPP_HAVE_neon
+void compute_residual_neon(std::span<const i32>, std::span<const i32>,
+                           int, std::span<i32>);
+#endif
 #ifdef FLAKEPP_HAVE_sse41
 void compute_residual_sse41(std::span<const i32>, std::span<const i32>,
                             int, std::span<i32>);
@@ -141,6 +157,11 @@ void compute_residual(std::span<const i32> samples,
                       int shift,
                       std::span<i32> residual) {
     switch (current_level()) {
+#ifdef FLAKEPP_HAVE_neon
+    case Level::Neon:
+        detail::compute_residual_neon(samples, coeffs, shift, residual);
+        return;
+#endif
 #ifdef FLAKEPP_HAVE_avx512
         case Level::Avx512:
             detail::compute_residual_avx512(samples, coeffs, shift, residual);

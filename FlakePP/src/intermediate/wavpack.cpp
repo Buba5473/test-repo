@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Implemented from the public WavPack 5 File Format specification.
-// No code is derived from the reference implementation to keep the
-// licence surface clean (Flake++ is GPL-3.0-or-later, so borrowing
-// is technically possible, but independent code is a better bug
-// oracle for the tests).
+// The integer entropy/decorrelation core is independent; the DSD
+// and float reconstruction helpers are ported from dbry/WavPack
+// (BSD-3-Clause). See NOTICE for the full licence breakdown.
 #include "flakepp/intermediate/wavpack.hpp"
 #include "flakepp/intermediate/decoder.hpp"
 #include "flakepp/bytes.hpp"
@@ -14,8 +13,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 #include <vector>
-
 namespace flakepp::intermediate::wavpack {
 
 namespace {
@@ -141,7 +140,6 @@ inline void dec_med2(EntropyState& s) {
     s.median[2] -= ((s.median[2] + 30) >> 5) * 2;
 }
 
-// FLAKEPP_REFACTOR:wavpack_bitreader
 using WvBitReader = flakepp::bitstream::LsbReaderBase;
 u32 get_unary_0_33(WvBitReader& br, EntropyState& es) {
     u32 count = 0;
@@ -584,7 +582,21 @@ namespace {
 
 static const u8 *find_correction_block(
     std::span<const u8> corr, uint32_t block_index,
-    uint32_t block_samples, Header &out_hdr) {
+    uint32_t block_samples, Header &out_hdr,
+    const std::vector<std::pair<u32, std::size_t>> *index) {
+    if (index && !index->empty()) {
+        auto it = std::lower_bound(index->begin(), index->end(),
+            std::make_pair(block_index, std::size_t{0}));
+        for (; it != index->end() && it->first == block_index; ++it) {
+            Header h;
+            if (parse_header(corr, it->second, h) &&
+                h.block_samples == block_samples) {
+                out_hdr = h;
+                return corr.data() + it->second;
+            }
+        }
+        return nullptr;
+    }
     std::size_t pos = 0;
     while (pos + kHeaderSize <= corr.size()) {
         Header h;
@@ -966,7 +978,6 @@ struct Int32Info {
 
 
 
-// FLAKEPP_PATCH:wavpack_dsd
 // Clean DSD implementation from dbry/WavPack (BSD-3-Clause).
 // Replaces the broken inline C-port that previously lived inside
 // decode_dsd_block().  Provides mode 1 (fast) and mode 3 (high)
@@ -1372,7 +1383,8 @@ struct BlockResult {
 
 BlockResult decode_one_block(std::span<const u8> data,
                              const BlockDesc& bd,
-                             std::span<const u8> correction) {
+                             std::span<const u8> correction,
+                             const std::vector<std::pair<u32, std::size_t>> *corr_index = nullptr) {
     const Header& h = bd.header;
     const std::size_t pos = bd.offset;
     BlockResult r;
@@ -1578,11 +1590,10 @@ EntropyState es_a, es_b;
         }
     }
 
-    // FLAKEPP_WVC_CALL
     if (h.is_hybrid && !correction.empty()) {
         Header corr_hdr;
         const u8* corr_ptr = find_correction_block(
-            correction, h.block_index, h.block_samples, corr_hdr);
+            correction, h.block_index, h.block_samples, corr_hdr, corr_index);
         if (corr_ptr != nullptr) {
             const std::size_t avail = static_cast<std::size_t>(
                 (correction.data() + correction.size()) - corr_ptr);
@@ -1717,11 +1728,26 @@ encode::AudioBuffer decode(std::span<const u8> data,
         throw FormatError("wavpack: no audio blocks found");
     }
 
+    // Correction index: block_index -> byte offset (sorted).
+    std::vector<std::pair<u32, std::size_t>> corr_index;
+    if (!correction.empty()) {
+        std::size_t cp = 0;
+        while (cp + kHeaderSize <= correction.size()) {
+            Header ch;
+            if (!parse_header(correction, cp, ch)) break;
+            if (ch.block_samples != 0)
+                corr_index.emplace_back(ch.block_index, cp);
+            cp += ch.block_size;
+        }
+        std::sort(corr_index.begin(), corr_index.end());
+    }
+
     // ---- Phase 2: parallel per-block decode ----
     const unsigned threads = flakepp::global_threads();
     std::vector<BlockResult> results(descs.size());
     auto run_one = [&](std::size_t i) {
-        results[i] = decode_one_block(data, descs[i], correction);
+        results[i] = decode_one_block(data, descs[i], correction,
+            corr_index.empty() ? nullptr : &corr_index);
     };
     if (threads <= 1 || descs.size() < 2) {
         for (std::size_t i = 0; i < descs.size(); ++i) run_one(i);
@@ -1846,7 +1872,6 @@ encode::AudioBuffer decode(std::span<const u8> data,
 // Header-only probe (used by probe_pcm for --dry-run / info).
 // Parses the first block header only; ignores the rest of the file.
 
-// FLAKEPP_REFACTOR2:wavpack_decode_block_cpp
 encode::AudioBuffer decode_block(std::span<const u8> block) {
     Header h;
     if (!parse_header(block, 0, h)) {

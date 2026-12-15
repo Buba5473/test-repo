@@ -116,9 +116,16 @@ HybridCorrection read_correction_file(const std::filesystem::path& path) {
     HybridCorrection out;
     out.channels    = static_cast<int>(channels);
     out.sample_rate = static_cast<int>(sample_rate);
-    out.deltas.resize(n);
-
     if (version == 1) {
+        // Sanity: v1 body is exactly n * 4 bytes.
+        const auto cur = in.tellg();
+        in.seekg(0, std::ios::end);
+        const auto endp = in.tellg();
+        in.seekg(cur);
+        if (static_cast<u64>(n) * 4 > static_cast<u64>(endp - cur)) {
+            throw FormatError("hybrid: v1 sample count exceeds file");
+        }
+        out.deltas.resize(n);
         // Legacy raw i32 body.
         std::vector<u8> body(static_cast<std::size_t>(n) * 4);
         if (!in.read(reinterpret_cast<char*>(body.data()),
@@ -150,6 +157,10 @@ HybridCorrection read_correction_file(const std::filesystem::path& path) {
         throw FormatError("hybrid: truncated v2 body");
     }
 
+    if (static_cast<u64>(n) > static_cast<u64>(body.size()) * 8 + 1024) {
+        throw FormatError("hybrid: v2 sample count exceeds body capacity");
+    }
+    out.deltas.resize(n);
     BitReader br(body.data(), body.size());
     std::size_t pos = 0;
     while (pos < n) {
@@ -169,4 +180,3 @@ HybridCorrection read_correction_file(const std::filesystem::path& path) {
 
 } // namespace flakepp::lossy::hybrid
 
-// FLAKEPP_PATCH:hybrid_trunc

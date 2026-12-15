@@ -11,6 +11,10 @@
 #include "flakepp/encode.hpp"
 #include "flakepp/stereo.hpp"
 #include "flakepp/metadata.hpp"
+#include "flakepp/seektable.hpp"
+#include "flakepp/ogg.hpp"
+#include <limits>
+#include <span>
 #include "flakepp/io.hpp"
 #include "flakepp/validation.hpp"
 
@@ -28,6 +32,80 @@
 #endif
 
 namespace flakepp::recompress {
+namespace {
+// Container sniff: an Ogg-FLAC input must yield an Ogg-FLAC output.
+bool input_is_ogg(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    char m[4] = {};
+    if (!in.read(m, 4)) return false;
+    if (m[0] == 'O' && m[1] == 'g' && m[2] == 'g' && m[3] == 'S') return true;
+    if (m[0] == 'I' && m[1] == 'D' && m[2] == '3') {
+        in.seekg(0);
+        std::vector<u8> head(10);
+        if (!in.read(reinterpret_cast<char*>(head.data()), 10)) return false;
+        const std::size_t body =
+            (std::size_t(head[6]) << 21) | (std::size_t(head[7]) << 14)
+            | (std::size_t(head[8]) << 7) | std::size_t(head[9]);
+        const std::size_t footer = (head[5] & 0x10u) ? 10u : 0u;
+        in.seekg(static_cast<std::streamoff>(10 + body + footer));
+        if (!in.read(m, 4)) return false;
+        return m[0] == 'O' && m[1] == 'g' && m[2] == 'g' && m[3] == 'S';
+    }
+    return false;
+}
+
+// seektable-remap: rebuild SEEKTABLE offsets after frame reuse changed sizes.
+void remap_seektable(std::vector<u8>& flac, int bps) {
+    std::size_t mp = 4, st_hdr = static_cast<std::size_t>(-1);
+    u32 st_len = 0;
+    while (mp + 4 <= flac.size()) {
+        const bool last = (flac[mp] & 0x80u) != 0;
+        const int type = flac[mp] & 0x7Fu;
+        const u32 len = (u32(flac[mp+1]) << 16) |
+                        (u32(flac[mp+2]) << 8) | u32(flac[mp+3]);
+        if (mp + 4 + len > flac.size()) return;
+        if (type == 3) { st_hdr = mp; st_len = len; }
+        mp += 4 + len;
+        if (last) break;
+    }
+    if (st_hdr == static_cast<std::size_t>(-1) || st_len == 0 || st_len % 18)
+        return;
+    const std::size_t ao = mp;
+    struct FE { u64 sample; u64 off; u32 n; };
+    std::vector<FE> fes;
+    std::size_t fp = ao; u64 so = 0;
+    while (fp + 2 <= flac.size()) {
+        const std::size_t end =
+            frame::find_frame_end(flac.data(), flac.size(), fp, bps);
+        if (end == frame::npos) break;
+        try {
+            BitReader br(flac.data() + fp, end - fp);
+            const auto h = frame::parse_header(br, bps);
+            fes.push_back({so, static_cast<u64>(fp - ao),
+                           static_cast<u32>(h.block_size)});
+            so += h.block_size;
+        } catch (...) { break; }
+        fp = end;
+    }
+    if (fes.empty()) return;
+    auto pts = metadata::seektable::parse_body(
+        std::span<const u8>(flac.data() + st_hdr + 4, st_len));
+    for (auto& pt : pts) {
+        if (pt.sample_number == std::numeric_limits<u64>::max()) continue;
+        const FE* best = &fes.front();
+        for (const auto& fe : fes) {
+            if (fe.sample <= pt.sample_number) best = &fe; else break;
+        }
+        pt.sample_number = best->sample;
+        pt.stream_offset = best->off;
+        pt.frame_samples = static_cast<u16>(best->n);
+    }
+    const auto body = metadata::seektable::serialize_body(pts);
+    if (body.size() == st_len)
+        std::memcpy(flac.data() + st_hdr + 4, body.data(), body.size());
+}
+} // namespace
 
 // ===========================================================================
 // recompress_file
@@ -81,7 +159,10 @@ RecompressStats recompress_file(const std::filesystem::path& input,
         if (d.channels != parsed.channels) {
             throw FormatError("recompress: channel count mismatch in frame");
         }
-        actual_bps = d.bits_per_sample;
+        if (d.bits_per_sample != actual_bps) {
+            throw FormatError(
+                "recompress: bit depth changed between frames");
+        }
         all_samples.insert(all_samples.end(), d.samples.begin(), d.samples.end());
     }
 
@@ -114,6 +195,9 @@ RecompressStats recompress_file(const std::filesystem::path& input,
     enc_cfg.lpc.patience       = cfg.patience;
     enc_cfg.lpc.exhaustive     = cfg.exhaustive;
     enc_cfg.lpc.bits_per_sample = actual_bps;
+    // rc-precision-clamp: same QLP field limits as encode_buffer.
+    enc_cfg.lpc.precision_bits =
+        std::clamp(enc_cfg.lpc.precision_bits, 5, 15);
     // Apply the effort ladder to max_order, capped by bit depth
     // (mirrors encode_buffer()).
     enc_cfg.lpc.max_order =
@@ -127,7 +211,9 @@ RecompressStats recompress_file(const std::filesystem::path& input,
         if (cap.allow_high) {
             enc_cfg.lpc.allow_high_lpc_order = true;
         }
-        if (enc_cfg.lpc.max_order < 1) {
+        if (actual_bps > 24) {
+            enc_cfg.lpc.max_order = 0; // 32-bit: verbatim only
+        } else if (enc_cfg.lpc.max_order < 1) {
             enc_cfg.lpc.max_order = 1;
         }
     }
@@ -234,9 +320,11 @@ RecompressStats recompress_file(const std::filesystem::path& input,
                 const auto [ns, ne] = new_frames[i];
                 const auto& old_frame = parsed.frames[i];
                 const std::size_t new_sz = ne - ns;
-                if (old_frame.size() < new_sz) {
+                std::vector<u8> reused_buf;
+                if (try_reuse_frame(old_frame,
+                        static_cast<u64>(new_sz) * 8u, reused_buf)) {
                     rebuilt.insert(rebuilt.end(),
-                                   old_frame.begin(), old_frame.end());
+                        reused_buf.begin(), reused_buf.end());
                     ++reused_frames;
                 } else {
                     rebuilt.insert(rebuilt.end(),
@@ -272,6 +360,24 @@ RecompressStats recompress_file(const std::filesystem::path& input,
     }
 
     // Запись результата.
+    remap_seektable(new_flac, parsed.bits_per_sample);
+// Container preservation: recompressing an .oga must not silently
+    // rewrite it as native FLAC (library --recursive relies on this).
+    if (input_is_ogg(input)) {
+        u32 serial = 2166136261u;
+        auto mix = [&serial](u64 v) {
+            for (int i = 0; i < 8; ++i) {
+                serial ^= static_cast<u8>((v >> (i * 8)) & 0xFFu);
+                serial *= 16777619u;
+            }
+        };
+        mix(static_cast<u64>(parsed.sample_rate));
+        mix(static_cast<u64>(parsed.channels));
+        mix(static_cast<u64>(actual_bps));
+        mix(buf.total_frames);
+        new_flac = ogg::wrap_flac(new_flac, serial);
+    }
+
     io::atomic_write(output, new_flac);
 
     const auto t1 = std::chrono::steady_clock::now();

@@ -57,6 +57,7 @@ struct Options {
     bool tap_quant = false;
     bool lossy_fast = false;
     std::string hybrid_correction_path;
+    int hybrid_target_bytes = 0;
     int lookahead = 0;
     bool psychoacoustic_cap = false;
     bool psychoacoustic_multiscale = false;

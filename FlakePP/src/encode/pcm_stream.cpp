@@ -48,8 +48,9 @@ public:
         const std::size_t take_frames = take_bytes / frame_bytes;
         const std::size_t need = take_frames * frame_bytes;
         if (need == 0) return 0;
-        std::vector<u8> buf(need);
-        if (read_up_to(in_, buf) != need) return 0;
+        scratch_.resize(need);
+        if (read_up_to(in_, scratch_) != need) return 0;
+        auto& buf = scratch_;
         bytes_read_ += need;
         const std::size_t total = take_frames * ch;
         for (std::size_t i = 0; i < total; ++i) {
@@ -82,6 +83,7 @@ protected:
     int         shift_ = 0;
     bool        big_endian_ = false;
     bool        signed_8bit_ = false;
+    std::vector<u8> scratch_;
 };
 
 class WavReader final : public ContainerReader {
@@ -179,7 +181,6 @@ namespace {
 // Sniff the container magic and return the matching reader over `in`.
 // `in` must be seekable: the factory reads 4 magic bytes, then
 // rewinds so the concrete parser sees the file from offset 0.
-// FLAKEPP_PATCH_STREAM_V1
 // TypedFileOwnedReader — owns an ifstream + a typed reader (open_wav/open_aiff).
 template <typename Reader>
 class TypedFileOwnedReader final : public StreamReader {
@@ -196,49 +197,7 @@ public:
         return inner_->read_frames(o, f);
     }
 };
-// SeqWindow — forward-only sliding window over io::Source.
-class SeqWindow {
-public:
-    explicit SeqWindow(io::Source& src, std::size_t cap = 1u << 20)
-        : src_(&src), cap_(cap) {}
-    bool available(std::size_t pos, std::size_t len) {
-        fill(pos + len);
-        return pos >= base_ && pos + len <= base_ + buf_.size();
-    }
-    std::span<const u8> view(std::size_t pos, std::size_t len) {
-        if (!available(pos, len)) {
-            throw FormatError("SeqWindow: truncated stream");
-        }
-        return std::span<const u8>(buf_.data() + (pos - base_), len);
-    }
-    void advance(std::size_t nb) {
-        if (nb <= base_) return;
-        const std::size_t d = nb - base_;
-        if (d >= buf_.size()) buf_.clear();
-        else buf_.erase(buf_.begin(),
-                        buf_.begin() + static_cast<std::ptrdiff_t>(d));
-        base_ = nb;
-    }
-private:
-    void fill(std::size_t need) {
-        while (!eof_ && base_ + buf_.size() < need) {
-            std::size_t want = std::max<std::size_t>(
-                8192, need - (base_ + buf_.size()));
-            want = std::min(want, cap_);
-            const std::size_t off = buf_.size();
-            buf_.resize(off + want);
-            const std::size_t n =
-                src_->read(std::span<u8>(buf_.data() + off, want));
-            buf_.resize(off + n);
-            if (n == 0) eof_ = true;
-        }
-    }
-    io::Source* src_ = nullptr;
-    std::vector<u8> buf_;
-    std::size_t base_ = 0;
-    std::size_t cap_ = 0;
-    bool eof_ = false;
-};
+
 // PrefixedOwnedSource — replays consumed header bytes on pipes.
 class PrefixedOwnedSource final : public io::Source {
 public:

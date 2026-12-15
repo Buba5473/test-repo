@@ -130,7 +130,8 @@ const char* name(Format f) noexcept {
         case Format::Dsd:        return "DSD (DSF/DFF)";
         case Format::Shorten:    return "Shorten (SHN)";
         case Format::Tak:        return "TAK";
-        case Format::Unknown:    return "unknown";
+    case Format::Bonk:       return "Bonk";
+    case Format::Unknown:    return "unknown";
     }
     return "unknown";
 }
@@ -139,17 +140,18 @@ FormatCapabilities capabilities(Format f) noexcept {
     FormatCapabilities c;
     switch (f) {
         case Format::Alac:
-            c.probe_is_header_only = false;  // walks mp4 atoms
-            c.supports_seek       = false;
-            c.supports_streaming  = false;
-            break;
+        c.probe_is_header_only = false;  // span probe decodes
+        c.supports_seek       = true;   // Mp4Demuxer
+        c.supports_streaming  = true;
+        break;
         case Format::WavPack:
             c.probe_is_header_only = true;
             c.supports_streaming  = true;
             break;
         case Format::Monkey:
-            c.probe_is_header_only = true;
-            break;
+        c.probe_is_header_only = true;
+        c.supports_streaming  = true;   // ApeDemuxer
+        break;
         case Format::WmaLossless:
             c.probe_is_header_only = true;  // ASF header only
             break;
@@ -157,21 +159,22 @@ FormatCapabilities capabilities(Format f) noexcept {
             c.probe_is_header_only = true;
             break;
         case Format::Dsd:
-            c.output              = FormatCapabilities::OutputKind::Dsd;
-            c.probe_is_header_only = true;
-            break;
+        c.output              = FormatCapabilities::OutputKind::Dsd;
+        c.probe_is_header_only = true;
+        c.supports_streaming  = true;   // DsfDemuxer
+        break;
         case Format::Shorten:
-            c.probe_is_header_only = true;
-            c.supports_streaming  = true;
-            break;
+        c.probe_is_header_only = true;
+        c.supports_streaming  = false;  // SingleShot only
+        break;
         case Format::Tak:
-            c.probe_is_header_only = true;
-            c.supports_streaming  = false;
-            break;
+        c.probe_is_header_only = true;
+        c.supports_streaming  = true;   // TakDemuxer
+        break;
         case Format::Bonk:
-            c.probe_is_header_only = true;
-            c.supports_streaming  = true;
-            break;
+        c.probe_is_header_only = true;
+        c.supports_streaming  = false;  // SingleShot only
+        break;
         case Format::Unknown:
             break;
     }

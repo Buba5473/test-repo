@@ -36,6 +36,8 @@ struct DecodedStream {
     // Non-zero only for files with an extra block appended
     // by some buggy FLAC encoders (typically 4608 zeros).
     std::size_t truncated_samples = 0;
+    // Frames that failed to decode (stream damaged).
+    std::size_t damaged_frames = 0;
 
     // samples back to their raw byte layout (little-endian,
     // ceil(bps/8) bytes per sample), matching libFLAC's
@@ -54,12 +56,8 @@ void set_max_decode_allocation_bytes(std::size_t bytes);
 
 // decode_frame() — основная точка входа.
 //
-// decode_residual() and decode_subframe() are public
-// primitives for external tools (verify, flacdiff, custom
-// inspectors). The internal decode_frame() path does not call
-// them because it walks subframes directly; they are kept for
-// downstream consumers that need partial decode or single-
-// subframe access.
+// decode_frame() routes through decode_subframe(); both primitives are
+// also public for downstream consumers that need partial decode.
 
 Frame decode_frame(std::span<const u8> raw, int stream_bps);
 

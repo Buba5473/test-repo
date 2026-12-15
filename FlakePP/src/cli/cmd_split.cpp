@@ -46,7 +46,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <iostream>
 #include <map>
 #include <set>
@@ -101,8 +100,7 @@ int cmd_split(const Options& opt) {
     } else {
         cfg.htoa = flakepp::split::Config::HtoaPolicy::Threshold;
     }
-    cfg.htoa_threshold_samples =
-        static_cast<flakepp::u64>(opt.htoa_threshold_ms) * 44100 / 1000;
+    cfg.htoa_threshold_ms = opt.htoa_threshold_ms;
     cfg.no_lock           = opt.no_lock;
     cfg.no_quota_check    = opt.no_quota_check;
     cfg.enable_journal    = opt.enable_journal;
@@ -117,6 +115,7 @@ int cmd_split(const Options& opt) {
         fail("split: --overwrite expects skip|overwrite|fail");
     }
 
+    ensure_effort((opt.effort < 0) ? 5 : opt.effort);
     cfg.encoder.compression_level = (opt.effort < 0) ? 5 : opt.effort;
     cfg.encoder.block_size        = opt.block_size;
 

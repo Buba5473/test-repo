@@ -29,7 +29,7 @@ struct Page {
 u32 crc32(std::span<const u8> data);
 
 // Сериализация одной страницы.
-std::vector<u8> write_page(const Page& p);
+std::vector<u8> write_page(const Page& p, bool packet_continues = false);
 
 // Обёртка: FLAC-поток → Ogg-контейнер.
 // flac_stream — байты от "fLaC" до конца (включая все metadata-блоки и

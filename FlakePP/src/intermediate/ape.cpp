@@ -282,7 +282,9 @@ encode::AudioBuffer decode(std::span<const u8> data) {
     const u32 total_blocks = h.total_blocks;
 
     std::vector<i32> out;
-    out.reserve(static_cast<std::size_t>(h.total_frames) * h.channels);
+    out.reserve(std::min<std::size_t>(
+        static_cast<std::size_t>(h.total_frames) * h.channels,
+        data.size() * 8)); // reserve-guard
 
     std::size_t pos = h.header_bytes;
     const LevelConfig lc = level_config(h.compression);
@@ -312,9 +314,14 @@ encode::AudioBuffer decode(std::span<const u8> data) {
             (blk + 1 == total_blocks)
                 ? h.final_frame_blocks
                 : block_frames;
-        const u32 total_symbols = frames_in_block * h.channels;
-
-        for (u32 i = 0; i < total_symbols; ++i) {
+        const u64 total_symbols =
+            static_cast<u64>(frames_in_block) * h.channels;
+        // Each range-coded symbol consumes >= 1 bit; bound the loop
+        // by the frame's bit capacity (CPU-DoS guard).
+        if (total_symbols > static_cast<u64>(frame_bytes) * 8) {
+            throw FormatError("ape: symbol count exceeds frame capacity");
+        }
+        for (u64 i = 0; i < total_symbols; ++i) {
             const bool is_right = (h.channels == 2) && (i & 1u);
             auto& filt = is_right ? filters_r : filters_l;
 
@@ -440,7 +447,6 @@ encode::AudioBuffer decode(std::span<const u8> data) {
 //   requires 8-bit stereo reference files, which are rare in
 //   the wild. When they are available, port from the SDK and
 //   add tests/test_ape_8bit.cpp.
-// FLAKEPP_PORT:ape_8bit
 // 8-bit APE: FFmpeg apedec.c (commit b60620bf) показывает, что
 // «XOR» не используется; signed-декод совместим с внутренним
 // signed i32-представлением AudioBuffer. Pseudo-stereo
@@ -680,7 +686,6 @@ encode::AudioBuffer ApeFrameDecoder::decode_block(
 }
 
 
-// FLAKEPP_REFACTOR2:ape_stream_overload
 encode::AudioBuffer ApeFrameDecoder::decode_block(
     std::span<const u8> block, u32 expected_samples) {
     if (impl_->channels < 1 || impl_->channels > 2) {
@@ -756,4 +761,3 @@ void ApeFrameDecoder::reset() {
 
 } // namespace flakepp::intermediate::ape
 
-// FLAKEPP_PATCH:ape_8bit

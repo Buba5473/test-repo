@@ -1,8 +1,8 @@
 // Flake++ — intermediate/tak_decode.hpp
-// TAK audio codec — partial decoder (types 0/1 raw, errors on LPC).
-// Full LPC port needs the RMS-adaptive predictor cascade from
-// FFmpeg libavcodec/takdec.c. Files that require it raise a clear
-// FormatError.
+// TAK audio codec — EXPERIMENTAL decoder. Raw (types 0/1) is
+// bit-exact; the LPC path uses a sign-LMS approximation that may
+// diverge from FFmpeg takdec.c on real files. Validate against
+// `ffmpeg -i in.tak out.wav` before relying on LPC output.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
@@ -20,7 +20,6 @@ namespace flakepp::intermediate::tak_decode {
                                                 u64 total_samples);
 
 
-// FLAKEPP_REFACTOR:tak_stateful_hpp
 // Stateful TAK frame decoder: one TAK frame (sync 0xA0FF) per call.
 // LpcPredictor is re-configured per frame (matches the reference
 // TAK stream contract: each frame carries its own predictor spec),

@@ -46,7 +46,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <iostream>
 #include <map>
 #include <set>
@@ -67,29 +66,23 @@ using flakepp::FlakeError;
 using flakepp::u64;
 
 int cmd_encode(const Options& opt) {
+    const std::vector<std::string> kInputExts = {
+        ".wav", ".aiff", ".aif", ".aifc", ".caf", ".au",
+        ".snd", ".w64", ".m4a", ".m4b", ".mp4", ".wv",
+        ".ape", ".tta", ".dsf", ".dff", ".shn", ".tak",
+        ".bonk", ".wma"};
     if (opt.dry_run) {
         if (opt.recursive && fs::is_directory(opt.input)) {
             if (opt.output.empty()) {
                 fail("encode: --recursive requires -o DIR");
             }
-            std::size_t n = 0;
-            for (const auto& e :
-                 fs::recursive_directory_iterator(opt.input)) {
-                if (!e.is_regular_file()) continue;
-                if (path_excluded(opt, e.path())) continue;
-                auto ext = e.path().extension().string();
-                std::transform(ext.begin(), ext.end(), ext.begin(),
-                    [](unsigned char c) {
-                        return static_cast<char>(std::tolower(c));
-                    });
-                if (ext == ".wav") {
-                    ++n;
-                    if (!opt.quiet) std::printf(
-                        "  would encode %s\n",
-                        e.path().string().c_str());
-                }
+            const auto files = collect_files(opt.input, kInputExts, opt);
+            for (const auto& f : files) {
+                if (!opt.quiet) std::printf(
+                    "  would encode %s\n", f.string().c_str());
             }
-            if (!opt.quiet) std::printf("  total: %zu file(s)\n", n);
+            if (!opt.quiet) std::printf(
+                "  total: %zu file(s)\n", files.size());
             return 0;
         }
         ensure_input_exists(opt.input);
@@ -142,19 +135,9 @@ int cmd_encode(const Options& opt) {
         fs::create_directories(opt.output, ec);
         if (ec) fail("encode --recursive: cannot create " + opt.output);
 
-        std::vector<fs::path> wavs;
-        for (const auto& entry : fs::recursive_directory_iterator(opt.input)) {
-            if (!entry.is_regular_file()) continue;
-            if (path_excluded(opt, entry.path())) continue;
-            std::string ext = entry.path().extension().string();
-            std::transform(ext.begin(), ext.end(), ext.begin(),
-                [](unsigned char c) {
-                    return static_cast<char>(std::tolower(c));
-                });
-            if (ext == ".wav") wavs.push_back(entry.path());
-        }
+        const auto wavs = collect_files(opt.input, kInputExts, opt);
         if (!opt.quiet) {
-            std::cerr << "Batch mode: " << wavs.size() << " WAV file(s)\n";
+            std::cerr << "Batch mode: " << wavs.size() << " input file(s)\n";
         }
 
         return parallel_batch(wavs, opt.jobs, [&](const fs::path& w) -> int {
@@ -222,7 +205,13 @@ int cmd_encode(const Options& opt) {
         cfg.lpc.min_order = std::max(1, std::min(opt.lpc_order, cfg.lpc.min_order));
     }
     if (opt.lpc_candidates >= 0) cfg.lpc.max_candidates = opt.lpc_candidates;
-    if (opt.lpc_precision >= 0)  cfg.lpc.precision_bits = opt.lpc_precision;
+    if (opt.lpc_precision >= 0) {
+        // lpc-precision-range: RFC 9639 QLP precision is 5..15.
+        if (opt.lpc_precision < 5 || opt.lpc_precision > 15) {
+            fail("--lpc-precision: expected 5..15");
+        }
+        cfg.lpc.precision_bits = opt.lpc_precision;
+    }
     if (opt.dds) {
         cfg.lpc.use_dds = true;
         if (opt.dds_iterations > 0) cfg.lpc.dds.max_iterations = opt.dds_iterations;
@@ -252,7 +241,8 @@ int cmd_encode(const Options& opt) {
     if (opt.partition_queue_size >= 0) {
         cfg.partition.queue_size = static_cast<std::size_t>(opt.partition_queue_size);
     }
-    cfg.variable_block    = opt.variable_block;
+    if (opt.profile.empty() || opt.explicit_flags.count("--variable-block"))
+            cfg.variable_block = opt.variable_block; // preset-guard:variable_block
     cfg.verify            = opt.verify;
     if (!opt.rice_estimator.empty()) {
         using RE = flakepp::lpc::SearchConfig::RiceEstimator;
@@ -263,7 +253,8 @@ int cmd_encode(const Options& opt) {
         else if (opt.rice_estimator == "recursive") mode = RE::Recursive;
         cfg.lpc.rice_estimator = mode;
     }
-    cfg.lpc.use_stochastic_coeff_quant = opt.stochastic_lpc;
+    if (opt.stochastic_lpc || opt.profile.empty())
+            cfg.lpc.use_stochastic_coeff_quant = opt.stochastic_lpc; // preset-guard:stochastic
     {
         using VS = flakepp::partition::VbsStrategy;
         VS vs = VS::Dp;
@@ -275,7 +266,8 @@ int cmd_encode(const Options& opt) {
         else if (opt.vbs_strategy == "chunk")   vs = VS::Chunk;
         else fail("--vbs-strategy: unknown strategy: " +
                   opt.vbs_strategy);
-        cfg.partition.vbs_strategy = vs;
+        if (opt.profile.empty() || opt.explicit_flags.count("--vbs-strategy"))
+            cfg.partition.vbs_strategy = vs; // preset-guard:vbs
         cfg.partition.vbs_merge_threshold_bytes =
             opt.vbs_merge_threshold;
         cfg.partition.vbs_tweak_threshold_bytes =
@@ -302,14 +294,19 @@ int cmd_encode(const Options& opt) {
         else fail("--stereo: unknown mode: " + opt.stereo_mode);
     }
 
-    cfg.partition.allow_variable = opt.variable_block;
+    if (opt.profile.empty() || opt.explicit_flags.count("--variable-block"))
+            cfg.partition.allow_variable = opt.variable_block; // preset-guard:allow_variable
     cfg.partition.use_multiscale = opt.multiscale;
-    cfg.partition.lookahead_blocks = opt.lookahead;
+    if (opt.profile.empty() || opt.explicit_flags.count("--lookahead"))
+            cfg.partition.lookahead_blocks = opt.lookahead; // preset-guard:lookahead
     if (!opt.hybrid_correction_path.empty()) {
         cfg.hybrid_correction_path = opt.hybrid_correction_path;
     }
+    cfg.hybrid_target_block_bytes =
+        static_cast<std::size_t>(std::max(0, opt.hybrid_target_bytes));
     cfg.loose_stereo = opt.loose_stereo;
-    cfg.lpc.use_windows = opt.windows;
+    if (opt.profile.empty() || opt.explicit_flags.count("--windows"))
+            cfg.lpc.use_windows = opt.windows; // preset-guard:windows
     if (!opt.lpc_window.empty()) {
         if (opt.lpc_window == "all") {
             cfg.lpc.use_windows = true;
@@ -325,8 +322,10 @@ int cmd_encode(const Options& opt) {
             fail("--lpc-window: expected none|tukey50|hann|sin|all");
         }
     }
-    cfg.use_parcor_quant = opt.parcor_quant;
-    cfg.use_tap_quant = opt.tap_quant;
+    if (opt.profile.empty() || opt.explicit_flags.count("--parcor"))
+            cfg.use_parcor_quant = opt.parcor_quant; // preset-guard:parcor
+    if (opt.profile.empty() || opt.explicit_flags.count("--tap-quant"))
+            cfg.use_tap_quant = opt.tap_quant; // preset-guard:tap
 
     // ABR (adaptive effort) and joint stereo partitions.
     cfg.adaptive_effort = opt.abr;
@@ -398,6 +397,7 @@ int cmd_encode(const Options& opt) {
         lopts.parcor_noise_floor   = !opt.no_parcor_noise_floor;
         lopts.target_ratio         = opt.lossy_target_ratio;
         lopts.use_fast             = opt.lossy_fast;
+        lopts.explicit_flags       = opt.explicit_flags;
         try {
             flakepp::encode::apply_lossy_options(cfg, lopts);
         } catch (const flakepp::FlakeError& e) {
@@ -442,6 +442,8 @@ int cmd_encode(const Options& opt) {
 
     if (opt.ogg_container && opt.variable_block) {
         std::cerr << "flakepp: --ogg ignores --variable-block\n";
+        cfg.variable_block = false;
+        cfg.partition.allow_variable = false;
     }
 
     if (!opt.quiet) {

@@ -22,7 +22,8 @@
 
 namespace flakepp::intermediate {
 
-// The four input formats WaxFlow decodes and Flake++ wants.
+// Lossless input formats decoded natively (WaxFlow-inspired
+// unified AudioBuffer contract).
 enum class Format {
     Unknown = 0,
     Alac,       // MP4/M4A/M4B with Apple Lossless

@@ -195,6 +195,7 @@ public:
     [[nodiscard]] bool eof() const noexcept { return bit_pos_ >= size_ * 8; }
     [[nodiscard]] std::size_t bit_position() const noexcept { return bit_pos_; }
     [[nodiscard]] std::size_t byte_position() const noexcept { return bit_pos_ / 8; }
+    [[nodiscard]] const u8* data() const noexcept { return data_; }
 
 private:
     // Подтянуть очередной байт в bit_buf_ (если есть).
@@ -262,6 +263,7 @@ struct FormatSupport {
     const char* name;
     bool        encode;
     bool        decode;
+    bool        experimental = false;
 };
 
 struct Capabilities {
@@ -464,7 +466,7 @@ inline constexpr auto kBitWidthTable = make_bit_width_table();
 // undefined (v - 1
 // never occurs in practice in Flake++, where partition counts start
 // at 1).
-// API-HOOK: deterministic integer helper retained for API stability
+// API-EXTENSION: deterministic integer helper retained for API stability
 [[nodiscard]] inline int log2_floor(u32 v) noexcept {
     return bit_width(v) - 1;
 }

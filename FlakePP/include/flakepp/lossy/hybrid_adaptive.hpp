@@ -26,7 +26,9 @@ struct AdaptiveBlockPlan {
     std::size_t estimated_bytes = 0;
 };
 
-// API-HOOK: hybrid adaptive per-block lossless fallback decision
+// Used by encode_buffer() when
+// EncoderConfig::hybrid_target_block_bytes > 0 (LC3plus-inspired
+// per-block lossless fallback). Also public for external tools.
 [[nodiscard]] AdaptiveBlockPlan decide_block(
     std::span<const i32> original,
     std::span<const i32> lossy,

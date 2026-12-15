@@ -19,7 +19,8 @@ PrefixRiceCostTable::PrefixRiceCostTable(std::span<const i32> residual) {
             const u64 next =
                 static_cast<u64>(
                     prefix_[static_cast<std::size_t>(k)][i]) + b;
-            if (next > 0xFFFFFFFFull) overflow_ = true;
+            if (next > 0xFFFFFFFFull)
+                overflow_[static_cast<std::size_t>(k)] = true;
             prefix_[static_cast<std::size_t>(k)][i + 1] =
                 static_cast<u32>(next & 0xFFFFFFFFull);
         }
@@ -30,7 +31,7 @@ u64 PrefixRiceCostTable::range_bits(std::size_t start, std::size_t end,
                                     int k) const noexcept {
     if (start >= end || end > size_) return 0;
     const int kc = std::clamp(k, 0, kMaxK);
-    if (!overflow_) {
+    if (!overflow_[static_cast<std::size_t>(kc)]) {
         const auto& p = prefix_[static_cast<std::size_t>(kc)];
         return static_cast<u64>(p[end]) -
                static_cast<u64>(p[start]);

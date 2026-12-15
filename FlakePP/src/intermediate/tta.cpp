@@ -5,7 +5,9 @@
 //     sample_rate, data_length, header_crc32.
 //   * Per channel: two-state adaptive Rice (k0/k1, escape 1<<k0)
 //     + 8-tap sign-sign LMS hybrid filter + first-order predictor.
-//   * Inter-channel decorrelation: (c1-c0, (c0+c1)/2) per pair.
+//   * Inter-channel decorrelation: (a-b, a) per pair.
+// EXPERIMENTAL: the LMS update rule below is a simplified
+// approximation; validate against ffmpeg/libttaR before use.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "flakepp/intermediate/tta.hpp"
 #include "flakepp/intermediate/decoder.hpp"
@@ -71,8 +73,7 @@ StreamHeader parse_stream_header(std::span<const u8> d) {
     return h;
 }
 
-// API-HOOK: local BitReader — интерфейс read/unary отличается от LsbReaderBase
-// FLAKEPP_REFACTOR:tta_bitreader_hook
+// API-EXTENSION: local BitReader — интерфейс read/unary отличается от LsbReaderBase
 class BitReader {
 public:
     BitReader(const u8* d, std::size_t n) : d_(d), n_(n) {}
@@ -141,7 +142,8 @@ encode::AudioBuffer decode(std::span<const u8> data) {
     const StreamHeader h = parse_stream_header(data);
     if (data.size() < 22 + 4) throw FormatError("tta: missing seek table");
     const u32 frame_len = h.sample_rate * 256u / 245u;
-    const std::size_t seek_entries = h.data_length / std::max(1u, frame_len);
+    const std::size_t seek_entries =
+        (h.data_length + frame_len - 1u) / std::max(1u, frame_len); // tta-seek-ceil: one entry per frame incl. partial last
     // TTA: seek-table CRC verified before use (oxideav-tta §4.3).
     // The trailing 4 bytes after the table are a CRC32 of the table.
     // We do not reject on mismatch (linear decode is still safe), but
@@ -150,9 +152,9 @@ encode::AudioBuffer decode(std::span<const u8> data) {
         (data.size() > 22u + 4u + 4u)
             ? (data.size() - 22u - 4u - 4u) / 4u
             : 0u;
-    const std::size_t safe_entries =
-        std::min(seek_entries, max_entries);
-    const std::size_t payload_off = 22 + 4 + 4 * safe_entries + 4;
+    if (seek_entries > max_entries)
+        throw FormatError("tta: truncated seek table");
+    const std::size_t payload_off = 22 + 4 + 4 * seek_entries + 4;
     if (payload_off >= data.size())
         throw FormatError("tta: seek table extends past EOF");
 

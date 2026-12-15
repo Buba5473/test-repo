@@ -40,17 +40,23 @@ Capabilities capabilities() {
     c.input_formats.push_back({"WavPack", false, true});
 #endif
 #ifdef FLAKEPP_HAVE_MONKEY
-    c.input_formats.push_back({"Monkey's Audio (APE)", false, true});
+    c.input_formats.push_back({"Monkey's Audio (APE)", false, true, true});
 #endif
 #ifdef FLAKEPP_HAVE_WMA
-    c.input_formats.push_back({"WMA Lossless", false, true});
+    c.input_formats.push_back({"WMA Lossless", false, true, true});
 #endif
 #ifdef FLAKEPP_HAVE_TTA
-    c.input_formats.push_back({"TTA (True Audio)", false, true});
+    c.input_formats.push_back({"TTA (True Audio)", false, true, true});
 #endif
 #ifdef FLAKEPP_HAVE_DSD
     c.input_formats.push_back({"DSD (DSF/DFF)", false, true});
 #endif
+
+    c.input_formats.push_back({"Shorten (SHN)", false, true, true});
+    c.input_formats.push_back({"TAK", false, true, true});
+    c.input_formats.push_back({"Bonk", false, true, true});
+    c.input_formats.push_back({"AU (Sun/NeXT)", false, true});
+    c.input_formats.push_back({"Wave64", false, true});
 
     c.output_formats = {
         {"FLAC (native)", true, false},
@@ -77,6 +83,9 @@ Capabilities capabilities() {
 #ifdef FLAKEPP_HAVE_avx512
     c.avx512_compiled = true;
     c.simd_levels.push_back("avx512");
+#endif
+#ifdef FLAKEPP_HAVE_neon
+    c.simd_levels.push_back("neon");
 #endif
 #ifdef FLAKEPP_USE_MIMALLOC
     c.mimalloc = true;

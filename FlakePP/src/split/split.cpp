@@ -63,6 +63,19 @@ std::string pad_int(int v, int width) {
 
 } // namespace
 
+// sanitize-component: CUE titles are untrusted input; never let them
+// escape output_dir or produce invalid filenames.
+static std::string sanitize_component(std::string s) {
+    for (char& c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|' || u < 0x20)
+            c = '_';
+    }
+    if (s == "." || s == "..") s = "_";
+    return s;
+}
+
 std::string expand_template(const std::string& pattern,
                             const cue::Album& album,
                             const cue::Track& track,
@@ -92,16 +105,15 @@ std::string expand_template(const std::string& pattern,
         } else if (key == "i") {
             out += std::to_string(track_index);
         } else if (key == "title") {
-            out += track.title.empty() ? "Untitled" : track.title;
+            out += sanitize_component(track.title.empty() ? "Untitled" : track.title);
         } else if (key == "artist" || key == "performer") {
-            out += track.performer.empty() ? album.performer
-                                           : track.performer;
+            out += sanitize_component(track.performer.empty() ? album.performer : track.performer);
         } else if (key == "album") {
-            out += album.title;
+            out += sanitize_component(album.title);
         } else if (key == "genre") {
-            out += album.genre;
+            out += sanitize_component(album.genre);
         } else if (key == "date") {
-            out += album.date;
+            out += sanitize_component(album.date);
         } else {
             out += "{" + key + "}";
         }
@@ -226,9 +238,15 @@ Stats split_image(const Config& cfg) {
         switch (cfg.htoa) {
             case Config::HtoaPolicy::Keep:    break;
             case Config::HtoaPolicy::Discard: discard = true; break;
-            case Config::HtoaPolicy::Threshold:
-                discard = htoa_len <= cfg.htoa_threshold_samples;
-                break;
+            case Config::HtoaPolicy::Threshold: {
+            const u64 threshold =
+                (cfg.htoa_threshold_ms > 0)
+                    ? static_cast<u64>(cfg.htoa_threshold_ms) *
+                          static_cast<u64>(si.sample_rate) / 1000
+                    : cfg.htoa_threshold_samples;
+            discard = htoa_len <= threshold;
+            break;
+        }
         }
         if (discard) bounds[0].start = album.tracks[0].start_sample();
     }

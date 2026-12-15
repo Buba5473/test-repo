@@ -9,6 +9,7 @@
 
 namespace flakepp::intermediate::mp4 {
 
+using flakepp::bytes::rd_be16;
 using flakepp::bytes::rd_be32;
 using flakepp::bytes::rd_be64;
 
@@ -72,7 +73,15 @@ void parse_stsd(std::span<const u8> data, const Atom& stsd,
     for (u32 e = 0; e < n && off < stsd.payload + stsd.body; ++e) {
         Atom entry;
         if (!read_atom(data, off, entry)) return;
-        std::size_t inner = off + 8 + 28;
+        // QuickTime sound sample description: v0 has 28 bytes before
+        // child atoms; v1 adds 16, v2 adds 32.
+        std::size_t extra = 0;
+        if (entry.body >= 10) {
+            const u16 ver = rd_be16(data.data() + entry.payload + 8);
+            if (ver == 1) extra = 16;
+            else if (ver == 2) extra = 32;
+        }
+        std::size_t inner = off + 8 + 28 + extra;
         const std::size_t inner_end = off + entry.size;
         while (inner + 8 <= inner_end) {
             Atom sub;
@@ -98,6 +107,7 @@ void parse_stsz(std::span<const u8> data, const Atom& stsz,
     const u32 default_size = rd_be32(p + 4);
     const u32 n            = rd_be32(p + 8);
     if (default_size != 0) {
+        if (n > (1u << 24)) return; // stsz-guard: bound allocation
         sample_sizes.assign(n, default_size);
         return;
     }

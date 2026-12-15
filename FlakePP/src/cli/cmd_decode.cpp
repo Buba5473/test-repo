@@ -46,7 +46,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <iostream>
 #include <map>
 #include <set>
@@ -227,6 +226,11 @@ flakepp::decode::DecodedStream ds;
                     opt.md5_check_decode);
     }
 
+    if (ds.damaged_frames > 0 && !opt.quiet) {
+        std::fprintf(stderr,
+            "flakepp: decode: %zu damaged frame(s) skipped\n",
+            ds.damaged_frames);
+    }
     const std::string fmt = opt.output_format.empty()
         ? "wav" : opt.output_format;
     if (fmt == "aiff") {

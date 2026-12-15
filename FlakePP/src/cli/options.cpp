@@ -46,7 +46,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <iostream>
 #include <map>
 #include <set>
@@ -236,8 +235,9 @@ std::optional<Options> parse_args(int argc, char** argv) {
         if (v == "scalar")      flakepp::simd::set_level(Level::Scalar);
         else if (v == "sse41")  flakepp::simd::set_level(Level::Sse41);
         else if (v == "avx2")   flakepp::simd::set_level(Level::Avx2);
-        else if (v == "avx512") flakepp::simd::set_level(Level::Avx512);
-        else fail("--simd: expected scalar|sse41|avx2|avx512");
+else if (v == "avx512") flakepp::simd::set_level(Level::Avx512);
+        else if (v == "neon")   flakepp::simd::set_level(Level::Neon);
+else fail("--simd: expected scalar|sse41|avx2|avx512|neon");
     }
 
     flakepp::config::Document doc;
@@ -439,6 +439,11 @@ std::optional<Options> parse_args(int argc, char** argv) {
             opt.lossy = true;
             opt.hybrid_correction_path =
                 std::string(need_value(a));
+        } else if (a == "--hybrid-target-bytes") {
+            opt.hybrid_target_bytes =
+                parse_int("hybrid target bytes", need_value(a));
+            if (opt.hybrid_target_bytes < 0)
+                fail("--hybrid-target-bytes: must be >= 0");
         } else if (a == "--lookahead") {
             opt.lookahead = parse_int("lookahead", need_value(a));
         } else if (a == "--psychoacoustic") {

@@ -69,6 +69,9 @@ u64 read_utf8_number(BitReader& br) {
     else if ((first & 0xF8u) == 0xF0u) { value = first & 0x07u; extra = 3; }
     else if ((first & 0xFCu) == 0xF8u) { value = first & 0x03u; extra = 4; }
     else if ((first & 0xFEu) == 0xFCu) { value = first & 0x01u; extra = 5; }
+    // utf8-36bit-read: RFC 9639 7-byte form carries a 36-bit sample
+    // number (variable-block streams longer than 2^31 samples).
+    else if (first == 0xFEu) { value = 0; extra = 6; }
     else throw FormatError("frame: bad UTF-8 number");
 
     for (int i = 0; i < extra; ++i) {
@@ -173,7 +176,13 @@ Header parse_header(BitReader& br, int stream_bps) {
     h.sample_rate = sample_rate_from_code(sr_code, br);
     h.bits_per_sample = bps_from_code(size_code, stream_bps);
 
-    br.read_bits(8); // CRC-8
+    const u32 stored_crc8 = br.read_bits(8);
+    // RFC 9639 §9.1: CRC-8 covers every header byte before itself.
+    const std::size_t hlen = br.byte_position();
+    if (hlen >= 2 &&
+        crc8(br.data(), hlen - 1) != static_cast<u8>(stored_crc8)) {
+        throw FormatError("frame: header CRC-8 mismatch");
+    }
     return h;
 }
 

@@ -122,8 +122,7 @@ std::vector<u8> build_bytes(std::span<const i32> samples,
 
     const u32 head_size = static_cast<u32>(wave_head.size());
     const u32 tail_size = static_cast<u32>(wave_tail.size());
-    const u32 riff_payload = h.riff_size - 4u
-                            + head_size + tail_size;
+    const u32 riff_payload = h.riff_size + head_size + tail_size;
     out.push_back('R'); out.push_back('I');
     out.push_back('F'); out.push_back('F');
     bytes::append_le32(out, riff_payload);

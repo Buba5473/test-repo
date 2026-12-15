@@ -62,8 +62,8 @@ enum class Codec : int {
 //   Flac   (stateful FrameScanner, bounded memory)
 //   Alac   (MP4 atom walk, per-track)
 //   WavPack (block-per-packet)
-//   Ape    (first-frame only; continuation frames via
-//           SingleShotDemuxer)
+//   Ape    (all blocks via ApeFrameDecoder; predictor state
+//           carried across blocks)
 //   Tak    (sync-based split; per-frame decode)
 //   Dsf    (fixed-block split; per-block decimation)
 //

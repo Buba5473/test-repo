@@ -246,6 +246,9 @@ void bench_simd_levels(const std::vector<i32>& samples,
 #ifdef FLAKEPP_HAVE_avx512
         Level::Avx512,
 #endif
+#ifdef FLAKEPP_HAVE_neon
+        Level::Neon,
+#endif
     };
 
     for (Level lvl : levels) {
@@ -387,6 +390,7 @@ void apply_simd_override(const std::string& level) {
     else if (level == "sse41")  flakepp::simd::set_level(Level::Sse41);
     else if (level == "avx2")   flakepp::simd::set_level(Level::Avx2);
     else if (level == "avx512") flakepp::simd::set_level(Level::Avx512);
+    else if (level == "neon")   flakepp::simd::set_level(Level::Neon);
     else {
         std::fprintf(stderr, "bench: unknown SIMD level: %s\n", level.c_str());
         std::exit(1);
