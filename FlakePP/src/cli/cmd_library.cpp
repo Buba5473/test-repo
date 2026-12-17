@@ -1,63 +1,8 @@
-// Flake++ — main.cpp
+// Flake++ — cmd_library.cpp
 // Единый CLI с подкомандами: encode, recompress, split, info, verify,
 // cpu, version. SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "flakepp/core.hpp"
-#include "flakepp/region_decoder.hpp"
-#include "flakepp/encode.hpp"
-#include "flakepp/encode/lossy_config.hpp"
-#include "flakepp/recompress.hpp"
-#include "flakepp/simd.hpp"
-#include "flakepp/decode.hpp"
-#include "flakepp/stereo.hpp"
-#include <iterator>
-#if defined(_WIN32)
-#  include <io.h>
-#else
-#  include <unistd.h>
-#endif
-#include "flakepp/metadata.hpp"
-#include "flakepp/split.hpp"
-#include "flakepp/config.hpp"
-#include "flakepp/glob.hpp"
-#include "flakepp/signal.hpp"
-#include "flakepp/i18n.hpp"
-#include "flakepp/presets.hpp"
-#include "flakepp/replaygain.hpp"
-#include "self_test.hpp"
-#include "flakepp/wav_writer.hpp"
-#include "flakepp/ogg.hpp"
-#include "flakepp/cue.hpp"
-#include "flakepp/lossy/hybrid.hpp"
-#include "flakepp/io.hpp"
-#include "flakepp/aiff.hpp"
-#include "flakepp/caf.hpp"
-#include "flakepp/intermediate/decoder.hpp"
-#include "flakepp/intermediate/ape.hpp"
-#include "flakepp/intermediate/tak.hpp"
-#include "flakepp/metadata/wave_metadata.hpp"
-
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cctype>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <map>
-#include <set>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <vector>
-
-#include "options.hpp"
-#include "output.hpp"
-#include "batch.hpp"
-#include "commands.hpp"
+#include "cli_common.hpp"
 #include "flakepp/process.hpp"
 
 namespace flakepp::cli {
@@ -94,7 +39,15 @@ const std::vector<std::string> exts = {".flac", ".oga"};
                   << " FLAC file(s)\n";
     }
 
-    for (const auto& f : files) {
+    bool aucdtect_ok = true;
+if (opt.aucdtect) { // probe PATH once, not per file
+const auto probe = flakepp::process::run("aucdtect", {});
+aucdtect_ok = probe.started;
+if (!aucdtect_ok)
+std::fprintf(stderr, "flakepp: library: aucdtect not found in PATH; skipping
+");
+}
+for (const auto& f : files) {
         if (flakepp::signal::is_cancelled()) break;
         ++stats.total_files;
 // Metadata rewrite passes use MetadataChain::write_new_file,
@@ -123,21 +76,16 @@ if (opt.prune && native_container) {
                         auto parsed = flakepp::recompress::parse_flac(f);
                         const auto& mb = parsed.metadata_blocks;
                         std::vector<flakepp::u8> kept;
-                        std::size_t pos = 0;
-                        while (pos + 4 <= mb.size()) {
-                            const int type = mb[pos] & 0x7F;
-                            const flakepp::u32 len =
-                                (flakepp::u32(mb[pos+1]) << 16)
-                              | (flakepp::u32(mb[pos+2]) << 8)
-                              |  flakepp::u32(mb[pos+3]);
-                            if (pos + 4 + len > mb.size()) break;
-                            if (type == 0 || type == 3) {
-                                kept.insert(kept.end(),
-                                    mb.begin() + static_cast<std::ptrdiff_t>(pos),
-                                    mb.begin() + static_cast<std::ptrdiff_t>(pos + 4 + len));
-                            }
-                            pos += 4 + len;
-                        }
+                        // dedup:lib-prune
+std::size_t pos = 0;
+while (auto h = flakepp::metadata::read_block_header(mb, pos)) {
+if (h->type == 0 || h->type == 3) {
+kept.insert(kept.end(),
+mb.begin() + static_cast<std::ptrdiff_t>(h->header_offset),
+mb.begin() + static_cast<std::ptrdiff_t>(h->header_offset + 4 + h->length));
+}
+if (h->is_last) break;
+}
                         // Fix last-flag on the final surviving block.
                         flakepp::metadata::finalize_last_flag(kept);
                         auto new_chain = flakepp::metadata::MetadataChain::parse(kept);

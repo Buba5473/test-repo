@@ -13,12 +13,10 @@
 //   - FlacDemuxer: native FLAC / Ogg-FLAC. One frame per packet.
 //     Seek uses a lazily built frame index (O(frames) first seek,
 //     O(log n) thereafter).
-//   - SingleShotDemuxer: adapts the eager formats (ALAC, WavPack,
-//     APE, WMA Lossless, TTA, DSD, Shorten, TAK, Bonk) by decoding
-//     the entire file at open() and emitting ONE PCM packet.
-//     Memory O(file); seek unsupported. For genuinely streaming
-//     decode of those formats, a per-format Demuxer is required
-//     (tracked as follow-up).
+//   - SingleShotDemuxer: adapts the eager formats (TTA, Shorten,
+//     Bonk, WMA Lossless, DFF) by decoding the entire file at open()
+//     and emitting ONE PCM packet. Memory O(file); seek unsupported.
+//     ALAC / WavPack / APE / TAK / DSF have dedicated streaming demuxers.
 //
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
@@ -39,11 +37,9 @@
 
 namespace flakepp::intermediate {
 
-// Codec identifier for TrackInfo. Container-level entries (Alac,
-// WavPack, ...) exist so future streaming demuxers can advertise
-// the native codec; the current implementations either decode
-// eagerly (SingleShotDemuxer -> Codec::PcmI32le) or stream native
-// FLAC frames (FlacDemuxer -> Codec::Flac).
+// Codec identifier for TrackInfo. Streaming demuxers advertise the
+// native codec (Flac, Alac, WavPack, Monkey, Tak, Dsd); the eager
+// SingleShotDemuxer advertises Codec::PcmI32le.
 enum class Codec : int {
     Unknown = 0,
     Flac,       // raw FLAC frame (starts with 0xFF 0xF8 sync)
@@ -173,15 +169,17 @@ public:
     virtual void reset() = 0;
 };
 
-// Choose a Demuxer for `src`. FLAC / Ogg-FLAC use FlacDemuxer;
-// everything else uses SingleShotDemuxer. `hint` is passed to
-// intermediate::detect() when magic bytes are inconclusive.
+// Choose a Demuxer for `src`. Native FLAC uses FlacDemuxer; ALAC,
+// WavPack, APE, TAK and DSF have dedicated streaming demuxers.
+// TTA / Shorten / Bonk / WMA / DFF / Ogg-FLAC fall back to
+// SingleShotDemuxer. `hint` is passed to intermediate::detect()
+// when magic bytes are inconclusive.
 [[nodiscard]] std::unique_ptr<Demuxer> make_demuxer(
     io::Source& src, std::string_view hint = {});
 
-// Choose a PacketDecoder for `codec`. Only Flac and PcmI32le have
-// concrete decoders today. Other codec IDs throw FormatError
-// until their streaming demuxer lands.
+// Choose a PacketDecoder for `codec`. Concrete decoders exist for
+// Flac, PcmI32le, WavPack, Monkey, Tak, Dsd and Alac; other codec
+// IDs throw FormatError.
 [[nodiscard]] std::unique_ptr<PacketDecoder> make_packet_decoder(
     Codec codec);
 

@@ -54,7 +54,8 @@ struct Picture {
     std::vector<u8> data;
 
     std::vector<u8> serialize() const;
-    static Picture parse(std::span<const u8> data);
+    // API-EXTENSION: PICTURE body parser; not called by the codec/CLI today.
+static Picture parse(std::span<const u8> data);
     static Picture from_file(const std::filesystem::path& path);
 };
 
@@ -116,6 +117,8 @@ private:
 //
 // The codec itself still builds MetadataChain directly.
 // ------------------------------------------------------------------
+// API-EXTENSION: implemented, not called by the codec/CLI today;
+// retained as a stable public extension point (class Tags).
 class Tags {
 public:
     void set(std::string key, std::string value);
@@ -130,7 +133,8 @@ public:
                                                std::string>>&
         entries() const noexcept { return entries_; }
 
-    static Tags from_vorbis_comment(const VorbisComment& vc);
+    // API-EXTENSION: Tags<->VorbisComment bridge for external tools.
+static Tags from_vorbis_comment(const VorbisComment& vc);
     [[nodiscard]] VorbisComment to_vorbis_comment() const;
 
 private:

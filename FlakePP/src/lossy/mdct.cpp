@@ -21,6 +21,7 @@
 // Equivalence with the direct sum is locked by tests/test_roadmap.cpp.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "flakepp/lossy/mdct.hpp"
+#include "flakepp/detmath.hpp"
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -32,7 +33,7 @@ constexpr double kPi = 3.14159265358979323846;
 // Hann window: 0.5 - 0.5*cos(2*pi*i/(N-1)).
 inline double hann(std::size_t i, std::size_t n) {
     if (n <= 1) return 1.0;
-    return 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i)
+    return 0.5 * (1.0 - detmath::cos(2.0 * kPi * static_cast<double>(i)
                                  / static_cast<double>(n - 1)));
 }
 
@@ -80,8 +81,8 @@ private:
         for (std::size_t k = 0; k < n_ / 2; ++k) {
             const double a = -2.0 * kPi * static_cast<double>(k)
                              / static_cast<double>(n_);
-            twr_[k] = std::cos(a);
-            twi_[k] = std::sin(a);
+            twr_[k] = detmath::cos(a);
+            twi_[k] = detmath::sin(a);
         }
         pre_r_.resize(m);
         pre_i_.resize(m);
@@ -90,11 +91,11 @@ private:
         const double denom = static_cast<double>(2 * m);
         for (std::size_t j = 0; j < m; ++j) {
             const double a = kPi * static_cast<double>(j) / denom;
-            pre_r_[j] = std::cos(a);
-            pre_i_[j] = -std::sin(a);
+            pre_r_[j] = detmath::cos(a);
+            pre_i_[j] = -detmath::sin(a);
             const double t = kPi * (static_cast<double>(j) + 0.5) / denom;
-            post_r_[j] = std::cos(t);
-            post_i_[j] = std::sin(t);
+            post_r_[j] = detmath::cos(t);
+            post_i_[j] = detmath::sin(t);
         }
     }
 
@@ -151,66 +152,63 @@ std::vector<double> transform(std::span<const i32> samples) {
     return MdctPlan::get().transform(y);
 }
 
-void band_psd(std::span<const i32> samples,
-              int sample_rate,
-              std::span<double> out_bands) {
-    if (out_bands.empty() || samples.size() < kFrameSize) return;
-    const std::size_t n_bins = kFrameSize / 2;
-    std::vector<double> mag_sq(n_bins, 0.0);
-    std::size_t n_frames = 0;
-    for (std::size_t start = 0; start + kFrameSize <= samples.size();
-         start += kHopSize) {
-        auto spec = transform(samples.subspan(start, kFrameSize));
-        if (spec.empty()) continue;
-        for (std::size_t k = 0; k < n_bins; ++k) {
-            mag_sq[k] += spec[k] * spec[k];
-        }
-        ++n_frames;
-    }
-    if (n_frames == 0) return;
-    const double inv_frames = 1.0 / static_cast<double>(n_frames);
-    for (auto& v : mag_sq) v *= inv_frames;
-
-    const double nyq = static_cast<double>(std::max(1, sample_rate)) / 2.0;
-    const std::size_t n_bands = out_bands.size();
-    for (std::size_t b = 0; b < n_bands; ++b) {
-        const double f_lo = nyq * static_cast<double>(b)
-                            / static_cast<double>(n_bands);
-        const double f_hi = nyq * static_cast<double>(b + 1)
-                            / static_cast<double>(n_bands);
-        const std::size_t bin_lo = std::max<std::size_t>(
-            1, static_cast<std::size_t>(f_lo / nyq * n_bins));
-        const std::size_t bin_hi = std::min<std::size_t>(
-            n_bins - 1, static_cast<std::size_t>(f_hi / nyq * n_bins));
-        double sum = 0.0;
-        for (std::size_t k = bin_lo; k <= bin_hi; ++k) sum += mag_sq[k];
-        out_bands[b] = sum;
-    }
+// Spectrum cache (unique marker: cached_mag_sq).
+namespace {
+struct SpecCache { u64 key=0; std::size_t n=0;
+  std::vector<double> mag_sq; double flatness=0; bool has_flat=false; };
+thread_local SpecCache g_spec_cache;
+u64 spec_key(std::span<const i32> s){u64 h=1469598103934665603ull;
+  for(i32 v:s){h^=static_cast<u32>(v);h*=1099511628211ull;}return h;}
+const std::vector<double>& cached_mag_sq(std::span<const i32> s){
+  const u64 k=spec_key(s);
+  if(g_spec_cache.key!=k||g_spec_cache.n!=s.size()){
+    g_spec_cache.key=k;g_spec_cache.n=s.size();g_spec_cache.has_flat=false;
+    g_spec_cache.mag_sq.assign(kFrameSize/2,0.0);std::size_t nf=0;
+    for(std::size_t st=0;st+kFrameSize<=s.size();st+=kHopSize){
+      auto sp=transform(s.subspan(st,kFrameSize));if(sp.empty())continue;
+      for(std::size_t b=0;b<sp.size();++b)g_spec_cache.mag_sq[b]+=sp[b]*sp[b];
+      ++nf;}
+    if(nf)for(auto&v:g_spec_cache.mag_sq)v/=static_cast<double>(nf);}
+  return g_spec_cache.mag_sq;}
+} // namespace
+void band_psd(std::span<const i32> samples,int sample_rate,
+              std::span<double> out_bands){
+  if(out_bands.empty()||samples.size()<kFrameSize)return;
+  const auto& mag_sq=cached_mag_sq(samples);
+  const std::size_t n_bins=kFrameSize/2,n_bands=out_bands.size();
+  for(std::size_t b=0;b<n_bands;++b){
+    const std::size_t lo=std::max<std::size_t>(1,
+      static_cast<std::size_t>(static_cast<double>(b)/n_bands*n_bins));
+    const std::size_t hi=std::min<std::size_t>(n_bins-1,
+      static_cast<std::size_t>(static_cast<double>(b+1)/n_bands*n_bins));
+    double sum=0.0;for(std::size_t k=lo;k<=hi;++k)sum+=mag_sq[k];
+    out_bands[b]=sum;}
 }
 
+
 double spectral_flatness(std::span<const i32> samples) {
-    if (samples.size() < kFrameSize) return 1.0;
-    constexpr double kEps = 1e-30;
-    double sum_flat = 0.0;
-    std::size_t n_frames = 0;
-    for (std::size_t start = 0; start + kFrameSize <= samples.size();
-         start += kHopSize) {
-        auto spec = transform(samples.subspan(start, kFrameSize));
-        if (spec.empty()) continue;
-        double arith = 0.0;
-        double log_sum = 0.0;
-        for (double v : spec) {
-            const double p = v * v + kEps;
-            arith += p;
-            log_sum += std::log(p);
-        }
-        const double n = static_cast<double>(spec.size());
-        const double gm = std::exp(log_sum / n);
-        const double am = arith / n;
-        sum_flat += gm / (am + kEps);
-        ++n_frames;
-    }
-    if (n_frames == 0) return 1.0;
-    return sum_flat / static_cast<double>(n_frames);
+if (samples.size() < kFrameSize) return 1.0;
+const u64 k = spec_key(samples);
+if (g_spec_cache.key == k && g_spec_cache.n == samples.size() &&
+g_spec_cache.has_flat) return g_spec_cache.flatness;
+constexpr double kEps = 1e-30, kLn2 = 0.69314718055994530942;
+double sum_flat = 0.0; std::size_t nf = 0;
+for (std::size_t st = 0; st + kFrameSize <= samples.size(); st += kHopSize) {
+auto sp = transform(samples.subspan(st, kFrameSize));
+if (sp.empty()) continue;
+double arith = 0.0, log2_sum = 0.0;
+for (double v : sp) {
+const double p = v * v + kEps;
+arith += p; log2_sum += detmath::log2(p);
+}
+const double n = static_cast<double>(sp.size());
+const double gm = detmath::exp(log2_sum / n * kLn2);
+sum_flat += gm / (arith / n + kEps); ++nf;
+}
+const double r = nf ? sum_flat / static_cast<double>(nf) : 1.0;
+if (g_spec_cache.key == k && g_spec_cache.n == samples.size()) {
+g_spec_cache.flatness = r; g_spec_cache.has_flat = true;
+}
+return r;
 }
 } // namespace flakepp::lossy::mdct

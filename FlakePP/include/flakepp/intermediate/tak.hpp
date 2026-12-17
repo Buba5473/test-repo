@@ -24,6 +24,7 @@ struct TakInfo {
     int      bits_per_sample  = 0;
     int      sample_rate      = 0;
     u64      total_samples    = 0;
+std::size_t audio_start   = 0;
     int      encoder_version  = 0;
     int      preset           = -1;
     int      evaluation       = -1;

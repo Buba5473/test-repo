@@ -59,6 +59,10 @@ struct Features {
     // exactly zero. High value on locally-constant content (flat
     // portions, silence with bursts) biases toward Constant.
     double zero_diff_ratio = 0.0;
+// Liu-2002-inspired cross-scale correlation: |corr(d1[i], a1[i]-a1[i-1])|.
+// High => the detail band is predictable from the coarse band, so a
+// longer predictor is worth searching.
+double haar_xcorr = 0.0;
 };
 
 Features extract_features(std::span<const i32> s, int bits) {
@@ -151,8 +155,40 @@ Features extract_features(std::span<const i32> s, int bits) {
         f.nonstat = (hi > eps) ? (hi - lo) / hi : 0.0;
     }
 
-    (void)bits;
-    return f;
+    // Cross-scale (Haar) correlation, integer front end.
+{
+    const std::size_t m = s.size() / 2;
+    if (m >= 4) {
+        double sd = 0.0, sa = 0.0, sdd = 0.0, saa = 0.0, sda = 0.0;
+        std::size_t cnt = 0;
+        i64 prev_a = 0;
+        for (std::size_t i = 0; i < m; ++i) {
+            const i64 x = s[2 * i];
+            const i64 y = s[2 * i + 1];
+            const double d = static_cast<double>(x - y);
+            const i64 ai = (x + y) >> 1;
+            if (i > 0) {
+                const double da = static_cast<double>(ai - prev_a);
+                sd += d; sa += da; sdd += d * d; saa += da * da; sda += d * da;
+                ++cnt;
+            }
+            prev_a = ai;
+        }
+        if (cnt >= 3) {
+            const double inv = 1.0 / static_cast<double>(cnt);
+            const double md = sd * inv, ma = sa * inv;
+            const double vd = sdd * inv - md * md;
+            const double va = saa * inv - ma * ma;
+            const double cov = sda * inv - md * ma;
+            if (vd > 1e-12 && va > 1e-12) {
+                const double c = cov / std::sqrt(vd * va);
+                f.haar_xcorr = std::min(1.0, std::abs(c));
+            }
+        }
+    }
+}
+(void)bits;
+return f;
 }
 
 // Hand-tuned linear classifier (equivalent to a fully-trained 4->3 MLP
@@ -186,8 +222,8 @@ SubframeHint classify(const Features& f) {
            + 0.5 * f.r8
            - 1.5 * f.nonstat
            - 1.0;
-
-    int best = 0;
+sc[3] += 1.0 * f.haar_xcorr;  // thesis cross-scale evidence
+int best = 0;
     for (int i = 1; i < 4; ++i) if (sc[i] > sc[best]) best = i;
 
     switch (best) {

@@ -107,7 +107,7 @@ void parse_stsz(std::span<const u8> data, const Atom& stsz,
     const u32 default_size = rd_be32(p + 4);
     const u32 n            = rd_be32(p + 8);
     if (default_size != 0) {
-        if (n > (1u << 24)) return; // stsz-guard: bound allocation
+        if (n > (1u << 24)) return; // bound allocation
         sample_sizes.assign(n, default_size);
         return;
     }
@@ -179,7 +179,10 @@ enumerate_samples(const std::vector<u64>& chunk_offsets,
                 break;
             }
         }
-        std::size_t off = static_cast<std::size_t>(chunk_offsets[ci]);
+        if (chunk_offsets[ci] >
+static_cast<u64>(std::numeric_limits<std::size_t>::max()))
+throw FormatError("mp4: chunk offset exceeds address space");
+std::size_t off = static_cast<std::size_t>(chunk_offsets[ci]);
         for (u32 s = 0; s < spc && sample_idx < sample_sizes.size(); ++s) {
             const std::size_t sz =
                 static_cast<std::size_t>(sample_sizes[sample_idx]);

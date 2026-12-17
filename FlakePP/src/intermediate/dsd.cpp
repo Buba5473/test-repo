@@ -11,6 +11,7 @@
 #include "flakepp/intermediate/multichannel.hpp"
 #include "flakepp/bytes.hpp"
 #include "flakepp/core.hpp"
+#include "flakepp/detmath.hpp"
 
 #include <algorithm>
 #include <array>
@@ -70,9 +71,9 @@ const std::vector<i32>& fir_coefficients(int decim) {
     const double fc = 1.0 / (2.0 * static_cast<double>(decim));
     auto bh = [](double x) {
         return 0.35875
-             - 0.48829 * std::cos(2.0 * kPi * x)
-             + 0.14128 * std::cos(4.0 * kPi * x)
-             - 0.01168 * std::cos(6.0 * kPi * x);
+             - 0.48829 * detmath::cos(2.0 * kPi * x)
+             + 0.14128 * detmath::cos(4.0 * kPi * x)
+             - 0.01168 * detmath::cos(6.0 * kPi * x);
     };
     double sum = 0.0;
     for (int k = 0; k < taps; ++k) {
@@ -80,7 +81,7 @@ const std::vector<i32>& fir_coefficients(int decim) {
         const double arg = 2.0 * fc * t;
         const double sinc = (std::fabs(arg) < 1e-12)
             ? 1.0
-            : std::sin(kPi * arg) / (kPi * arg);
+            : detmath::sin(kPi * arg) / (kPi * arg);
         const double w = bh(static_cast<double>(k) / (taps - 1));
         const double h = 2.0 * fc * sinc * w;
         sum += h;
@@ -391,7 +392,6 @@ encode::AudioBuffer probe(std::span<const u8> data) {
 // DsfBlockDecoder — per-block decoder.
 // ---------------------------------------------------------------------------
 
-// FLAKEPP_REFACTOR2:dsf_fir
 // Stateful 1-bit → PCM decimator. Keeps the last (taps-1) bits of the
 // previous block so each new block only re-computes the newly-arrived
 // samples. Replaces the previous O(n²) re-decode over the accumulated
@@ -447,7 +447,7 @@ public:
             history_.assign(combined.begin() + start_byte,
                             combined.end());
             history_bits_ = history_.size() * 8;
-            next_output_ -= start_bit;
+            next_output_ -= start_byte * 8; // byte-aligned history start
         } else {
             history_ = combined;
             history_bits_ = combined_bits;
@@ -472,7 +472,6 @@ private:
 };
 
 
-// FLAKEPP_REFACTOR2:dsf_fir_impl
 // Use DsdFirState so each block only re-decimates its own bytes.
 struct DsfBlockDecoder::Impl {
     int channels      = 0;

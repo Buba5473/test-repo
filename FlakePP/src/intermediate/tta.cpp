@@ -12,7 +12,9 @@
 #include "flakepp/intermediate/tta.hpp"
 #include "flakepp/intermediate/decoder.hpp"
 #include "flakepp/bytes.hpp"
+#include "flakepp/intermediate/multichannel.hpp"
 #include "flakepp/core.hpp"
+#include "flakepp/bitstream_lsb.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -28,18 +30,14 @@ struct StreamHeader {
 // Byte I/O delegated to flakepp::bytes (single source of truth).
 using flakepp::bytes::rd_le32;
 
-// Channel-layout table from FFmpeg libavcodec/tta.c. TTA does
-// not store a channel mask; the reference decoder infers it from
-// the channel count.
-static const u32 kTtaChannelMasks[7] = {
-    0x00000003u,                     // 2ch: stereo
-    0x00000003u | 0x00000008u,       // 3ch: 2.1
-    0x00000003u | 0x00000010u | 0x00000020u, // 4ch: quad
-    0x00000000u,                     // 5ch: undefined
-    0x00000003u | 0x00000004u | 0x00000008u | 0x00000010u | 0x00000020u, // 5.1
-    0x00000003u | 0x00000004u | 0x00000008u | 0x00000010u | 0x00000020u | 0x00000100u, // 6.1
-    0x00000003u | 0x00000004u | 0x00000008u | 0x00000010u | 0x00000020u | 0x00000200u | 0x00000400u, // 7.1
-};
+// TTA stores no channel mask; the reference decoder infers it from
+// the channel count. v10-dedup: delegate to the canonical WAVE layout
+// table and keep only the two layouts where TTA genuinely differs.
+u32 tta_channel_mask(int channels) {
+    if (channels == 3) return 0x00000003u | 0x00000008u;  // 2.1
+    if (channels == 5) return 0u;                         // undefined in TTA
+    return multichannel::default_mask_for_channels(channels);
+}
 
 StreamHeader parse_stream_header(std::span<const u8> d) {
     if (d.size() < 22) throw FormatError("tta: truncated header");
@@ -73,32 +71,14 @@ StreamHeader parse_stream_header(std::span<const u8> d) {
     return h;
 }
 
-// API-EXTENSION: local BitReader — интерфейс read/unary отличается от LsbReaderBase
-class BitReader {
+// BitReader is a thin wrapper over LsbReaderBase (unified).
+class BitReader : public flakepp::bitstream::LsbReaderBase {
 public:
-    BitReader(const u8* d, std::size_t n) : d_(d), n_(n) {}
-    bool eof() const noexcept { return pos_ >= n_ * 8; }
-    u32 read(int bits) {
-        u32 v = 0;
-        for (int i = 0; i < bits; ++i) {
-            if (pos_ >= n_ * 8) throw FormatError("tta: unexpected EOF");
-            const std::size_t byte = pos_ >> 3;
-            const int bit = static_cast<int>(pos_ & 7u);
-            ++pos_;
-            v |= u32((d_[byte] >> bit) & 1u) << i;
-        }
-        return v;
-    }
-    u32 unary() {
-        u32 n = 0;
-        while (read(1) == 0) {
-            if (++n > (1u << 20)) throw FormatError("tta: unary runaway");
-        }
-        return n;
-    }
-private:
-    const u8* d_; std::size_t n_; std::size_t pos_ = 0;
+ BitReader(const u8* d, std::size_t n) : LsbReaderBase(d,n) {}
+ u32 read(int bits){ return read_bits(bits); }
+ u32 unary(){ return LsbReaderBase::read_unary(1u<<20); }
 };
+
 
 struct RiceState { u32 k0 = 10, k1 = 10, sum0 = 0, sum1 = 0; };
 
@@ -143,7 +123,7 @@ encode::AudioBuffer decode(std::span<const u8> data) {
     if (data.size() < 22 + 4) throw FormatError("tta: missing seek table");
     const u32 frame_len = h.sample_rate * 256u / 245u;
     const std::size_t seek_entries =
-        (h.data_length + frame_len - 1u) / std::max(1u, frame_len); // tta-seek-ceil: one entry per frame incl. partial last
+        (h.data_length + frame_len - 1u) / std::max(1u, frame_len); // one entry per frame incl. partial last
     // TTA: seek-table CRC verified before use (oxideav-tta §4.3).
     // The trailing 4 bytes after the table are a CRC32 of the table.
     // We do not reject on mismatch (linear decode is still safe), but
@@ -165,7 +145,7 @@ encode::AudioBuffer decode(std::span<const u8> data) {
     out.sample_rate = static_cast<int>(h.sample_rate);
     out.total_frames = h.data_length;
     if (h.channels >= 2 && h.channels <= 8) {
-        out.channel_mask = kTtaChannelMasks[h.channels - 2];
+        out.channel_mask = tta_channel_mask(static_cast<int>(h.channels));
     }
     std::vector<std::vector<i32>> out_planes(h.channels);
 

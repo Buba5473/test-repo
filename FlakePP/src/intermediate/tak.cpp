@@ -7,6 +7,7 @@
 #include "flakepp/intermediate/tak_decode.hpp"
 #include "flakepp/intermediate/decoder.hpp"
 #include "flakepp/core.hpp"
+#include "flakepp/bitstream_lsb.hpp"
 
 #include <algorithm>
 #include <array>
@@ -40,31 +41,13 @@ inline u32 crc24_rfc2440(const u8* data, std::size_t len) {
     return crc & 0xFFFFFFu;
 }
 
-// API-HOOK: local BitReader — интерфейс read/unary отличается от LsbReaderBase (использует read() вместо read_bits())
-// FLAKEPP_REFACTOR:tak_bitreader_hook
-class BitReader {
+// BitReader is a thin wrapper over LsbReaderBase (unified).
+class BitReader : public flakepp::bitstream::LsbReaderBase {
 public:
-    explicit BitReader(std::span<const u8> d, std::size_t pos = 0)
-        : d_(d), pos_(pos * 8) {}
-
-    u32 read(int n) {
-        u32 v = 0;
-        for (int i = 0; i < n; ++i) {
-            if (pos_ >= d_.size() * 8u)
-                throw FormatError("tak: truncated bitstream");
-            const std::size_t byte_idx = pos_ >> 3;
-            const int bit = static_cast<int>(pos_ & 7u);
-            ++pos_;
-            v |= (static_cast<u32>(d_[byte_idx] >> bit) & 1u)
-                 << static_cast<unsigned>(i);
-        }
-        return v;
-    }
-
-private:
-    std::span<const u8> d_;
-    std::size_t pos_;
+ explicit BitReader(std::span<const u8> d, std::size_t pos=0) : LsbReaderBase(d){ seek_byte(pos); }
+ u32 read(int n){ return read_bits(n); }
 };
+
 
 struct StreamInfo {
     int  codec = 0;
@@ -215,7 +198,6 @@ ParsedChain parse_chain(std::span<const u8> data) {
 
 } // namespace
 
-// FLAKEPP_PATCH:tak_probe
 DecoderProperties TakInfo::to_decoder_properties() const noexcept {
     DecoderProperties p;
     p.channels        = channels;

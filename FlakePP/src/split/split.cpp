@@ -63,7 +63,7 @@ std::string pad_int(int v, int width) {
 
 } // namespace
 
-// sanitize-component: CUE titles are untrusted input; never let them
+// CUE titles are untrusted input; never let them
 // escape output_dir or produce invalid filenames.
 static std::string sanitize_component(std::string s) {
     for (char& c : s) {

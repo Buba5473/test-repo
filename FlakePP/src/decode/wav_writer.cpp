@@ -199,12 +199,16 @@ void write_wav(const std::filesystem::path& path,
     }
 }
 
+// ostream overload preserves wave chunks.
 void write_wav(std::ostream& os,
-               std::span<const i32> samples,
-               const WavWriteOptions& opts) {
-    const auto bytes = build_bytes(samples, opts);
-    os.write(reinterpret_cast<const char*>(bytes.data()),
-             static_cast<std::streamsize>(bytes.size()));
+std::span<const i32> samples,
+const WavWriteOptions& opts,
+std::span<const u8> wave_head,
+std::span<const u8> wave_tail) {
+const auto bytes = build_bytes(samples, opts, wave_head, wave_tail);
+os.write(reinterpret_cast<const char*>(bytes.data()),
+static_cast<std::streamsize>(bytes.size()));
 }
+
 
 } // namespace flakepp::decode

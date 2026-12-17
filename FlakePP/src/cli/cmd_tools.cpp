@@ -1,63 +1,10 @@
-// Flake++ — main.cpp
+// Flake++ — cmd_tools.cpp
 // Единый CLI с подкомандами: encode, recompress, split, info, verify,
 // cpu, version. SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "flakepp/core.hpp"
-#include "flakepp/region_decoder.hpp"
-#include "flakepp/encode.hpp"
-#include "flakepp/encode/lossy_config.hpp"
-#include "flakepp/recompress.hpp"
-#include "flakepp/simd.hpp"
-#include "flakepp/decode.hpp"
-#include "flakepp/stereo.hpp"
-#include <iterator>
-#if defined(_WIN32)
-#  include <io.h>
-#else
-#  include <unistd.h>
-#endif
-#include "flakepp/metadata.hpp"
-#include "flakepp/split.hpp"
-#include "flakepp/config.hpp"
-#include "flakepp/glob.hpp"
-#include "flakepp/signal.hpp"
-#include "flakepp/i18n.hpp"
-#include "flakepp/presets.hpp"
-#include "flakepp/replaygain.hpp"
-#include "self_test.hpp"
-#include "flakepp/wav_writer.hpp"
-#include "flakepp/ogg.hpp"
-#include "flakepp/cue.hpp"
-#include "flakepp/lossy/hybrid.hpp"
-#include "flakepp/io.hpp"
-#include "flakepp/aiff.hpp"
-#include "flakepp/caf.hpp"
-#include "flakepp/intermediate/decoder.hpp"
-#include "flakepp/intermediate/ape.hpp"
-#include "flakepp/intermediate/tak.hpp"
-#include "flakepp/metadata/wave_metadata.hpp"
-
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cctype>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <map>
-#include <set>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <vector>
-
-#include "options.hpp"
-#include "output.hpp"
-#include "batch.hpp"
-#include "commands.hpp"
+#include "cli_common.hpp"
+#include "flakepp/metadata/reader.hpp"
+#include "flakepp/streaming_decoder.hpp"
 
 namespace flakepp::cli {
 namespace fs = std::filesystem;
@@ -365,10 +312,24 @@ int cmd_info(const Options& opt) {
                 parsed.block_count, parsed.metadata_blocks.size());
     std::printf("  MD5               : %s\n", parsed.md5.c_str());
 
-    return 0;
+// Revive the unified metadata reader registry.
+const auto tags = flakepp::metadata::read_tags(opt.input);
+if (!tags.empty()) {
+std::printf("  tags:\n");
+for (const auto& t : tags)
+std::printf("    %s=%s\n", t.key.c_str(), t.value.c_str());
+}
+return 0;
 }
 
 int cmd_verify(const Options& opt) {
+if (opt.max_decode_mem > 0) { // revive set_max_decode_allocation_bytes
+struct DecodeMemGuard {
+~DecodeMemGuard() { decode::set_max_decode_allocation_bytes(0); }
+} decode_mem_guard;
+decode::set_max_decode_allocation_bytes(
+static_cast<std::size_t>(opt.max_decode_mem));
+}
     ensure_input_exists(opt.input);
 
     if (!opt.quiet) {
@@ -376,6 +337,29 @@ int cmd_verify(const Options& opt) {
     }
 
     const bool ok = flakepp::encode::verify_flac(opt.input);
+if (opt.verify_detailed && ok) { // revive StreamingDecoder stats API
+try {
+const auto blob = flakepp::io::read_all(opt.input);
+flakepp::decode::StreamingDecoder sd(
+std::span<const flakepp::u8>(blob.data(), blob.size()));
+sd.enable_md5_check(true);
+sd.set_damage_callback([](const auto& d) { // revive damage callback API
+std::fprintf(stderr, "  damaged frame at sample %llu (%llu samples)\n",
+static_cast<unsigned long long>(d.sample_position),
+static_cast<unsigned long long>(d.sample_size));
+});
+while (!sd.eof()) (void)sd.nextFrame();
+const auto st = sd.stats();
+std::printf("  frames            : %u
+", st.total_frames);
+std::printf("  damaged frames    : %zu
+", st.damaged_frames);
+std::printf("  md5 verified      : %s
+", st.md5_verified ? "yes" : "no");
+std::printf("  md5 matches       : %s
+", st.md5_matches ? "yes" : "no");
+} catch (...) {}
+}
     if (!ok) {
         if (opt.verify_detailed) {
             try {
@@ -413,14 +397,8 @@ int cmd_ogg(const Options& opt) {
     if (action == "wrap") {
         // Deterministic serial from stream params (same formula the
         // encoder uses, so round-trip is stable).
-        flakepp::u32 serial = 2166136261u;
-        auto mix = [&serial](flakepp::u64 v) {
-            for (int i = 0; i < 8; ++i) {
-                serial ^= static_cast<flakepp::u8>((v >> (i * 8)) & 0xFF);
-                serial *= 16777619u;
-            }
-        };
-        mix(data.size());
+        const flakepp::u32 serial =
+flakepp::ogg::deterministic_serial(0, 0, 0, data.size());
         try {
             out = flakepp::ogg::wrap_flac(data, serial);
         } catch (const flakepp::FlakeError& e) {
@@ -527,6 +505,11 @@ int cmd_simd(const Options& opt) {
 #endif
     std::printf("\nUse --simd=<level> to force a level.\n");
     const auto caps = flakepp::capabilities();
+    std::printf("\nEncoder features:\n");
+    std::printf("  %-22s : %s\n", "extreme-blocksize",
+        caps.extreme_blocksize ? "yes (compiled in)"
+            : "no (rebuild with "
+              "-DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON)");
     std::printf("\nInput formats:\n");
     for (const auto& f : caps.input_formats)
         std::printf("  %-22s decode=%s%s\n", f.name,

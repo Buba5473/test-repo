@@ -159,6 +159,7 @@ const char* vbs_name(partition::VbsStrategy v) {
         case V::Gasc:    return "gasc";
         case V::Gset:    return "gset";
         case V::Chunk:   return "chunk";
+case V::Extreme: return "extreme";
     }
     return "?";
 }
@@ -182,6 +183,7 @@ const char* rice_name(lpc::SearchConfig::RiceEstimator r) {
         case R::Adaptive:  return "adaptive";
         case R::Skewed:    return "skewed";
         case R::Recursive: return "recursive";
+case R::Variance:  return "variance";
     }
     return "?";
 }
@@ -315,7 +317,16 @@ std::string format_encoder_config(const encode::EncoderConfig& cfg,
     emit(ss, "partition.lookahead_blocks",
          cfg.partition.lookahead_blocks);
     emit(ss, "partition.use_multiscale",
-         cfg.partition.use_multiscale);
+             cfg.partition.use_multiscale);
+    emit(ss, "partition.use_haar_changepoints",
+             cfg.partition.use_haar_changepoints);
+    emit(ss, "partition.use_model_changepoints",
+             cfg.partition.use_model_changepoints);
+    emit(ss, "partition.dp_prefilter", cfg.partition.dp_prefilter);
+    emit(ss, "partition.vbs_cheap_prefilter",
+             cfg.partition.vbs_cheap_prefilter);
+    emit(ss, "extreme_blocksize_available",
+             flakepp::capabilities().extreme_blocksize);
 
     ss << (russian ? "\nLossy:\n" : "\nLossy:\n");
     emit(ss, "lossy",                            cfg.lossy);
@@ -336,6 +347,7 @@ std::string format_encoder_config(const encode::EncoderConfig& cfg,
     emit(ss, "lossy_parcor_noise_floor",
          cfg.lossy_parcor_noise_floor);
     emit(ss, "lossy_target_ratio",               cfg.lossy_target_ratio);
+    emit(ss, "lossy_haar_bands",                 cfg.lossy_haar_bands);
 
     return ss.str();
 }

@@ -1,64 +1,8 @@
-// Flake++ — main.cpp
+// Flake++ — cmd_meta.cpp
 // Единый CLI с подкомандами: encode, recompress, split, info, verify,
 // cpu, version. SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "flakepp/core.hpp"
-#include "flakepp/region_decoder.hpp"
-#include "flakepp/encode.hpp"
-#include "flakepp/encode/lossy_config.hpp"
-#include "flakepp/recompress.hpp"
-#include "flakepp/simd.hpp"
-#include "flakepp/decode.hpp"
-#include "flakepp/stereo.hpp"
-#include <iterator>
-#if defined(_WIN32)
-#  include <io.h>
-#else
-#  include <unistd.h>
-#endif
-#include "flakepp/metadata.hpp"
-#include "flakepp/split.hpp"
-#include "flakepp/config.hpp"
-#include "flakepp/glob.hpp"
-#include "flakepp/signal.hpp"
-#include "flakepp/i18n.hpp"
-#include "flakepp/presets.hpp"
-#include "flakepp/replaygain.hpp"
-#include "self_test.hpp"
-#include "flakepp/wav_writer.hpp"
-#include "flakepp/ogg.hpp"
-#include "flakepp/cue.hpp"
-#include "flakepp/lossy/hybrid.hpp"
-#include "flakepp/io.hpp"
-#include "flakepp/aiff.hpp"
-#include "flakepp/caf.hpp"
-#include "flakepp/intermediate/decoder.hpp"
-#include "flakepp/intermediate/ape.hpp"
-#include "flakepp/intermediate/tak.hpp"
-#include "flakepp/metadata/wave_metadata.hpp"
-
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cctype>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iterator>
-#include <iostream>
-#include <map>
-#include <set>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <vector>
-
-#include "options.hpp"
-#include "output.hpp"
-#include "batch.hpp"
-#include "commands.hpp"
+#include "cli_common.hpp"
 
 namespace flakepp::cli {
 namespace fs = std::filesystem;
@@ -75,23 +19,21 @@ namespace {
 
 std::vector<flakepp::u8> strip_block_type(
     std::span<const flakepp::u8> raw, int type_to_drop) {
+    // v10-dedup: canonical metadata walker.
     std::vector<flakepp::u8> out;
     std::size_t pos = 0;
-    while (pos + 4 <= raw.size()) {
-        const int type = raw[pos] & 0x7F;
-        const flakepp::u32 len = (flakepp::u32(raw[pos+1]) << 16)
-                               | (flakepp::u32(raw[pos+2]) << 8)
-                               |  flakepp::u32(raw[pos+3]);
-        if (pos + 4 + len > raw.size()) break;
-        if (type != type_to_drop) {
+    while (auto h = flakepp::metadata::read_block_header(raw, pos)) {
+        if (h->type != type_to_drop) {
             out.insert(out.end(),
-                raw.begin() + static_cast<std::ptrdiff_t>(pos),
-                raw.begin() + static_cast<std::ptrdiff_t>(pos + 4 + len));
+                raw.begin() + static_cast<std::ptrdiff_t>(h->header_offset),
+                raw.begin() + static_cast<std::ptrdiff_t>(
+                    h->header_offset + 4 + h->length));
         }
-        pos += 4 + len;
+        if (h->is_last) break;
     }
     return out;
 }
+
 
 int replace_metadata_atomically(
     const std::filesystem::path& target,
@@ -119,29 +61,24 @@ int cmd_meta(const Options& opt) {
         auto parsed = flakepp::recompress::parse_flac(opt.input);
         const auto& mb = parsed.metadata_blocks;
         std::printf("metadata for %s:\n", opt.input.c_str());
-        std::size_t pos = 0;
-        while (pos + 4 <= mb.size()) {
-            const int type = mb[pos] & 0x7F;
-            const bool last = (mb[pos] & 0x80) != 0;
-            const flakepp::u32 len = (flakepp::u32(mb[pos+1]) << 16)
-                                   | (flakepp::u32(mb[pos+2]) << 8)
-                                   |  flakepp::u32(mb[pos+3]);
-            std::printf("  [%d] type=%d len=%u%s\n",
-                        static_cast<int>(pos), type, len,
-                        last ? " (last)" : "");
-            if (type == 4) {
-                try {
-                    auto vc = flakepp::metadata::VorbisComment::parse(
-                        std::span<const flakepp::u8>(mb.data() + pos + 4, len));
-                    for (const auto& [k, v] : vc.entries) {
-                        std::printf("        %s=%s\n",
-                                    k.c_str(), v.c_str());
-                    }
-                } catch (...) {}
-            }
-            pos += 4 + len;
-            if (last) break;
-        }
+        // dedup:meta-show
+std::size_t pos = 0;
+while (auto h = flakepp::metadata::read_block_header(mb, pos)) {
+const int type = h->type;
+const bool last = h->is_last;
+const flakepp::u32 len = h->length;
+std::printf("  [%d] type=%d len=%u%s\n",
+static_cast<int>(h->header_offset), type, len, last ? " (last)" : "");
+if (type == 4) {
+try {
+auto vc = flakepp::metadata::VorbisComment::parse(
+std::span<const flakepp::u8>(mb.data() + h->header_offset + 4, len));
+for (const auto& [k, v] : vc.entries)
+std::printf("        %s=%s\n", k.c_str(), v.c_str());
+} catch (...) {}
+}
+if (last) break;
+}
         return 0;
     }
 
@@ -189,32 +126,30 @@ int cmd_meta(const Options& opt) {
         // Find the first VC block and remove keys from it.
         const auto& mb = parsed.metadata_blocks;
         std::vector<flakepp::u8> blocks;
-        std::size_t pos = 0;
-        bool vc_done = false;
-        while (pos + 4 <= mb.size()) {
-            const int type = mb[pos] & 0x7F;
-            const flakepp::u32 len = (flakepp::u32(mb[pos+1]) << 16)
-                                   | (flakepp::u32(mb[pos+2]) << 8)
-                                   |  flakepp::u32(mb[pos+3]);
-            if (pos + 4 + len > mb.size()) break;
-            if (type == 4 && !vc_done) {
-                auto vc = flakepp::metadata::VorbisComment::parse(
-                    std::span<const flakepp::u8>(mb.data() + pos + 4, len));
-                for (const auto& k : opt.tags) vc.remove(k);
-                auto payload = vc.serialize();
-                blocks.push_back(0x04u);
-                blocks.push_back(static_cast<flakepp::u8>((payload.size() >> 16) & 0xFF));
-                blocks.push_back(static_cast<flakepp::u8>((payload.size() >>  8) & 0xFF));
-                blocks.push_back(static_cast<flakepp::u8>( payload.size()        & 0xFF));
-                blocks.insert(blocks.end(), payload.begin(), payload.end());
-                vc_done = true;
-            } else {
-                blocks.insert(blocks.end(),
-                    mb.begin() + static_cast<std::ptrdiff_t>(pos),
-                    mb.begin() + static_cast<std::ptrdiff_t>(pos + 4 + len));
-            }
-            pos += 4 + len;
-        }
+        // dedup:meta-remove
+std::size_t pos = 0;
+bool vc_done = false;
+while (auto h = flakepp::metadata::read_block_header(mb, pos)) {
+const int type = h->type;
+const flakepp::u32 len = h->length;
+if (type == 4 && !vc_done) {
+auto vc = flakepp::metadata::VorbisComment::parse(
+std::span<const flakepp::u8>(mb.data() + h->header_offset + 4, len));
+for (const auto& k : opt.tags) vc.remove(k);
+auto payload = vc.serialize();
+blocks.push_back(0x04u);
+blocks.push_back(static_cast<flakepp::u8>((payload.size() >> 16) & 0xFF));
+blocks.push_back(static_cast<flakepp::u8>((payload.size() >>  8) & 0xFF));
+blocks.push_back(static_cast<flakepp::u8>( payload.size()        & 0xFF));
+blocks.insert(blocks.end(), payload.begin(), payload.end());
+vc_done = true;
+} else {
+blocks.insert(blocks.end(),
+mb.begin() + static_cast<std::ptrdiff_t>(h->header_offset),
+mb.begin() + static_cast<std::ptrdiff_t>(h->header_offset + 4 + len));
+}
+if (h->is_last) break;
+}
         flakepp::metadata::finalize_last_flag(blocks);
         return replace_metadata_atomically(opt.input, std::move(blocks));
     }

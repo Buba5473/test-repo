@@ -46,12 +46,15 @@ namespace flakepp::intermediate::wavpack {
 
 // Streaming entry points. `correction` may carry .wvc payload
 // for hybrid streams; leaving it empty decodes lossy only.
-[[nodiscard]] encode::AudioBuffer decode_stream(
-    std::istream& in,
+[[nodiscard]] // API-EXTENSION: implemented, not called by the codec/CLI today;
+// retained as a stable public extension point (decode_stream).
+encode::AudioBuffer decode_stream(
+std::istream& in,
     std::span<const u8> correction = {});
 
-[[nodiscard]] encode::AudioBuffer decode_stream(
-    flakepp::io::Source& src,
+[[nodiscard]] // API-EXTENSION: Source-based streaming entry; not called by the CLI today.
+encode::AudioBuffer decode_stream(
+flakepp::io::Source& src,
     std::span<const u8> correction = {});
 
 } // namespace flakepp::intermediate::wavpack

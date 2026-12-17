@@ -56,7 +56,7 @@ void restore_signal(std::span<const i32> residual,
                    static_cast<i64>(samples[i - static_cast<std::size_t>(j) - 1]);
         }
         const i64 pred = (shift > 0) ? (sum >> shift)
-                      : (shift < 0) ? (sum << (-shift))
+                      : (shift < 0) ? (sum * (i64{1} << static_cast<unsigned>(-shift))) // mul-shift
                       : sum;
         samples[i] = static_cast<i32>(
             static_cast<i64>(residual[i]) + pred);
@@ -67,24 +67,10 @@ void restore_signal(std::span<const i32> residual,
 // autocorrelation
 // ---------------------------------------------------------------------------
 void autocorrelation(std::span<const i32> samples,
-                     std::span<double> autoc,
-                     int max_order) {
-    const std::size_t n = samples.size();
-    const int k_max = std::min<int>(max_order, static_cast<int>(n) - 1);
-
-    std::fill(autoc.begin(), autoc.end(), 0.0);
-
-    if (n == 0 || max_order < 0) return;
-
-    for (int k = 0; k <= k_max; ++k) {
-        const std::size_t uk = static_cast<std::size_t>(k);
-        double sum = 0.0;
-        for (std::size_t i = uk; i < n; ++i) {
-            sum += static_cast<double>(samples[i]) *
-                   static_cast<double>(samples[i - uk]);
-        }
-        autoc[static_cast<std::size_t>(k)] = sum;
-    }
+ std::span<double> autoc,
+ int max_order){
+ detail::autocorrelation_lagwise(samples,autoc,max_order);
 }
+
 
 } // namespace flakepp::simd::scalar

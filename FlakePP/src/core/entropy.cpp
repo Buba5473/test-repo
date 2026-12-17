@@ -298,4 +298,47 @@ int find_rice_param_recursive(std::span<const i32> residual,
                                                max_param, min_param);
 }
 
+// Zhao-2007 §5.2, eq. 5.1. See entropy.hpp for the zigzag calibration.
+int rice_param_from_variance(double error, std::size_t n, int max_param) {
+    if (!(error > 0.0) || n == 0) return 0;
+    const double sigma2 = error / static_cast<double>(n);
+    if (!(sigma2 > 0.0)) return 0;
+    constexpr double kLn2 = 0.69314718055994530942;
+    const double m_star = flakepp::detmath::log2(kLn2)
+        + 0.5 * (flakepp::detmath::log2(sigma2) - 1.0);
+    const int m = static_cast<int>(std::floor(m_star + 0.5));
+    return std::clamp(m, 0, max_param);
+}
+int find_rice_param_variance(std::span<const i32> residual, int max_param) {
+    if (residual.empty()) return 0;
+    double e = 0.0;
+    for (i32 r : residual) {
+        const double v = static_cast<double>(r);
+        e += v * v;
+    }
+    return rice_param_from_variance(e, residual.size(), max_param);
+}
+u64 estimate_subframe_bits_from_error(double error, std::size_t n,
+                                      int bits_per_sample,
+                                      int order, int precision,
+                                      int partitions) {
+    const int bps = bits_per_sample > 0 ? bits_per_sample : 16;
+    const int ord = order > 0 ? order : 0;
+    const int prc = precision > 0 ? precision : 15;
+    const int pts = partitions > 0 ? partitions : 1;
+    if (n <= static_cast<std::size_t>(ord)) {
+        return 8ull + static_cast<u64>(n) * static_cast<u64>(bps);
+    }
+    const std::size_t np = n - static_cast<std::size_t>(ord);
+    const int m = rice_param_from_variance(error, np);
+    constexpr double kZigzagOverhead = 3.82;   // 2.82 (thesis) + 1 (zigzag)
+    const double resid = static_cast<double>(np)
+        * (static_cast<double>(m) + kZigzagOverhead);
+    const u64 header = 8ull + 4ull + 5ull;
+    const u64 coeffs = static_cast<u64>(ord) * static_cast<u64>(prc);
+    const u64 warmup = static_cast<u64>(ord) * static_cast<u64>(bps);
+    const u64 parts  = 6ull + static_cast<u64>(pts) * 4ull;
+    return header + coeffs + warmup + parts
+         + static_cast<u64>(resid);
+}
 } // namespace flakepp::entropy

@@ -50,6 +50,7 @@ inline void wr_le32(u8* p, u32 v) noexcept {
     p[2] = static_cast<u8>((v >> 16) & 0xFFu);
     p[3] = static_cast<u8>((v >> 24) & 0xFFu);
 }
+// API-EXTENSION: fixed-position BE16 writer; append_be16 is the growable form.
 inline void wr_be16(u8* p, u16 v) noexcept {
     p[0] = static_cast<u8>((v >> 8) & 0xFFu);
     p[1] = static_cast<u8>(v & 0xFFu);
@@ -98,6 +99,7 @@ inline void append_be64(std::vector<u8>& o, u64 v) {
         o.push_back(static_cast<u8>((v >> (i * 8)) & 0xFFu));
     }
 }
+// API-EXTENSION: fixed-position LE64 writer; append_le64 is the growable form.
 inline void wr_le64(u8* p, u64 v) noexcept {
     for (int i = 0; i < 8; ++i) {
         p[i] = static_cast<u8>((v >> (i * 8)) & 0xFFu);

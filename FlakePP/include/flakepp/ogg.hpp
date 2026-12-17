@@ -35,6 +35,9 @@ std::vector<u8> write_page(const Page& p, bool packet_continues = false);
 // flac_stream — байты от "fLaC" до конца (включая все metadata-блоки и
 // аудио-фреймы). Результат — корректный Ogg-файл.
 std::vector<u8> wrap_flac(std::span<const u8> flac_stream, u32 serial);
+// Deterministic Ogg serial (FNV-1a). Single source of truth.
+[[nodiscard]] u32 deterministic_serial(u64 sample_rate, u64 channels,
+u64 bits_per_sample, u64 total_frames);
 
 // Разбор Ogg-файла обратно в чистый FLAC-поток. Бросает FormatError
 // при повреждении контейнера.

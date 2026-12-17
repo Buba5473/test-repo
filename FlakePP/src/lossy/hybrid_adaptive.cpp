@@ -23,18 +23,7 @@ AdaptiveBlockPlan decide_block(std::span<const i32> original,
         return out;
     }
 
-    int zeroed = 0;
-    {
-        u32 acc = 0;
-        for (std::size_t i = 0; i < n; ++i) {
-            acc |= static_cast<u32>(lossy[i]);
-        }
-        if (acc != 0) {
-            while (zeroed < 31 && ((acc >> zeroed) & 1u) == 0) {
-                ++zeroed;
-            }
-        }
-    }
+    const int zeroed = flakepp::shared_trailing_zero_bits(lossy.first(n)); // dedup
 
     std::vector<i32> deltas(n, 0);
     for (std::size_t i = 0; i < n; ++i) {

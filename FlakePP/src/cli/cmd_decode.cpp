@@ -1,63 +1,8 @@
-// Flake++ — main.cpp
+// Flake++ — cmd_decode.cpp
 // Единый CLI с подкомандами: encode, recompress, split, info, verify,
 // cpu, version. SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "flakepp/core.hpp"
-#include "flakepp/region_decoder.hpp"
-#include "flakepp/encode.hpp"
-#include "flakepp/encode/lossy_config.hpp"
-#include "flakepp/recompress.hpp"
-#include "flakepp/simd.hpp"
-#include "flakepp/decode.hpp"
-#include "flakepp/stereo.hpp"
-#include <iterator>
-#if defined(_WIN32)
-#  include <io.h>
-#else
-#  include <unistd.h>
-#endif
-#include "flakepp/metadata.hpp"
-#include "flakepp/split.hpp"
-#include "flakepp/config.hpp"
-#include "flakepp/glob.hpp"
-#include "flakepp/signal.hpp"
-#include "flakepp/i18n.hpp"
-#include "flakepp/presets.hpp"
-#include "flakepp/replaygain.hpp"
-#include "self_test.hpp"
-#include "flakepp/wav_writer.hpp"
-#include "flakepp/ogg.hpp"
-#include "flakepp/cue.hpp"
-#include "flakepp/lossy/hybrid.hpp"
-#include "flakepp/io.hpp"
-#include "flakepp/aiff.hpp"
-#include "flakepp/caf.hpp"
-#include "flakepp/intermediate/decoder.hpp"
-#include "flakepp/intermediate/ape.hpp"
-#include "flakepp/intermediate/tak.hpp"
-#include "flakepp/metadata/wave_metadata.hpp"
-
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cctype>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <map>
-#include <set>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <vector>
-
-#include "options.hpp"
-#include "output.hpp"
-#include "batch.hpp"
-#include "commands.hpp"
+#include "cli_common.hpp"
 
 namespace flakepp::cli {
 namespace fs = std::filesystem;
@@ -129,8 +74,10 @@ flakepp::decode::DecodedStream decode_flac_bytes(
     if (verify_md5) {
         static constexpr flakepp::u8 kZeroMd5[16] = {};
         if (std::memcmp(si.md5.data(), kZeroMd5, 16) != 0) {
-            const auto actual = flakepp::compute_audio_md5_digest(
-                ds.samples, si.bits_per_sample);
+            const auto raw = ds.raw_bytes(); // revive DecodedStream::raw_bytes()
+flakepp::Md5 raw_md5;
+raw_md5.update(raw.data(), raw.size());
+const auto actual = raw_md5.finalize();
             if (std::memcmp(actual.data(), si.md5.data(), 16) != 0) {
                 fail("decode: MD5 mismatch (corrupt stream)");
             }
@@ -143,6 +90,10 @@ flakepp::decode::DecodedStream decode_flac_bytes(
 
 
 int cmd_decode(const Options& opt) {
+if (opt.max_decode_mem > 0) { // revive set_max_decode_allocation_bytes
+flakepp::decode::set_max_decode_allocation_bytes(
+static_cast<std::size_t>(opt.max_decode_mem));
+}
     const bool use_stdin  = (opt.input == "-");
     const bool use_stdout = (opt.output == "-");
     if (!use_stdin) ensure_input_exists(opt.input);

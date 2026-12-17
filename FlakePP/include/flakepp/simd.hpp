@@ -40,10 +40,8 @@ void restore_signal(std::span<const i32> residual,
                     std::span<i32> samples);
 
 // ---------- Автокорреляция ----------
-// Autocorrelation is deliberately routed to the scalar kernel on every
-// SIMD level: the encoder's LPC decisions depend on the exact summation
-// order, so lane-based reductions would break byte-identical output
-// across machines. compute_residual is the only vectorised primitive.
+// Autocorrelation is lag-vectorized on SIMD levels; per-lag summation
+// order is preserved, so results are bit-identical to scalar.
 void autocorrelation(std::span<const i32> samples,
                      std::span<double> autoc,
                      int max_order);

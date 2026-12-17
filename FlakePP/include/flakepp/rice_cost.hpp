@@ -11,6 +11,20 @@
 #include <vector>
 
 namespace flakepp::entropy {
+// --- Escape partitions (RFC 9639 §9.2.7) -----------------------------------
+// kRiceEscape marks a partition coded as raw two's-complement samples.
+inline constexpr int kRiceEscape = -1;
+struct PartitionChoice {
+    int k        = 0;   // kRiceEscape => raw-bits escape partition
+    int raw_bits = 0;   // valid only when k == kRiceEscape (0..31)
+    u64 bits     = 0;   // parameter field(s) + payload
+};
+struct ResidualPlan {
+    int order = 0;
+    std::vector<PartitionChoice> parts;
+    u64 bits  = 0;      // 2 (method) + 4 (order) + sum(parts[].bits)
+};
+
 
 class PrefixRiceCostTable {
 public:
@@ -32,6 +46,17 @@ public:
     best_ks_for_order(std::size_t len, std::size_t first_short,
                       std::size_t parts) const;
 
+// RFC 9639 §9.2.7 escape (raw-bits) partition. kRiceEscape marks a
+// partition coded as raw two's-complement samples instead of Rice.
+[[nodiscard]] PartitionChoice best_partition(std::size_t start,
+                                             std::size_t end,
+                                             bool allow_escape) const;
+// Full residual plan: sweeps EVERY partition order 0..max_partition_order
+// (not just 1/2/4/8/16) and picks Rice-or-escape per partition.
+[[nodiscard]] ResidualPlan best_residual_plan(std::size_t len,
+                                              std::size_t first_short,
+                                              int max_partition_order,
+                                              bool allow_escape) const;
 private:
     static constexpr int kMaxK = 14;
     // u32 prefix halves memory: 15 * (N+1) * 4 bytes instead of

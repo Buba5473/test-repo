@@ -1,63 +1,8 @@
-// Flake++ — main.cpp
+// Flake++ — options.cpp
 // Единый CLI с подкомандами: encode, recompress, split, info, verify,
 // cpu, version. SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "flakepp/core.hpp"
-#include "flakepp/region_decoder.hpp"
-#include "flakepp/encode.hpp"
-#include "flakepp/encode/lossy_config.hpp"
-#include "flakepp/recompress.hpp"
-#include "flakepp/simd.hpp"
-#include "flakepp/decode.hpp"
-#include "flakepp/stereo.hpp"
-#include <iterator>
-#if defined(_WIN32)
-#  include <io.h>
-#else
-#  include <unistd.h>
-#endif
-#include "flakepp/metadata.hpp"
-#include "flakepp/split.hpp"
-#include "flakepp/config.hpp"
-#include "flakepp/glob.hpp"
-#include "flakepp/signal.hpp"
-#include "flakepp/i18n.hpp"
-#include "flakepp/presets.hpp"
-#include "flakepp/replaygain.hpp"
-#include "self_test.hpp"
-#include "flakepp/wav_writer.hpp"
-#include "flakepp/ogg.hpp"
-#include "flakepp/cue.hpp"
-#include "flakepp/lossy/hybrid.hpp"
-#include "flakepp/io.hpp"
-#include "flakepp/aiff.hpp"
-#include "flakepp/caf.hpp"
-#include "flakepp/intermediate/decoder.hpp"
-#include "flakepp/intermediate/ape.hpp"
-#include "flakepp/intermediate/tak.hpp"
-#include "flakepp/metadata/wave_metadata.hpp"
-
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cctype>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <map>
-#include <set>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <vector>
-
-#include "options.hpp"
-#include "output.hpp"
-#include "batch.hpp"
-#include "commands.hpp"
+#include "cli_common.hpp"
 
 namespace flakepp::cli {
 namespace fs = std::filesystem;
@@ -144,7 +89,7 @@ void validate_options_for_command(const struct Options& opt) {
         if (used("--no-preserve-wave"))  warn("--no-preserve-wave", "decode");
     }
     // info-only flags
-    if (cmd != "info" && cmd != "recompress") {
+    if (cmd != "info") {
         if (used("--info-properties"))      warn("--info-properties", "info");
         if (used("--ape-verify"))           warn("--ape-verify", "info");
         if (used("--ape-md5"))              warn("--ape-md5", "info");
@@ -272,7 +217,10 @@ else fail("--simd: expected scalar|sse41|avx2|avx512|neon");
             return argv[++i];
         };
 
-        if (a == "--self-test") {
+        if (a == "--") { // separator: remaining args are positional
+for (++i; i < argc; ++i) positional.emplace_back(argv[i]);
+break;
+} else if (a == "--self-test") {
             opt.self_test = true;
         } else if (a == "--version") {
             opt.version_only = true;
@@ -496,9 +444,10 @@ else fail("--simd: expected scalar|sse41|avx2|avx512|neon");
                 opt.rice_estimator != "histogram" &&
                 opt.rice_estimator != "fast" &&
                 opt.rice_estimator != "adaptive" &&
-                opt.rice_estimator != "recursive") {
+                opt.rice_estimator != "recursive" &&
+opt.rice_estimator != "variance") {
                 fail("--rice-estimator: expected "
-                     "skewed|histogram|fast|adaptive|recursive");
+                     "skewed|histogram|fast|adaptive|recursive|variance");
             }
         } else if (a == "--vad-gate") {
             opt.lossy_vad_gate = true;
@@ -601,7 +550,11 @@ else fail("--simd: expected scalar|sse41|avx2|avx512|neon");
             (void)need_value(a);  // applied by pre-scan
         } else if (a.size() > 7 && a.substr(0, 7) == "--simd=") {
             // no-op: applied by pre-scan
-        } else if (a == "--no-preserve-wave") { opt.preserve_wave = false; }
+        } else if (a == "--max-decode-mem") {
+opt.max_decode_mem = parse_int("max decode mem", need_value(a));
+if (opt.max_decode_mem < 0) fail("--max-decode-mem: must be >= 0");
+} // max-decode-mem-flag
+else if (a == "--no-preserve-wave") { opt.preserve_wave = false; }
         else if (a == "--preserve-wave")    { opt.preserve_wave = true;  }
         else if (a == "--no-md5-check")     { opt.md5_check_decode = false; }
         else if (a == "--md5-check")        { opt.md5_check_decode = true;  }
@@ -618,7 +571,29 @@ else fail("--simd: expected scalar|sse41|avx2|avx512|neon");
             }
         } else if (a == "--multiscale") {
             opt.multiscale = true;
-        } else if (a == "--no-padding") {
+        } else if (a == "--haar-changepoints") {
+opt.haar_changepoints = true;
+opt.multiscale = true;
+} else if (a == "--haar-bands") {
+opt.haar_bands = true;
+opt.lossy = true;
+opt.banded_lsb = true;
+} else if (a == "--model-changepoints") {
+opt.model_changepoints = true;
+opt.multiscale = true;
+} else if (a == "--dp-prefilter") {
+opt.dp_prefilter = parse_int("dp prefilter", need_value(a));
+if (opt.dp_prefilter < 0) fail("--dp-prefilter: must be >= 0");
+} else if (a == "--vbs-cheap-prefilter") {
+opt.vbs_cheap_prefilter = true;
+} else if (a == "--extreme-blocksize") {
+opt.vbs_strategy = "extreme";
+opt.variable_block = true;
+// v9: the preset guards in make_cfg key off these canonical
+// flags, which --extreme-blocksize does not itself spell.
+opt.explicit_flags.insert("--vbs-strategy");
+opt.explicit_flags.insert("--variable-block");
+} else if (a == "--no-padding") {
             opt.no_padding = true;
         } else if (a == "--padding-size") {
             opt.padding_size = parse_int("padding size", need_value(a));
@@ -685,7 +660,7 @@ else fail("--simd: expected scalar|sse41|avx2|avx512|neon");
     if (opt.command.empty()) {
         // Global-only modes that do not need a command.
         if (opt.version_only || opt.help_index_only ||
-            opt.list_presets) {
+opt.list_presets || opt.dump_config) {
             return opt;
         }
         return std::nullopt;

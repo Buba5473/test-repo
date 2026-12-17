@@ -103,7 +103,7 @@ constexpr ArgDoc kArgs[] = {
     {"--variable-block", "", "encode", "",
      "Enable variable block size.\nRuns the DP partitioner; neighbouring blocks may be merged if that saves bytes. Incompatible with --ogg.",
      "Включить переменный размер блока.\nЗапускает DP-партиционер; соседние блоки могут объединяться. Несовместимо с --ogg."},
-    {"--vbs-strategy", "", "encode", "<dp|greedy|peakset|gasc|gset|chunk>",
+    {"--vbs-strategy", "", "encode", "<dp|greedy|peakset|gasc|gset|chunk|extreme>",
      "Variable-block strategy.\ndp = optimal grid DP (default), greedy = fixed-size chunks, peakset/gasc/gset/chunk = flaccid-inspired alternatives.",
      "Стратегия переменного блока.\ndp = оптимальный DP (по умолчанию), greedy = фиксированные куски, peakset/gasc/gset/chunk = альтернативы в духе flaccid."},
     {"--vbs-merge", "", "encode", "<N>",
@@ -205,7 +205,36 @@ constexpr ArgDoc kArgs[] = {
      "LayaCodec-inspired 3-band LSB allocation (opt-in). "
      "Reduces k on high-frequency-rich content.",
      "3-полосное распределение LSB в духе LayaCodec."},
-    {"--multiscale", "", "encode", "",
+    {"--haar-changepoints", "", "encode", "",
+"Integer Haar/S-transform change-point detector (Liu 2002). "
+"Deterministic O(N) alternative to the variance profile; implies --multiscale.",
+"Целочисленный Haar/S-детектор точек смены статистики (Liu 2002). "
+"Детерминированная O(N) замена дисперсионному профилю; включает --multiscale."},
+{"--haar-bands", "", "encode", "",
+"Haar approximation/detail band split for lossy LSB allocation. "
+"Implies --lossy and --banded-lsb. Lossless path is unaffected.",
+"Haar-разделение на полосы для lossy-распределения LSB. "
+"Включает --lossy и --banded-lsb. Lossless не затрагивается."},
+{"--model-changepoints", "", "encode", "",
+"Zhao-2007 Method-1 change-point detector: fit one LPC model on A, "
+"measure its error on B. Implies --multiscale.",
+"Детектор точек смены статистики по методу 1 Zhao-2007: одна LPC-модель "
+"на A, ошибка на B. Включает --multiscale."},
+{"--dp-prefilter", "", "encode", "<K>",
+"Two-stage DP (Zhao-2007): rank candidates by the cheap variance "
+"estimate, run full LPC on the best K. 0 = off (default).",
+"Двухстадийный DP (Zhao-2007): ранжирование дешёвой оценкой, полный LPC "
+"для лучших K. 0 = выкл (по умолчанию)."},
+{"--vbs-cheap-prefilter", "", "encode", "",
+"Gate the VBS merge LPC search behind the cheap frame-size estimate "
+"(Zhao-2007 Method 2).",
+"Префильтр слияния VBS дешёвой оценкой размера кадра (метод 2 Zhao-2007)."},
+{"--extreme-blocksize", "", "encode", "",
+"Globally-optimal breakpoint search (Zhao-2007 interval DP). Requires "
+"a build with -DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON; hours per minute.",
+"Глобально-оптимальный поиск границ (интервальный DP Zhao-2007). Требует "
+"сборку с -DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON; часы на минуту аудио."},
+{"--multiscale", "", "encode", "",
      "L3AC-inspired multi-scale temporal analysis. Splits "
      "blocks at detected change points when that reduces "
      "total bits. Off by default.",
@@ -229,7 +258,7 @@ constexpr ArgDoc kArgs[] = {
     {"--spectral-strength", "", "encode", "<0..1>",
      "Strength of the spectral weighting adjustment.",
      "Сила спектральной поправки."},
-    {"--rice-estimator", "", "encode", "<skewed|histogram|fast|adaptive|recursive>",
+    {"--rice-estimator", "", "encode", "<skewed|histogram|fast|adaptive|recursive|variance>",
      "Rice parameter estimator. skewed (default) = histogram + third-moment; fast = mean-based; adaptive = stateful running mean; recursive = SRLA-style.",
      "Оценщик параметра Райса. skewed (по умолчанию) = гистограмма + третий момент; fast = по среднему; adaptive = бегущее среднее; recursive = стиль SRLA."},
     {"--lossy-exhaustive-k", "", "encode", "",
@@ -299,6 +328,9 @@ constexpr ArgDoc kArgs[] = {
      "Force a SIMD dispatch level.\nOverrides runtime detection; useful for testing and for working around\na suspected ISA-specific bug. The chosen level is still validated against\nthe CPU; unsupported levels fall back to scalar.",
      "Принудительно задать SIMD-уровень.\nПерекрывает runtime-детекцию; полезно для тестов. Уровень проверяется по CPU."},
     {"--details", "", "global|verify", "",
+{"--max-decode-mem", "", "decode|verify", "<N>",
+"Cap decoder allocation in bytes (0 = unlimited).",
+"Ограничить память декодера в байтах (0 = без ограничения)."},
      "Verbose verify output.\nPrints the failing frame index, stored vs. computed MD5 and (on request)\nthe first mismatched sample.",
      "Подробный вывод verify.\nПечатает номер кадра, MD5 и первый несовпавший сэмпл."},
     {"--action", "", "global|meta|ogg|cue",
@@ -340,43 +372,43 @@ constexpr ArgDoc kArgs[] = {
      "Ридж-регуляризация Levinson-Durbin. Стабилизирует LPC."},
     {"--progress", "", "global", "",
      "Print a progress bar with ETA on stderr. Auto-enabled when\nstderr is a terminal.",
-     "\xd0\x9f\xd0\xb5\xd1\x87\xd0\xb0\xd1\x82\xd0\xb0\xd1\x82\xd1\x8c \xd0\xbf\xd1\x80\xd0\xb5\xd0\xb3\xd1\x80\xd0\xb5\xd1\x81\xd1\x81 \xd1\x81 ETA \xd0\xb2 stderr. \xd0\x90\xd0\xb2\xd1\x82\xd0\xbe\xd0\xb2\xd0\xba\xd0\xbb\xd1\x8e\xd1\x87\xd0\xb0\xd0\xb5\xd1\x82\xd1\x81\xd1\x8f \xd0\xbf\xd1\x80\xd0\xb8 TTY."},
+     "Печатать прегресс с ETA в stderr. Автовключается при TTY."},
     {"--no-progress", "", "global", "",
      "Never print progress. Overrides auto-detection.",
-     "\xd0\x9d\xd0\xb8\xd0\xba\xd0\xbe\xd0\xb3\xd0\xb4\xd0\xb0 \xd0\xbd\xd0\xb5 \xd0\xbf\xd0\xb5\xd1\x87\xd0\xb0\xd1\x82\xd0\xb0\xd1\x82\xd1\x8c \xd0\xbf\xd1\x80\xd0\xbe\xd0\xb3\xd1\x80\xd0\xb5\xd1\x81\xd1\x81."},
+     "Никогда не печатать прогресс."},
     {"--info-incremental", "", "info", "",
      "info: stream-parse metadata blocks incrementally.",
-     "info: \xd0\xbf\xd0\xbe\xd1\x82\xd0\xbe\xd0\xba\xd0\xbe\xd0\xb2\xd1\x8b\xd0\xb9 \xd1\x80\xd0\xb0\xd0\xb7\xd0\xb1\xd0\xbe\xd1\x80 \xd0\xb1\xd0\xbb\xd0\xbe\xd0\xba\xd0\xbe\xd0\xb2."},
+     "info: потоковый разбор блоков."},
     {"--info-stereo-analysis", "", "info", "",
      "info: channel correlation + suggested stereo mode.",
-     "info: \xd0\xba\xd0\xbe\xd1\x80\xd1\x80\xd0\xb5\xd0\xbb\xd1\x8f\xd1\x86\xd0\xb8\xd1\x8f \xd0\xba\xd0\xb0\xd0\xbd\xd0\xb0\xd0\xbb\xd0\xbe\xd0\xb2 + \xd1\x81\xd1\x82\xd0\xb5\xd1\x80\xd0\xb5\xd0\xbe\xd1\x80\xd0\xb5\xd0\xb6\xd0\xb8\xd0\xbc."},
+     "info: корреляция каналов + стереорежим."},
     {"--min-lpc-order", "", "encode", "<N>",
      "Lower bound on LPC order (default 1).",
-     "\xd0\x9d\xd0\xb8\xd0\xb6\xd0\xbd\xd1\x8f\xd1\x8f \xd0\xb3\xd1\x80\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x86\xd0\xb0 \xd0\xbf\xd0\xbe\xd1\x80\xd1\x8f\xd0\xb4\xd0\xba\xd0\xb0 LPC (1 \xd0\xbf\xd0\xbe \xd1\x83\xd0\xbc\xd0\xbe\xd0\xbb\xd1\x87\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x8e)."},
+     "Нижняя граница порядка LPC (1 по умолчанию)."},
     {"--dds-seed", "", "encode", "<N>",
      "DDS RNG seed. Implies --dds.",
-     "\xd0\xa1\xd0\xb5\xd0\xbc\xd1\x8f DDS RNG. \xd0\x9f\xd0\xbe\xd0\xb4\xd1\x80\xd0\xb0\xd0\xb7\xd1\x83\xd0\xbc\xd0\xb5\xd0\xb2\xd0\xb0\xd0\xb5\xd1\x82 --dds."},
+     "Семя DDS RNG. Подразумевает --dds."},
     {"--stochastic-seed", "", "encode", "<N>",
      "Stochastic coefficient-quant RNG seed. Implies --stochastic-lpc.",
-     "\xd0\xa1\xd0\xb5\xd0\xbc\xd1\x8f RNG \xd1\x81\xd1\x82\xd0\xbe\xd1\x85\xd0\xb0\xd1\x81\xd1\x82\xd0\xb8\xd1\x87\xd0\xb5\xd1\x81\xd0\xba\xd0\xbe\xd0\xb3\xd0\xbe \xd0\xba\xd0\xb2\xd0\xb0\xd0\xbd\xd1\x82\xd0\xbe\xd0\xb2\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x8f."},
+     "Семя RNG стохастического квантования."},
     {"--stochastic-noise", "", "encode", "<F>",
      "Stochastic jitter width in LSBs. Implies --stochastic-lpc.",
-     "\xd0\xa8\xd0\xb8\xd1\x80\xd0\xb8\xd0\xbd\xd0\xb0 \xd0\xb4\xd0\xb6\xd0\xb8\xd1\x82\xd1\x82\xd0\xb5\xd1\x80\xd0\xb0 \xd0\xb2 LSB."},
+     "Ширина джиттера в LSB."},
     {"--adaptive-order", "", "encode", "",
      "Force VLAK-style adaptive LPC order selection.",
-     "\xd0\x92\xd0\xba\xd0\xbb\xd1\x8e\xd1\x87\xd0\xb8\xd1\x82\xd1\x8c \xd0\xb0\xd0\xb4\xd0\xb0\xd0\xbf\xd1\x82\xd0\xb8\xd0\xb2\xd0\xbd\xd1\x8b\xd0\xb9 \xd0\xb2\xd1\x8b\xd0\xb1\xd0\xbe\xd1\x80 \xd0\xbf\xd0\xbe\xd1\x80\xd1\x8f\xd0\xb4\xd0\xba\xd0\xb0."},
+     "Включить адаптивный выбор порядка."},
     {"--no-adaptive-order", "", "encode", "",
      "Disable adaptive LPC order selection.",
-     "\xd0\x9e\xd1\x82\xd0\xba\xd0\xbb\xd1\x8e\xd1\x87\xd0\xb8\xd1\x82\xd1\x8c \xd0\xb0\xd0\xb4\xd0\xb0\xd0\xbf\xd1\x82\xd0\xb8\xd0\xb2\xd0\xbd\xd1\x8b\xd0\xb9 \xd0\xb2\xd1\x8b\xd0\xb1\xd0\xbe\xd1\x80."},
+     "Отключить адаптивный выбор."},
     {"--use-gradient-lsb", "", "encode", "",
      "libldac-inspired gradient LSB (implies --lossy).",
-     "\xd0\x93\xd1\x80\xd0\xb0\xd0\xb4\xd0\xb8\xd0\xb5\xd0\xbd\xd1\x82\xd0\xbd\xd1\x8b\xd0\xb9 LSB \xd0\xb2 \xd0\xb4\xd1\x83\xd1\x85\xd0\xb5 libldac."},
+     "Градиентный LSB в духе libldac."},
     {"--no-parcor-noise-floor", "", "encode", "",
      "Disable the IEEE 1857.2-inspired PARCOR noise-floor cap.",
-     "\xd0\x9e\xd1\x82\xd0\xba\xd0\xbb\xd1\x8e\xd1\x87\xd0\xb8\xd1\x82\xd1\x8c PARCOR \xd0\xbe\xd0\xb3\xd1\x80\xd0\xb0\xd0\xbd\xd0\xb8\xd1\x87\xd0\xb8\xd1\x82\xd0\xb5\xd0\xbb\xd1\x8c \xd1\x88\xd1\x83\xd0\xbc\xd0\xb0."},
+     "Отключить PARCOR ограничитель шума."},
     {"--partition-queue-size", "", "encode", "<N>",
      "Bounded DP partition queue size (blocks).",
-     "\xd0\xa0\xd0\xb0\xd0\xb7\xd0\xbc\xd0\xb5\xd1\x80 \xd0\xbe\xd1\x87\xd0\xb5\xd1\x80\xd0\xb5\xd0\xb4\xd0\xb8 DP-\xd0\xbf\xd0\xb0\xd1\x80\xd1\x82\xd0\xb8\xd1\x86\xd0\xb8\xd0\xb9."},
+     "Размер очереди DP-партиций."},
 // ===== New in CLI reorganization (clean UTF-8) =====
     {"--decode-range", "", "decode", "<START:END>",
      "Decode only samples [START, END). Native FLAC only.",
@@ -638,7 +670,7 @@ const char* lang_code(Lang l) noexcept {
 
 const char* lang_name(Lang l) noexcept {
     switch (l) {
-        case Lang::Ru: return "\xd0\xa0\xd1\x83\xd1\x81\xd1\x81\xd0\xba\xd0\xb8\xd0\xb9";
+        case Lang::Ru: return "Русский";
         case Lang::En: return "English";
         case Lang::Auto: return "Auto";
     }
@@ -664,13 +696,13 @@ std::string help_overview() {
     std::string out;
     out += "Flake++ ";
     out += flakepp::version_string;
-    out += ru ? " \xe2\x80\x94 FLAC-\xd1\x8d\xd0\xbd\xd0\xba\xd0\xbe\xd0\xb4\xd0\xb5\xd1\x80 / \xd1\x80\xd0\xb5\xd0\xba\xd0\xbe\xd0\xbc\xd0\xbf\xd1\x80\xd0\xb5\xd1\x81\xd1\x81\xd0\xbe\xd1\x80\n"
+    out += ru ? " — FLAC-энкодер / рекомпрессор\n"
               : " - FLAC encoder / recompressor\n";
     out += '\n';
-    out += ru ? "\xd0\x98\xd1\x81\xd0\xbf\xd0\xbe\xd0\xbb\xd1\x8c\xd0\xb7\xd0\xbe\xd0\xb2\xd0\xb0\xd0\xbd\xd0\xb8\xd0\xb5:\n  flakepp <\xd0\xba\xd0\xbe\xd0\xbc\xd0\xb0\xd0\xbd\xd0\xb4\xd0\xb0> [\xd0\xbf\xd0\xb0\xd1\x80\xd0\xb0\xd0\xbc\xd0\xb5\xd1\x82\xd1\x80\xd1\x8b] <\xd0\xb2\xd1\x85\xd0\xbe\xd0\xb4> [\xd0\xb2\xd1\x8b\xd1\x85\xd0\xbe\xd0\xb4]\n\n"
+    out += ru ? "Использование:\n  flakepp <команда> [параметры] <вход> [выход]\n\n"
               : "Usage:\n  flakepp <command> [options] <input> [output]\n\n";
 
-    out += ru ? "\xd0\x9a\xd0\xbe\xd0\xbc\xd0\xb0\xd0\xbd\xd0\xb4\xd1\x8b:\n" : "Commands:\n";
+    out += ru ? "Команды:\n" : "Commands:\n";
     for (size_t i = 0; i < kCommandCount; ++i) {
         char line[256];
         std::snprintf(line, sizeof(line), "  %-10s %s\n",
@@ -696,22 +728,22 @@ std::string help_overview() {
             out += '\n';
         }
     };
-    dump_cat("global", "Global options", "\xd0\x9e\xd0\xb1\xd1\x89\xd0\xb8\xd0\xb5 \xd0\xbf\xd0\xb0\xd1\x80\xd0\xb0\xd0\xbc\xd0\xb5\xd1\x82\xd1\x80\xd1\x8b");
-    dump_cat("encode", "Encode options", "\xd0\x9f\xd0\xb0\xd1\x80\xd0\xb0\xd0\xbc\xd0\xb5\xd1\x82\xd1\x80\xd1\x8b encode");
-    dump_cat("recompress", "Recompress options", "\xd0\x9f\xd0\xb0\xd1\x80\xd0\xb0\xd0\xbc\xd0\xb5\xd1\x82\xd1\x80\xd1\x8b recompress");
-    dump_cat("library", "Library options", "\xd0\x9f\xd0\xb0\xd1\x80\xd0\xb0\xd0\xbc\xd0\xb5\xd1\x82\xd1\x80\xd1\x8b library");
-    dump_cat("split", "Split options", "\xd0\x9f\xd0\xb0\xd1\x80\xd0\xb0\xd0\xbc\xd0\xb5\xd1\x82\xd1\x80\xd1\x8b split");
+    dump_cat("global", "Global options", "Общие параметры");
+    dump_cat("encode", "Encode options", "Параметры encode");
+    dump_cat("recompress", "Recompress options", "Параметры recompress");
+    dump_cat("library", "Library options", "Параметры library");
+    dump_cat("split", "Split options", "Параметры split");
 
     out += '\n';
-    out += ru ? "\xd0\xaf\xd0\xb7\xd1\x8b\xd0\xba: --lang=<auto|en|ru>  (\xd1\x81\xd0\xb5\xd0\xb9\xd1\x87\xd0\xb0\xd1\x81: "
+    out += ru ? "Язык: --lang=<auto|en|ru>  (сейчас: "
               : "Language: --lang=<auto|en|ru>  (current: ";
     out += lang_code(l);
     out += ")\n";
-    out += ru ? "\xd0\x9f\xd0\xbe\xd0\xb4\xd1\x80\xd0\xbe\xd0\xb1\xd0\xbd\xd0\xb0\xd1\x8f \xd1\x81\xd0\xbf\xd1\x80\xd0\xb0\xd0\xb2\xd0\xba\xd0\xb0: --help=<\xd1\x82\xd0\xb5\xd0\xbc\xd0\xb0>  \xd0\xb8\xd0\xbb\xd0\xb8  flakepp help <\xd1\x82\xd0\xb5\xd0\xbc\xd0\xb0>\n"
+    out += ru ? "Подробная справка: --help=<тема>  или  flakepp help <тема>\n"
               : "Detailed help: --help=<topic>  or  flakepp help <topic>\n";
-    out += ru ? "\xd0\x9f\xd0\xbe \xd0\xbf\xd1\x80\xd0\xb5\xd1\x81\xd0\xb5\xd1\x82\xd1\x83: --help=preset:<\xd0\xb8\xd0\xbc\xd1\x8f>  (\xd0\xbd\xd0\xb0\xd0\xbf\xd1\x80\xd0\xb8\xd0\xbc\xd0\xb5\xd1\x80, --help=preset:best)\n"
+    out += ru ? "По пресету: --help=preset:<имя>  (например, --help=preset:best)\n"
               : "By preset: --help=preset:<name>  (e.g. --help=preset:best)\n";
-    out += ru ? "\xd0\xa1\xd0\xbf\xd0\xb8\xd1\x81\xd0\xbe\xd0\xba \xd1\x82\xd0\xb5\xd0\xbc: --help-list\n"
+    out += ru ? "Список тем: --help-list\n"
               : "List topics: --help-list\n";
     return out;
 }
@@ -723,8 +755,24 @@ std::string help_command(std::string_view cmd) {
 
 std::string help_argument(std::string_view arg) {
     const ArgDoc* a = find_arg(arg);
-    return a ? arg_detail(active_lang(), *a) : std::string{};
+    if (!a) return {};
+    std::string out = arg_detail(active_lang(), *a);
+    // v9: annotate build-gated flags with their real availability
+    // so --help never advertises a feature this binary cannot run.
+    // The flag itself stays registered unconditionally: the
+    // test_cli_spec cross-check is textual (no preprocessor), so
+    // gating kArgs would break it in the OFF configuration.
+    if (arg == "--extreme-blocksize") {
+#ifdef FLAKEPP_ENABLE_EXTREME_BLOCKSIZE
+        out += "[available in this build]\n";
+#else
+        out += "[not available: rebuild with "
+               "-DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON]\n";
+#endif
+    }
+    return out;
 }
+
 
 std::string help_topic(std::string_view topic) {
     if (auto s = help_command(topic); !s.empty()) return s;
@@ -751,15 +799,15 @@ std::string help_index() {
     const Lang l = active_lang();
     const bool ru = (l == Lang::Ru);
     std::string out;
-    out += ru ? "\xd0\x94\xd0\xbe\xd1\x81\xd1\x82\xd1\x83\xd0\xbf\xd0\xbd\xd1\x8b\xd0\xb5 \xd1\x82\xd0\xb5\xd0\xbc\xd1\x8b \xd1\x81\xd0\xbf\xd1\x80\xd0\xb0\xd0\xb2\xd0\xba\xd0\xb8:\n\n" : "Available help topics:\n\n";
-    out += ru ? "\xd0\x9a\xd0\xbe\xd0\xbc\xd0\xb0\xd0\xbd\xd0\xb4\xd1\x8b:\n" : "Commands:\n";
+    out += ru ? "Доступные темы справки:\n\n" : "Available help topics:\n\n";
+    out += ru ? "Команды:\n" : "Commands:\n";
     for (size_t i = 0; i < kCommandCount; ++i) {
         out += "  ";
         out += kCommands[i].name;
         out += '\n';
     }
     out += '\n';
-    out += ru ? "\xd0\x90\xd1\x80\xd0\xb3\xd1\x83\xd0\xbc\xd0\xb5\xd0\xbd\xd1\x82\xd1\x8b:\n" : "Arguments:\n";
+    out += ru ? "Аргументы:\n" : "Arguments:\n";
     for (size_t i = 0; i < kArgCount; ++i) {
         out += "  ";
         out += kArgs[i].name;

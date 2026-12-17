@@ -6,6 +6,7 @@
 #include "flakepp/lpc.hpp"
 #include "flakepp/entropy.hpp"
 #include "flakepp/multiscale.hpp"
+#include "flakepp/detmath.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -85,6 +86,29 @@ u64 estimate_block_bits(std::span<const i32> samples,
 
 } // namespace
 
+// Zhao-2007 A2: cheap frame-size estimate. Autocorrelation +
+// Levinson-Durbin give E; the variance Rice model turns E into bits
+// without computing residuals or running the candidate search.
+u64 cheap_block_bits(std::span<const i32> samples,
+                     int bits_per_sample, int max_order) {
+    const std::size_t n = samples.size();
+    const int bps = bits_per_sample > 0 ? bits_per_sample : 16;
+    if (n == 0) return 0;
+    if (flakepp::is_constant(samples)) return block_cost_constant(bps);
+    if (n < 32) return block_cost_verbatim(n, bps);
+    const int ord = std::clamp(max_order, 1,
+                               static_cast<int>(n) - 1);
+    std::vector<double> autoc(static_cast<std::size_t>(ord) + 1, 0.0);
+    lpc::windowed_autocorrelation(samples, autoc, ord, lpc::Window::None);
+    if (!(autoc[0] > 0.0)) return block_cost_verbatim(n, bps);
+    std::vector<double> coefs(static_cast<std::size_t>(ord), 0.0);
+    const double err = lpc::levinson_durbin(autoc, coefs, ord);
+    if (!(err > 0.0)) return block_cost_verbatim(n, bps);
+    const u64 est = entropy::estimate_subframe_bits_from_error(
+        err, n, bps, ord, 15);
+    // A predictor can never beat verbatim by the model's own account.
+    return std::min(est, block_cost_verbatim(n, bps));
+}
 // ---------- Стоимость блока ----------
 u64 block_cost_lpc(const lpc::LpcResult& lpc_res,
                    int bits_per_sample) {
@@ -161,7 +185,11 @@ void split_at_change_points(std::span<const i32> samples,
                             const PartitionConfig& cfg,
                             const lpc::SearchConfig& lpc_cfg) {
     if (!cfg.use_multiscale || result.blocks.empty()) return;
-    const auto cps = flakepp::multiscale::detect_change_points(samples, {});
+    const auto cps = cfg.use_haar_changepoints
+    ? flakepp::multiscale::detect_change_points_haar(samples)
+    : (cfg.use_model_changepoints
+       ? flakepp::multiscale::detect_change_points_model(samples)
+       : flakepp::multiscale::detect_change_points(samples, {}));
     if (cps.empty()) return;
     const std::size_t min_sz = static_cast<std::size_t>(cfg.min_block_size);
 
@@ -359,24 +387,40 @@ PartitionResult partition_dp(std::span<const i32> samples,
 
     for (std::size_t j = 1; j < K; ++j) {
         const std::size_t end_off = nodes[j];
-        for (std::size_t si = 0; si < steps.size(); ++si) {
-            const std::size_t step = steps[si];
-            if (step > j) break;
-            const std::size_t i = j - step;
-            const std::size_t start_off = nodes[i];
-            const std::size_t len = end_off - start_off;
-            if (len < min_sz || len > max_sz) continue;
-            if (dp[i] >= kInf) continue;
-
-            const u64 cost = estimate_block_bits(
-                samples.subspan(start_off, len), dp_cfg,
-                cfg.bits_per_sample, -1, nullptr);
-            const u64 total = dp[i] + cost;
-            if (total < dp[j]) {
-                dp[j] = total;
-                parent[j] = i;
-            }
-        }
+        // zhao-A2: two-stage DP. Stage 1 ranks every candidate with the
+// cheap variance estimate; stage 2 runs full LPC on the best K.
+struct Cand { std::size_t i; std::size_t len; u64 cheap; };
+std::vector<Cand> cands;
+for (std::size_t si = 0; si < steps.size(); ++si) {
+const std::size_t step = steps[si];
+if (step > j) break;
+const std::size_t i = j - step;
+const std::size_t len = end_off - nodes[i];
+if (len < min_sz || len > max_sz) continue;
+if (dp[i] >= kInf) continue;
+cands.push_back({i, len, 0});
+}
+if (cfg.dp_prefilter > 0 &&
+cands.size() > static_cast<std::size_t>(cfg.dp_prefilter)) {
+for (auto& c : cands) {
+c.cheap = cheap_block_bits(
+samples.subspan(nodes[c.i], c.len),
+cfg.bits_per_sample, dp_cfg.max_order);
+}
+std::stable_sort(cands.begin(), cands.end(),
+[](const Cand& a, const Cand& b) {
+if (a.cheap != b.cheap) return a.cheap < b.cheap;
+return a.i < b.i;
+});
+cands.resize(static_cast<std::size_t>(cfg.dp_prefilter));
+}
+for (const auto& c : cands) {
+const u64 cost = estimate_block_bits(
+samples.subspan(nodes[c.i], c.len), dp_cfg,
+cfg.bits_per_sample, -1, nullptr);
+const u64 total = dp[c.i] + cost;
+if (total < dp[j]) { dp[j] = total; parent[j] = c.i; }
+}
     }
 
     if (dp[K - 1] >= kInf) {

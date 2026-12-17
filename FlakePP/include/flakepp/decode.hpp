@@ -47,8 +47,9 @@ struct DecodedStream {
     [[nodiscard]] std::vector<u8> raw_bytes() const;
 };
 
-// Decode every frame in a native FLAC stream. Empty on parse
-// failure; callers should check channels == 0.
+// Decode every frame in a native FLAC stream. Returns empty only on
+// header failure (channels == 0); a damaged tail yields a partial
+// result with damaged_frames > 0.
 DecodedStream decode_stream(std::span<const u8> native_flac);
 
 // 0 = unlimited. Guards against malicious STREAMINFO.total_samples.

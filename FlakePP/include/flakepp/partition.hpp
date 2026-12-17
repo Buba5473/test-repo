@@ -21,6 +21,7 @@ enum class VbsStrategy {
     Gasc,      // grow block size while efficiency improves (flaccid)
     Gset,      // greedily pick most efficient from a set (flaccid)
     Chunk,     // recursive binary subdivision of the input range (flaccid)
+    Extreme,   // Zhao-2007 interval DP (FLAKEPP_ENABLE_EXTREME_BLOCKSIZE)
 };
 
 // ---------- Параметры ----------
@@ -44,6 +45,13 @@ struct PartitionConfig {
     int vbs_tweak_threshold_bytes = 0;   // 0 disables
     int peakset_window_millions = 26;
     std::size_t queue_size = 8192;
+// Zhao-2007 A2: two-stage DP. 0 = full LPC on every candidate
+// (default). K > 0 = rank all candidates with the cheap
+// variance-based estimate, then run full LPC on the best K.
+int dp_prefilter = 0;
+// Zhao-2007 A4: gate the merged-block LPC search behind the
+// cheap frame-size estimate (Method 2 pre-filter).
+bool vbs_cheap_prefilter = false;
     // SRLA-inspired: peek N blocks ahead when choosing block size.
     // 0 = disabled (current behaviour).
     int lookahead_blocks = 0;
@@ -51,6 +59,13 @@ struct PartitionConfig {
     // blocks at detected change points if it reduces total bits.
     // Off by default; enable via --multiscale.
     bool use_multiscale = false;
+// Liu-2002-inspired integer Haar change-point detector. When true,
+// split_at_change_points() uses detect_change_points_haar() instead of
+// the floating-point variance profile. Requires use_multiscale.
+bool use_haar_changepoints = false;
+// Zhao-2007 A3 (Method 1): fit one LPC model on block A and
+// measure how badly it predicts block B. Requires use_multiscale.
+bool use_model_changepoints = false;
 };
 
 // ---------- Блок ----------
@@ -97,6 +112,18 @@ PartitionResult partition_gset(std::span<const i32> samples,
 PartitionResult partition_chunk(std::span<const i32> samples,
                                 const PartitionConfig& cfg,
                                 const lpc::SearchConfig& lpc_cfg);
+// Zhao-2007 §5.2: cheap frame-size estimate (autocorrelation +
+// Levinson-Durbin + variance Rice model). No residual scan, no
+// candidate search. Used by the two-stage DP and the VBS pre-filter.
+[[nodiscard]] u64 cheap_block_bits(std::span<const i32> samples,
+                                   int bits_per_sample,
+                                   int max_order);
+// Zhao-2007 §7.1.2: extreme block-size search (interval DP over every
+// breakpoint pair). Compiled only with FLAKEPP_ENABLE_EXTREME_BLOCKSIZE
+// (CMake, default OFF); otherwise throws FormatError.
+PartitionResult partition_extreme(std::span<const i32> samples,
+                                  const PartitionConfig& cfg,
+                                  const lpc::SearchConfig& lpc_cfg);
 void tweak_blocks(std::span<const i32> samples,
                   PartitionResult& result,
                   const PartitionConfig& cfg,
@@ -141,6 +168,7 @@ void postprocess_tail(std::span<const i32> samples,
                       const lpc::SearchConfig& lpc_cfg);
 
 // ---------- Эвристики раннего выхода ----------
+// API-EXTENSION: early-exit heuristic; not used by built-in strategies.
 bool early_exit_allowed(const PartitionConfig& cfg, std::size_t tested);
 
 } // namespace flakepp::partition

@@ -4,8 +4,10 @@
 #include "flakepp/frame.hpp"
 #include "flakepp/metadata.hpp"
 #include "flakepp/seektable.hpp"
+#include "flakepp/pcm_common.hpp"
 
 #include <cstring>
+#include <algorithm>
 #include <vector>
 
 namespace flakepp::decode {
@@ -49,6 +51,7 @@ struct StreamingDecoder::Impl {
     std::size_t audio_start = 0;
     std::size_t max_alloc = 0;
     int stream_bps = 16;
+    int stream_rate = 44100;
     int last_good_block_size = 0;  // for DamagePolicy::Silence
 
     // Built lazily on the first seek(). Sequential reads never
@@ -120,7 +123,7 @@ struct StreamingDecoder::Impl {
         stats.total_frames += 1;
         last_frame_size_bytes = static_cast<flakepp::u64>(bytes);
         last_frame_bits = static_cast<flakepp::u32>(
-            bytes * 8u * 44100u /
+            bytes * 8u * static_cast<flakepp::u32>(std::max(1, stream_rate)) /
             std::max<flakepp::u64>(1u, static_cast<flakepp::u64>(fr.block_size)));
         if (md5_check_enabled) {
             const int bp = (stream_bps + 7) / 8;
@@ -128,12 +131,9 @@ struct StreamingDecoder::Impl {
                                 * static_cast<std::size_t>(bp));
             u8* dst = raw.data();
             for (flakepp::i32 s : fr.samples) {
-                const flakepp::u32 u = static_cast<flakepp::u32>(s);
-                for (int b = 0; b < bp; ++b) {
-                    dst[b] = static_cast<u8>((u >> (b * 8)) & 0xFFu);
-                }
-                dst += bp;
-            }
+pcm_common::pack_i32_le(dst, s, bp); // dedup: canonical packer
+dst += bp;
+}
             md5_state.update(raw.data(), raw.size());
         }
     }
@@ -188,6 +188,7 @@ StreamingDecoder::StreamingDecoder(std::span<const u8> native_flac,
     impl_->data = native_flac;
     impl_->audio_start = info_.audio_start;
     impl_->stream_bps = info_.bits_per_sample;
+    impl_->stream_rate = info_.sample_rate > 0 ? info_.sample_rate : 44100;
     impl_->max_alloc = max_allocation_bytes;
     impl_->sequential_pos = info_.audio_start;
     // The frame index is NOT built here. Pure sequential reads
@@ -222,9 +223,9 @@ StreamingDecoder::DecodeStats StreamingDecoder::stats() const {
     // Mirror decode_stream's trailing-truncation so callers
     // can detect a spurious trailing block without decoding
     // the whole stream again.
-    if (info_.total_samples > s.read_samples) {
+    if (info_.total_samples > 0 && s.read_samples > info_.total_samples) {
         s.truncated_samples = static_cast<std::size_t>(
-            info_.total_samples - s.read_samples);
+            s.read_samples - info_.total_samples);
     }
     return s;
 }
@@ -261,11 +262,12 @@ void StreamingDecoder::seek(u64 target_sample) {
                 else hi = mid;
             }
             if (!impl_->index.empty() && lo < impl_->index.size()) {
-                impl_->next_idx = lo;
-                current_sample_ = impl_->index[lo].sample_start;
-                eof_ = false;
-                return;
-            }
+impl_->next_idx = lo;
+current_sample_ = impl_->index[lo].sample_start;
+impl_->seek_failed = false; // seektable-seek: clear stale failure
+eof_ = false;
+return;
+}
         }
     }
     impl_->ensure_index();
@@ -372,6 +374,12 @@ auto finish = [&](Frame&& fr, std::size_t bytes) -> Frame {
                             * static_cast<std::size_t>(info_.channels),
                             0);
                     }
+                    // consume the damaged frame so callers
+                    // looping until eof() make progress.
+                    current_sample_ = entry.sample_start +
+                        static_cast<u64>(impl_->last_good_block_size);
+                    ++impl_->next_idx;
+                    if (impl_->next_idx >= impl_->index.size()) eof_ = true;
                     return zero;
                 }
             }
@@ -405,6 +413,28 @@ auto finish = [&](Frame&& fr, std::size_t bytes) -> Frame {
                 end - impl_->sequential_pos),
             info_.bits_per_sample);
     } catch (...) {
+        // honour the configured policy here too.
+        impl_->handle_damage(impl_->sequential_sample,
+            static_cast<flakepp::u64>(impl_->last_good_block_size));
+        impl_->stats.damaged_frames += 1;
+        if (impl_->stats.first_error_offset == 0)
+            impl_->stats.first_error_offset = impl_->sequential_sample;
+        if (impl_->policy == DamagePolicy::Fail)
+            throw FormatError("streaming: damaged frame");
+        impl_->sequential_pos = end;
+        if (impl_->policy == DamagePolicy::Silence &&
+            impl_->last_good_block_size > 0) {
+            Frame zero;
+            zero.channels        = info_.channels;
+            zero.bits_per_sample = info_.bits_per_sample;
+            zero.block_size      = impl_->last_good_block_size;
+            zero.samples.assign(static_cast<std::size_t>(zero.block_size) *
+                static_cast<std::size_t>(info_.channels), 0);
+            current_sample_ = impl_->sequential_sample;
+            impl_->sequential_sample += static_cast<u64>(zero.block_size);
+            if (impl_->sequential_pos >= impl_->data.size()) eof_ = true;
+            return zero;
+        }
         eof_ = true;
         return {};
     }

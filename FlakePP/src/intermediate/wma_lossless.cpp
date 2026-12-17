@@ -425,6 +425,14 @@ encode::AudioBuffer decode(std::span<const u8> data) {
     while (!br.eof()) {
         try {
             parse_frame_header(br, s);
+for (const auto& cs : s.ch) {
+if (cs.cdlms_ttl > 0) {
+throw FormatError(
+"wma_lossless: CDLMS coefficient parsing and ASF packetization are "
+"not implemented; refusing to emit incorrect audio "
+"(experimental decoder)");
+}
+}
             constexpr std::size_t kSubframe = 2048;
             for (int c = 0; c < s.channels; ++c) {
                 s.ch[c].residues.assign(kSubframe, 0);

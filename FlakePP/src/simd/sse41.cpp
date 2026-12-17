@@ -117,4 +117,7 @@ if (shift < 0) {
         samples, coeffs, shift, residual, i);
 }
 
+void autocorrelation_sse41(std::span<const i32> s, std::span<double> a, int m) {
+detail::autocorrelation_lagwise(s, a, m);
+}
 } // namespace flakepp::simd::detail

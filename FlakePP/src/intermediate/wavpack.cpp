@@ -12,6 +12,8 @@
 #include "flakepp/intermediate/multichannel.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <utility>
 #include <vector>
@@ -96,8 +98,8 @@ i32 wp_exp2(i16 val) {
 //   * The median-update divisors match the WavPack 5 public spec.
 //     If a specific file diverges, the first mismatching sample will
 //     be reported by tests/test_intermediate.cpp with a precise index.
-//   * Hybrid blocks are rejected earlier (in parse_header); this
-//     decoder only handles lossless.
+//   * Hybrid blocks are accepted best-effort; the lossy core decodes
+// without a correction file, and .wvc restores it when paired.
 // ---------------------------------------------------------------------------
 
 // defined later; used by get_unary_0_33
@@ -110,7 +112,9 @@ enum class HoldingBit { Empty, One, Zero };
 struct EntropyState {
     u32 median[3] = {0, 0, 0};
     HoldingBit hold = HoldingBit::Empty;
-    // Hybrid-only state (see ID_ENTROPY_VARS / ID_HYBRID_PROFILE):
+    // Hybrid-only state (ID_ENTROPY_VARS / ID_HYBRID_PROFILE).
+// API-EXTENSION: parsed but not yet consumed — the error_limit
+// derivation from bitrate_acc/slow_level is not implemented.
     u32 slow_level = 0;
     u32 bitrate_acc = 0;
     i32 bitrate_delta = 0;
@@ -242,7 +246,9 @@ constexpr u32 kFlagFalseStereo    = 0x40000000u;
 constexpr u32 kFlagDsd            = 0x80000000u;  // WavPack 5
 // Hybrid state extension flags.
 constexpr u32 kMetaIdHybridProfile = 0x06u;
+// API-EXTENSION: reserved for the hybrid profile model.
 constexpr u32 kFlagHybridBitrate   = 0x00000080u; // sub-flag of kFlagHybrid
+// API-EXTENSION: reserved for the hybrid profile model.
 constexpr u32 kFlagNewShaping      = 0x00000200u;
 // WavPack multichannel framing: one frame = sequence of blocks
 // bracketed by INITIAL_BLOCK on the first and FINAL_BLOCK on the
@@ -260,6 +266,7 @@ constexpr u32 kMetaIdInt32Info    = 0x09u;
 constexpr u32 kMetaIdWvBitstream  = 0x0Au;
 constexpr u32 kMetaIdWvcBitstream = 0x0Bu;
 constexpr u32 kMetaIdWvxBitstream = 0x0Cu;
+// API-EXTENSION: reserved for hybrid shaping-weight parsing (not implemented).
 constexpr u32 kMetaIdShapingWeights = 0x07u;
 constexpr u32 kMetaIdFloatInfo    = 0x08u;
 constexpr u32 kMetaIdDsd          = 0x0Fu;
@@ -319,7 +326,7 @@ void parse_entropy_vars(std::span<const u8> data,
         parse_ch(es_a, 0);
         if (channels == 2) parse_ch(es_b, 12);
     } else {
-        const std::size_t need = (channels == 2) ? 6u : 3u;
+        const std::size_t need = (channels == 2) ? 12u : 6u; // 3 medians x u16
         if (ent_len < need) {
             throw FormatError("wavpack: short ID_ENTROPY_VARS");
         }
@@ -958,13 +965,18 @@ struct Int32Info {
     const Int32Info& ii,
     std::vector<i32>& a, std::vector<i32>& b) {
     if (!ii.valid || ii.sent_bits == 0) return;
-    const int shift = 32 - ii.sent_bits;
-    auto convert = [&](std::vector<i32>& ch) {
-        for (auto& v : ch) {
-            v = static_cast<i32>(
-                static_cast<u32>(v) << shift) >> shift;
-        }
-    };
+    if (ii.zeros || ii.ones || ii.dups) {
+throw FormatError(
+"wavpack: int32 extension bits (zeros/ones/dups) require the WVX "
+"stream, which is not yet parsed; refusing incorrect output");
+}
+const int shift = 32 - ii.sent_bits;
+auto convert = [&](std::vector<i32>& ch) {
+for (auto& v : ch) {
+// stored value holds the TOP sent_bits bits
+v = static_cast<i32>(static_cast<u32>(v) << shift);
+}
+};
     convert(a);
     if (!b.empty()) convert(b);
 }
@@ -1578,8 +1590,20 @@ EntropyState es_a, es_b;
             }
         }
         parse_entropy_vars(data, ent_off, ent_len, h.channels,
-                           h.is_hybrid, es_a, es_b);
-    }
+h.is_hybrid, es_a, es_b);
+}
+if (h.is_hybrid && correction.empty()) {
+// v10-hybrid-honesty: error_limit is not derived from the hybrid
+// profile, so lossy-only output is an approximation. Say so once
+// instead of silently emitting near-miss PCM.
+static std::atomic<bool> warned{false};
+if (!warned.exchange(true)) {
+std::fprintf(stderr,
+"flakepp: wavpack: hybrid stream without .wvc correction; "
+"output is lossy-approximate (hybrid error_limit model "
+"incomplete)\n");
+}
+}
     WvBitReader br(data.data() + wv_off, wv_len);
     for (int i = 0; i < n_frames; ++i) {
         ch_a[static_cast<std::size_t>(i)] =

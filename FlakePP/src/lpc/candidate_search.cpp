@@ -47,7 +47,7 @@ u64 zigzag_sum(std::span<const i32> residual) noexcept {
 // NOT coincide with any fixed order 0..4 (verified in
 // tests/test_lpc.cpp::test_waxflow_fir_presets), so they add
 // genuinely new candidates without duplicating existing code.
-constexpr std::array<std::array<i32, 4>, 7> kFirPresets = {{
+constexpr std::array<std::array<i32, 4>, 11> kFirPresets = {{
     {{ 3, -1,  0,  0 }},   // 0.75*s[n-1] - 0.25*s[n-2]
     {{ 2, -1,  0,  0 }},   // 1.00*s[n-1] - 0.50*s[n-2]
     {{ 4, -6,  4, -1 }},   // third-difference / 8
@@ -56,9 +56,18 @@ constexpr std::array<std::array<i32, 4>, 7> kFirPresets = {{
     {{ 1,  0,  1,  0 }},   // lag-2 comb / 2
     {{ 1,  2,  1,  0 }},   // smoothed 3-tap / 4
     {{ 1,  3,  3,  1 }},   // smoothed 4-tap / 8
+    // thesis-fir: short predictors in the spirit of Liu (2002) §5.1.2 —
+    // a brute-force grid search over small a,b,c coefficients. The
+    // averaged level-1 solution (a~-0.56, b~-0.25) maps to a 1.5/-0.5
+    // extrapolator in the sample domain. Regenerate with
+    // tools/train_fir_presets.py on a real corpus.
+    {{ 3, -1,  0,  0 }},   // 1.50*s[n-1] - 0.50*s[n-2]
+    {{ 5, -2,  0,  0 }},   // 1.25*s[n-1] - 0.50*s[n-2]
+    {{ 2,  1, -1,  0 }},   // 0.50, 0.25, -0.25
+    {{ 3,  0, -1,  0 }},   // 0.75, 0.00, -0.25 (lag-3 comb)
 }};
-constexpr int kFirShifts[7] = { 2, 1, 3, 1, 1, 2, 3 };
-constexpr int kFirOrders[7] = { 2, 2, 4, 2, 3, 3, 4 };
+constexpr int kFirShifts[11] = { 2, 1, 3, 1, 1, 2, 3, 1, 2, 2, 2 };
+constexpr int kFirOrders[11] = { 2, 2, 4, 2, 3, 3, 4, 2, 2, 3, 3 };
 
 thread_local std::vector<i32>    g_scratch_residual;
 thread_local std::vector<double> g_scratch_coeffs_d;
@@ -95,7 +104,9 @@ int pick_rice_param(std::span<const i32> residual,
             // ALAC-inspired stateful running-mean estimator.
             return entropy::find_rice_param_adaptive(residual);
         case SearchConfig::RiceEstimator::Recursive:
-            return entropy::find_rice_param_recursive(residual);
+return entropy::find_rice_param_recursive(residual);
+case SearchConfig::RiceEstimator::Variance:
+return entropy::find_rice_param_variance(residual);
         case SearchConfig::RiceEstimator::Skewed:
         default: {
             const int p = entropy::find_rice_param_histogram(residual);
@@ -152,8 +163,8 @@ EvaluatedCandidate evaluate_lpc_candidate(
     out.lpc.order = ord;
     out.lpc.precision = prec;
     out.lpc.coeffs.resize(static_cast<std::size_t>(ord));
-    std::vector<double> coeffs_ord(
-        coeffs_d_scratch.begin(), coeffs_d_scratch.begin() + ord);
+    const std::span<const double> coeffs_ord =
+    coeffs_d_scratch.first(static_cast<std::size_t>(ord));
     if (use_parcor) {
         quantize_coeffs_parcor(coeffs_ord, out.lpc.coeffs, prec,
                                 out.lpc.shift);
@@ -167,11 +178,23 @@ EvaluatedCandidate evaluate_lpc_candidate(
     } else {
         quantize_coeffs(coeffs_ord, out.lpc.coeffs, prec, out.lpc.shift);
     }
-    compute_residual(samples, out.lpc.coeffs, out.lpc.shift,
-                     residual_scratch);
-
-    const int p = pick_rice_param(residual_scratch, rice_est);
-    out.lpc.residual_bits = entropy::rice_cost_exact(residual_scratch, p);
+    if (rice_est == SearchConfig::RiceEstimator::Variance) {
+// zhao-A1: LD-error path. E is already the sum of squared
+// residuals, so neither compute_residual() nor the Rice scan
+// is needed to rank this candidate.
+const int p = entropy::rice_param_from_variance(
+    err, samples.size() - static_cast<std::size_t>(ord));
+out.lpc.residual_bits =
+    entropy::estimate_subframe_bits_from_error(
+        err, samples.size(), sample_bits, ord, prec) -
+    lpc_subframe_cost(ord, prec, sample_bits, 0);
+(void)p;
+} else {
+compute_residual(samples, out.lpc.coeffs, out.lpc.shift,
+residual_scratch);
+const int p = pick_rice_param(residual_scratch, rice_est);
+out.lpc.residual_bits = entropy::rice_cost_exact(residual_scratch, p);
+}
     out.total_cost = lpc_subframe_cost(ord, prec, sample_bits,
                                         out.lpc.residual_bits);
     out.valid = true;
@@ -190,6 +213,63 @@ void compute_residual(std::span<const i32> samples,
                       std::span<i32> residual) {
     simd::compute_residual(samples, coeffs, shift, residual);
 }
+
+// ---------------------------------------------------------------------------
+// residual_fits_i32 / fixed_residual_fits_i32
+//
+// Cheap analytic bound first (sum|c| * max|s|), exact per-sample scan only
+// when the bound is inconclusive. Keeps the common path O(order + N).
+// ---------------------------------------------------------------------------
+bool residual_fits_i32(std::span<const i32> samples,
+                       std::span<const i32> coeffs,
+                       int shift) {
+    const std::size_t order = coeffs.size();
+    const std::size_t n = samples.size();
+    if (order == 0 || n <= order) return true;
+    if (shift < 0 || shift > 31) return false;
+    i64 abs_c = 0;
+    for (i32 c : coeffs) abs_c += abs_i64(c);
+    i64 max_s = 0;
+    for (i32 s : samples) max_s = std::max(max_s, abs_i64(s));
+    const i64 prod = abs_c * max_s;
+    const i64 pred_bound = prod >> shift;
+    if (prod <= static_cast<i64>(INT32_MAX) &&
+        pred_bound + max_s <= static_cast<i64>(INT32_MAX)) {
+        return true;
+    }
+    for (std::size_t i = order; i < n; ++i) {
+        i64 sum = 0;
+        for (std::size_t j = 0; j < order; ++j) {
+            sum += static_cast<i64>(coeffs[j]) *
+                   static_cast<i64>(samples[i - j - 1]);
+        }
+        const i64 r = static_cast<i64>(samples[i]) - (sum >> shift);
+        if (r < static_cast<i64>(INT32_MIN) ||
+            r > static_cast<i64>(INT32_MAX)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool fixed_residual_fits_i32(std::span<const i32> samples, int order) {
+    const std::size_t n = samples.size();
+    if (order <= 0 || n <= static_cast<std::size_t>(order)) return true;
+    i64 max_s = 0;
+    for (i32 s : samples) max_s = std::max(max_s, abs_i64(s));
+    // Worst-case fixed-predictor gain is 16 (order 4: 4+6+4+1).
+    if (17 * max_s <= static_cast<i64>(INT32_MAX)) return true;
+    for (std::size_t i = static_cast<std::size_t>(order); i < n; ++i) {
+        const i64 r = static_cast<i64>(samples[i]) -
+                      fixed_predictor(samples, i, order);
+        if (r < static_cast<i64>(INT32_MIN) ||
+            r > static_cast<i64>(INT32_MAX)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 
 // ---------------------------------------------------------------------------
 // find_optimal_rice_param
@@ -526,7 +606,9 @@ void quantize_coeffs_tap(std::span<const double> coeffs,
     const double qmin = static_cast<double>(-(1ll << (precision_bits - 1)));
     const double qmax = static_cast<double>((1ll << (precision_bits - 1)) - 1);
     for (std::size_t i = 0; i < n; ++i) {
-        const double w = std::sqrt(static_cast<double>(i + 1));
+        // std::sqrt is IEEE-754 correctly rounded -> deterministic across
+// platforms; no detmath wrapper needed (unlike sin/cos/log).
+const double w = std::sqrt(static_cast<double>(i + 1));
         const double v = coeffs[i] * scale / w;
         out[i] = static_cast<i32>(
             std::round(std::clamp(v, qmin, qmax)));
@@ -634,7 +716,8 @@ std::vector<LpcCandidate> rank_candidates(std::span<const i32> samples,
     std::sort(scored.begin(), scored.end(),
               [](const Scored& a, const Scored& b) noexcept {
                   if (a.bps != b.bps) return a.bps < b.bps;
-                  return a.window_idx < b.window_idx;
+if (a.window_idx != b.window_idx) return a.window_idx < b.window_idx;
+return a.order < b.order; // scored-tie-order
               });
 
     int take = cfg.max_candidates;
@@ -845,7 +928,9 @@ static LpcResult find_best_lpc_heuristic(
     // the cheapest predictor on transient blocks.
     std::sort(candidates.begin(), candidates.end(),
               [](const LpcCandidate& a, const LpcCandidate& b) {
-                  return a.rank_cost < b.rank_cost;
+                  if (a.rank_cost != b.rank_cost) return a.rank_cost < b.rank_cost;
+if (a.is_fixed != b.is_fixed) return a.is_fixed < b.is_fixed;
+return a.order < b.order;
               });
 
     const LpcCandidate* best = &candidates.front();
@@ -1009,8 +1094,15 @@ LpcResult find_best_lpc_dds(std::span<const i32> samples,
 
     const int sample_bits = cfg.bits_per_sample > 0
                                 ? cfg.bits_per_sample : 16;
+    const int prec_cap = std::clamp(cfg.precision_bits, 5, 15);
+    // honour the same bit-depth cap as rank_candidates.
+    const int order_cap = (cfg.bits_per_sample <= 17)
+        ? (cfg.allow_high_lpc_order ? flac::max_lpc_order_16bit_high
+                                    : flac::max_lpc_order_16bit)
+        : flac::max_lpc_order_24bit;
     const int max_order = std::min<int>(
-        std::max({best.order, cfg.max_order, 1}),
+        std::min<int>(std::max({best.order, cfg.max_order, 1}),
+                      order_cap),
         static_cast<int>(samples.size()) - 1);
     const int min_order = std::max(1, cfg.min_order);
     if (max_order < min_order) return best;
@@ -1035,7 +1127,7 @@ LpcResult find_best_lpc_dds(std::span<const i32> samples,
 
     auto eval = [&](int ord, int prec) -> std::pair<u64, LpcResult> {
         if (ord < min_order || ord > max_order ||
-            prec < 5 || prec > 15) {
+            prec < 5 || prec > prec_cap) {
             return { std::numeric_limits<u64>::max(), LpcResult{} };
         }
         auto ec = evaluate_lpc_candidate(
@@ -1051,7 +1143,9 @@ LpcResult find_best_lpc_dds(std::span<const i32> samples,
     };
 
     struct Pt { int order; int precision; };
-    Pt cur { best.order, best.precision > 0 ? best.precision : 12 };
+    Pt cur { best.order,
+             std::clamp(best.precision > 0 ? best.precision : 12,
+                        5, prec_cap) };
     auto [cur_cost, cur_res] = eval(cur.order, cur.precision);
     if (cur_cost == std::numeric_limits<u64>::max()) return best;
     best = std::move(cur_res);
@@ -1071,7 +1165,7 @@ LpcResult find_best_lpc_dds(std::span<const i32> samples,
         int new_prec = static_cast<int>(std::round(
             cur.precision + step * prec_range * unif(rng)));
         new_order = std::clamp(new_order, min_order, max_order);
-        new_prec = std::clamp(new_prec, 5, 15);
+        new_prec = std::clamp(new_prec, 5, prec_cap);
         if (new_order == cur.order && new_prec == cur.precision) continue;
 
         auto [cost, res] = eval(new_order, new_prec);

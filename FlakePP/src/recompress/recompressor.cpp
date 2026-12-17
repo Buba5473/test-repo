@@ -55,20 +55,15 @@ bool input_is_ogg(const std::filesystem::path& path) {
     return false;
 }
 
-// seektable-remap: rebuild SEEKTABLE offsets after frame reuse changed sizes.
+// rebuild SEEKTABLE offsets after frame reuse changed sizes.
 void remap_seektable(std::vector<u8>& flac, int bps) {
-    std::size_t mp = 4, st_hdr = static_cast<std::size_t>(-1);
-    u32 st_len = 0;
-    while (mp + 4 <= flac.size()) {
-        const bool last = (flac[mp] & 0x80u) != 0;
-        const int type = flac[mp] & 0x7Fu;
-        const u32 len = (u32(flac[mp+1]) << 16) |
-                        (u32(flac[mp+2]) << 8) | u32(flac[mp+3]);
-        if (mp + 4 + len > flac.size()) return;
-        if (type == 3) { st_hdr = mp; st_len = len; }
-        mp += 4 + len;
-        if (last) break;
-    }
+    // dedup:rc-seek-remap
+std::size_t mp = 4, st_hdr = static_cast<std::size_t>(-1);
+u32 st_len = 0;
+while (auto h = metadata::read_block_header(flac, mp)) {
+if (h->type == 3) { st_hdr = h->header_offset; st_len = h->length; }
+if (h->is_last) break;
+}
     if (st_hdr == static_cast<std::size_t>(-1) || st_len == 0 || st_len % 18)
         return;
     const std::size_t ao = mp;
@@ -195,7 +190,7 @@ RecompressStats recompress_file(const std::filesystem::path& input,
     enc_cfg.lpc.patience       = cfg.patience;
     enc_cfg.lpc.exhaustive     = cfg.exhaustive;
     enc_cfg.lpc.bits_per_sample = actual_bps;
-    // rc-precision-clamp: same QLP field limits as encode_buffer.
+    // same QLP field limits as encode_buffer.
     enc_cfg.lpc.precision_bits =
         std::clamp(enc_cfg.lpc.precision_bits, 5, 15);
     // Apply the effort ladder to max_order, capped by bit depth
@@ -364,17 +359,10 @@ RecompressStats recompress_file(const std::filesystem::path& input,
 // Container preservation: recompressing an .oga must not silently
     // rewrite it as native FLAC (library --recursive relies on this).
     if (input_is_ogg(input)) {
-        u32 serial = 2166136261u;
-        auto mix = [&serial](u64 v) {
-            for (int i = 0; i < 8; ++i) {
-                serial ^= static_cast<u8>((v >> (i * 8)) & 0xFFu);
-                serial *= 16777619u;
-            }
-        };
-        mix(static_cast<u64>(parsed.sample_rate));
-        mix(static_cast<u64>(parsed.channels));
-        mix(static_cast<u64>(actual_bps));
-        mix(buf.total_frames);
+        const u32 serial = ogg::deterministic_serial(
+static_cast<u64>(parsed.sample_rate),
+static_cast<u64>(parsed.channels),
+static_cast<u64>(actual_bps), buf.total_frames);
         new_flac = ogg::wrap_flac(new_flac, serial);
     }
 

@@ -63,7 +63,7 @@ inline void atomic_write(const std::filesystem::path& path,
     atomic_write(path, std::span<const u8>(data.data(), data.size()));
 }
 
-// [API-EXT: AudioKodec pattern] atomic write via a
+// [API-EXTENSION: AudioKodec pattern] atomic write via a
 // callback that receives an ostream, so callers can stream large
 // outputs (e.g. StreamingEncoder) without buffering the whole
 // payload in memory. The tmp/fsync/rename dance is shared with
@@ -79,7 +79,15 @@ inline void atomic_write_stream(
             throw IoError("atomic_write_stream: cannot open " +
                           tmp.string());
         }
-        writer(out);
+        // remove tmp if the callback throws.
+        try {
+            writer(out);
+        } catch (...) {
+            out.close();
+            std::error_code ec;
+            std::filesystem::remove(tmp, ec);
+            throw;
+        }
         out.flush();
         if (!out) {
             std::error_code ec;

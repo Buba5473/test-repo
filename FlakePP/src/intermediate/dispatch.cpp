@@ -13,6 +13,8 @@
 #include "flakepp/intermediate/tak.hpp"
 #include "flakepp/intermediate/bonk.hpp"
 
+#include <atomic>
+#include <cstdio>
 #include <fstream>
 #include <span>
 #include <string>
@@ -21,7 +23,7 @@ namespace flakepp::intermediate {
 
 namespace {
 
-[[noreturn]] void stub_error(Format f, const char* roadmap) {
+[[noreturn]] [[maybe_unused]] void stub_error(Format f, const char* roadmap) {
     throw FormatError(
         std::string("intermediate: ") + name(f) +
         " decoder is not implemented in this build. " + roadmap);
@@ -40,6 +42,17 @@ encode::AudioBuffer decode(std::span<const u8> data) {
         throw FormatError(
             std::string("intermediate: ") + p->name +
             " decoder is not implemented in this build");
+    }
+    if (f == Format::WmaLossless || f == Format::Tta ||
+        f == Format::Monkey || f == Format::Tak) {
+        static std::atomic<bool> warned[4] = {};
+        const int idx = f == Format::WmaLossless ? 0 :
+                        f == Format::Tta ? 1 :
+                        f == Format::Monkey ? 2 : 3;
+        if (!warned[idx].exchange(true))
+            std::fprintf(stderr,
+                "flakepp: %s decoder is experimental; "
+                "output may not be bit-exact\n", p->name);
     }
     return p->decode(data);
 }

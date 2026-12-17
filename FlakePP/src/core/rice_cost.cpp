@@ -133,6 +133,81 @@ PrefixRiceCostTable::best_ks_for_order(
     return {std::move(ks), total};
 }
 
+PartitionChoice PrefixRiceCostTable::best_partition(std::size_t start,
+                                                    std::size_t end,
+                                                    bool allow_escape) const {
+    PartitionChoice out;
+    if (start >= end || end > size_) { out.bits = 4; return out; }
+    const auto [k, bits] = best_k(start, end);
+    out.k = k;
+    out.bits = 4ull + bits;
+    if (!allow_escape) return out;
+    // Escape needs max bit_width_signed over the partition. The raw-bits
+    // field is 5 bits wide, so 32-bit residuals cannot be escaped.
+    int need = 0;
+    bool any = false;
+    for (std::size_t i = start; i < end; ++i) {
+        const i32 r = residual_[i];
+        if (r != 0) any = true;
+        const int w = bit_width_signed(r);
+        if (w > need) need = w;
+    }
+    if (!any) need = 0;              // all-zero partition: raw_bits = 0
+    if (need > 31) return out;
+    const u64 ebits = 4ull + 5ull +
+        static_cast<u64>(end - start) * static_cast<u64>(need);
+    if (ebits < out.bits) {
+        out.k = kRiceEscape;
+        out.raw_bits = need;
+        out.bits = ebits;
+    }
+    return out;
+}
+ResidualPlan PrefixRiceCostTable::best_residual_plan(std::size_t len,
+                                                     std::size_t first_short,
+                                                     int max_partition_order,
+                                                     bool allow_escape) const {
+    ResidualPlan best;
+    const std::size_t block_size = len + first_short;
+    if (len == 0 || block_size == 0) {
+        best.order = 0;
+        best.parts.push_back(PartitionChoice{});
+        best.bits = 10;
+        return best;
+    }
+    u64 best_bits = std::numeric_limits<u64>::max();
+    const int po_cap = std::clamp(max_partition_order, 0, 15);
+    for (int po = 0; po <= po_cap; ++po) {
+        const std::size_t parts = std::size_t{1} << po;
+        if (block_size % parts != 0) continue;
+        const std::size_t ps = block_size / parts;
+        if (ps <= first_short) continue;
+        ResidualPlan cur;
+        cur.order = po;
+        cur.bits = 6;                // 2 method + 4 partition order
+        cur.parts.reserve(parts);
+        std::size_t start = 0;
+        bool ok = true;
+        for (std::size_t p = 0; p < parts; ++p) {
+            std::size_t count = ps;
+            if (p == 0) count -= first_short;
+            if (count == 0) { ok = false; break; }
+            const auto pc = best_partition(start, start + count, allow_escape);
+            cur.bits += pc.bits;
+            cur.parts.push_back(pc);
+            start += count;
+            if (cur.bits >= best_bits) { ok = false; break; }  // prune
+        }
+        if (!ok || cur.parts.size() != parts) continue;
+        if (cur.bits < best_bits) { best_bits = cur.bits; best = std::move(cur); }
+    }
+    if (best.parts.empty()) {
+        best.order = 0;
+        best.parts.push_back(best_partition(0, len, allow_escape));
+        best.bits = 6 + best.parts.front().bits;
+    }
+    return best;
+}
 SharedPartitionResult best_shared_partition(
     std::span<const i32> res_a, std::span<const i32> res_b,
     int block_size, int order_a, int order_b,

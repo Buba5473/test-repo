@@ -86,4 +86,18 @@ int find_rice_param_recursive_stateful(std::span<const i32> residual,
 int find_rice_param_skewed(std::span<const i32> residual,
                             int max_param = 14);
 
+// Zhao-2007 §5.2: optimal Rice parameter from the residual variance.
+// m* = log2(ln2 * sqrt(sigma2/2)), rounded to nearest integer.
+// FLAC's zigzag code is exactly one bit longer than the thesis's
+// explicit-sign-bit form for EVERY residual, so the argmin over m is
+// identical and the formula transfers unchanged.
+[[nodiscard]] int rice_param_from_variance(double error, std::size_t n,
+                                           int max_param = 14);
+[[nodiscard]] int find_rice_param_variance(std::span<const i32> residual,
+                                           int max_param = 14);
+// Zhao-2007 eq. 5.5, calibrated for FLAC zigzag: E(Rice) = m + 3.82
+// (thesis table 5.1 gives m + 2.82 for the sign-bit form).
+[[nodiscard]] u64 estimate_subframe_bits_from_error(
+    double error, std::size_t n, int bits_per_sample,
+    int order, int precision, int partitions = 1);
 } // namespace flakepp::entropy

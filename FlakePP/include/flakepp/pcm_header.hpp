@@ -491,9 +491,8 @@ inline void safe_skip(Source& src, std::size_t delta) {
     return h;
 }
 
-// Sun/NeXT .au files) but probe_pcm() does not yet dispatch
-// to it. Kept for external callers and for a future
-// probe_pcm() extension.
+// Sun/NeXT .au files). Both read_pcm() and probe_pcm() dispatch
+// to this parser.
 // =========================================================================
 //  AU (Sun/NeXT) parser — 24-byte big-endian header + optional annotation.
 // =========================================================================
@@ -529,8 +528,7 @@ inline void safe_skip(Source& src, std::size_t delta) {
     return h;
 }
 
-// does not yet dispatch to it. Kept for external callers
-// and for a future probe_pcm() extension.
+// Both read_pcm() and probe_pcm() dispatch to this parser.
 // =========================================================================
 //  Wave64 (Sony) parser — 16-byte GUIDs + 64-bit sizes, little-endian.
 // =========================================================================

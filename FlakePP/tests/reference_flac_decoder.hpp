@@ -361,6 +361,9 @@ inline Result decode(std::span<const u8> flac) {
             (void)br.read_bits(8); (void)br.read_bits(8);
         } else if ((first_byte & 0xFEu) == 0xFCu) {
             for (int i = 0; i < 5; ++i) (void)br.read_bits(8);
+        } else if (first_byte == 0xFEu) {
+            // ref-utf8-36: 7-byte form (36-bit sample number).
+            for (int i = 0; i < 6; ++i) (void)br.read_bits(8);
         } else {
             throw std::runtime_error("ref_flac: bad UTF-8 number");
         }
@@ -400,65 +403,60 @@ inline Result decode(std::span<const u8> flac) {
         const int channels = (ch_code < 8) ? ch_code + 1 : 2;
 
         // --- Subframes ---
-        std::vector<i32> ch0(static_cast<std::size_t>(block_size));
-        std::vector<i32> ch1(static_cast<std::size_t>(block_size));
+        // one buffer per channel. The previous two-buffer
+        // form aliased channels 2..7 onto ch1.
+        std::vector<std::vector<i32>> chs(
+            static_cast<std::size_t>(channels),
+            std::vector<i32>(static_cast<std::size_t>(block_size)));
         const bool stereo_decorr = (ch_code == 8 || ch_code == 9
-                                     || ch_code == 10);
+                                    || ch_code == 10);
         if (stereo_decorr) {
-            detail::decode_subframe(br, ch0.data(), block_size, bps);
-            detail::decode_subframe(br, ch1.data(), block_size, bps + 1);
+            detail::decode_subframe(br, chs[0].data(), block_size, bps);
+            detail::decode_subframe(br, chs[1].data(), block_size, bps + 1);
         } else {
             for (int c = 0; c < channels; ++c) {
-                auto& dst = (c == 0) ? ch0 : ch1;
-                detail::decode_subframe(br, dst.data(), block_size, bps);
+                detail::decode_subframe(
+                    br, chs[static_cast<std::size_t>(c)].data(),
+                    block_size, bps);
             }
         }
-
         // --- Align + CRC-16 ---
         br.align_to_byte();
-        (void)br.read_bits(16); // CRC-16 (skipped)
+        (void)br.read_bits(16);
         const std::size_t frame_end = frame_start + br.byte_position();
         if (frame_end > flac.size()) {
             throw std::runtime_error("ref_flac: frame overruns file");
         }
-
         // --- Interleave ---
         std::vector<i32> interleaved(
-            static_cast<std::size_t>(block_size) * channels);
-        switch (ch_code) {
-            case 8: // left/side
-                for (int i = 0; i < block_size; ++i) {
-                    interleaved[i * 2 + 0] = ch0[i];
-                    interleaved[i * 2 + 1] = ch0[i] - ch1[i];
+            static_cast<std::size_t>(block_size) *
+            static_cast<std::size_t>(channels));
+        for (int i = 0; i < block_size; ++i) {
+            const std::size_t ui = static_cast<std::size_t>(i);
+            if (stereo_decorr) {
+                const i32 x = chs[0][ui];
+                const i32 y = chs[1][ui];
+                i32 l = 0, r = 0;
+                switch (ch_code) {
+                case 8:  l = x;     r = x - y; break;
+                case 9:  l = y + x; r = x;     break;
+                default: {
+                    const i32 half = y >> 1;
+                    const i32 odd  = y & 1;
+                    l = x + half + odd;
+                    r = x - half;
+                    break;
                 }
-                break;
-            case 9: // right/side
-                for (int i = 0; i < block_size; ++i) {
-                    interleaved[i * 2 + 0] = ch1[i] + ch0[i];
-                    interleaved[i * 2 + 1] = ch0[i];
                 }
-                break;
-            case 10: { // mid/side
-                for (int i = 0; i < block_size; ++i) {
-                    const i32 mid  = ch0[i];
-                    const i32 side = ch1[i];
-                    const i32 half = side >> 1;
-                    const i32 odd  = side & 1;
-                    interleaved[i * 2 + 0] = mid + half + odd;
-                    interleaved[i * 2 + 1] = mid - half;
+                interleaved[ui * 2 + 0] = l;
+                interleaved[ui * 2 + 1] = r;
+            } else {
+                for (int c = 0; c < channels; ++c) {
+                    interleaved[ui * static_cast<std::size_t>(channels) +
+                                static_cast<std::size_t>(c)] =
+                        chs[static_cast<std::size_t>(c)][ui];
                 }
-                break;
             }
-            default: // independent
-                for (int i = 0; i < block_size; ++i) {
-                    for (int c = 0; c < channels; ++c) {
-                        interleaved[static_cast<std::size_t>(i) *
-                                    static_cast<std::size_t>(channels) +
-                                    static_cast<std::size_t>(c)] =
-                            (c == 0) ? ch0[i] : ch1[i];
-                    }
-                }
-                break;
         }
         out.samples.insert(out.samples.end(),
                            interleaved.begin(), interleaved.end());

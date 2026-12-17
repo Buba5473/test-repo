@@ -166,8 +166,12 @@ void BitReader::refill() {
 }
 
 u32 BitReader::read_bits(int bits) {
-    assert(bits >= 1 && bits <= 32);
-    if (bit_cnt_ < bits) {
+assert(bits >= 1 && bits <= 32);
+if (bits < 1 || bits > 32) {
+throw FormatError(
+"BitReader::read_bits: bits out of range (expected 1..32)");
+}
+if (bit_cnt_ < bits) {
         refill();
     }
     if (bit_cnt_ < bits) {
@@ -206,10 +210,19 @@ u32 BitReader::read_unary() {
 }
 
 u32 BitReader::read_rice_unsigned(int param) {
-    const u32 msbs = read_unary();
-    const u32 lsbs = (param > 0) ? read_bits(param) : 0u;
-    return (msbs << param) | lsbs;
+if (param < 0 || param > 30) {
+throw FormatError(
+"BitReader::read_rice_unsigned: param out of range");
 }
+const u32 msbs = read_unary();
+if (param > 0 && msbs > (0xFFFFFFFFu >> param)) {
+throw FormatError(
+"BitReader: Rice quotient overflows u32 (corrupt stream)");
+}
+const u32 lsbs = (param > 0) ? read_bits(param) : 0u;
+return (msbs << param) | lsbs;
+}
+
 
 i32 BitReader::read_rice_signed(int param) {
     return zigzag_decode(read_rice_unsigned(param));

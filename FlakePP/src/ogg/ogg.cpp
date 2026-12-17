@@ -213,6 +213,18 @@ if (!body.empty() && body.size() % kFullPage == 0) {
 }
 }
 
+u32 deterministic_serial(u64 sample_rate, u64 channels,
+u64 bits_per_sample, u64 total_frames) {
+u32 serial = 2166136261u;
+auto mix = [&serial](u64 v) {
+for (int i = 0; i < 8; ++i) {
+serial ^= static_cast<u8>((v >> (i * 8)) & 0xFFu);
+serial *= 16777619u;
+}
+};
+mix(sample_rate); mix(channels); mix(bits_per_sample); mix(total_frames);
+return serial;
+}
 std::vector<u8> wrap_flac(std::span<const u8> flac_stream, u32 serial) {
     if (flac_stream.size() < 4 ||
         std::memcmp(flac_stream.data(), "fLaC", 4) != 0) {

@@ -20,6 +20,12 @@ Splits split(std::span<const i32> interleaved, int channels, int bits,
         return s;
     }
 
+    // a decorrelated side channel needs bits+1
+    // bits; above 31 that is unrepresentable in a FLAC subframe.
+    if (bits > 31 && mode != Mode::Independent) {
+        throw FormatError(
+            "stereo::split: decorrelation requires bits <= 31");
+    }
     const std::size_t frames = interleaved.size() / 2;
     s.a.resize(frames);
     s.b.resize(frames);
@@ -156,8 +162,10 @@ double channel_entropy_cost(std::span<const i32> ch) {
 
 } // namespace
 
-Mode choose_mode_fast(std::span<const i32> interleaved, int /*bits*/) {
+Mode choose_mode_fast(std::span<const i32> interleaved, int bits) {
     if (interleaved.size() < 4) return Mode::Independent;
+    // no decorrelation above 24-bit.
+    if (bits > 24) return Mode::Independent;
     const std::size_t frames = interleaved.size() / 2;
 
     // Fast path: if the two channels are bit-identical, MidSide is
@@ -250,6 +258,8 @@ ModeChoice choose_mode_adaptive(std::span<const i32> interleaved, int bits,
                                 const lpc::SearchConfig& lpc_cfg) {
     ModeChoice result;
     if (interleaved.size() < 4) return result;
+    // skip four LPC searches on a 33-bit side.
+    if (bits > 24) return result;
 
     const std::size_t frames = interleaved.size() / 2;
 
@@ -295,6 +305,80 @@ ModeChoice choose_mode_adaptive(std::span<const i32> interleaved, int bits,
     result.lpc_a = *all[candidates[best].idx_a];
     result.lpc_b = *all[candidates[best].idx_b];
     return result;
+}
+
+// ---------------------------------------------------------------------------
+// clip_pair_to_range
+//
+// Lossy pre-processing quantises the two payloads with possibly DIFFERENT
+// wasted-bit counts, so the reconstructed L/R can leave the nominal bit
+// depth. Operates in the RECONSTRUCTED domain: each payload is shifted back
+// up by its own wasted count, L/R are computed exactly as merge() does, and
+// the side payload is nudged in its own LSB units. If the common payload
+// alone is out of range it is moved too; the final fallback collapses the
+// pair to a clamped common value, which is always representable.
+// ---------------------------------------------------------------------------
+std::size_t clip_pair_to_range(std::span<i32> a, std::span<i32> b,
+                               int bits, Mode mode, int w_a, int w_b) {
+    if (bits < 1 || bits > 31) return 0;
+    if (mode == Mode::Independent) return 0;
+    if (w_a < 0 || w_b < 0 || w_a >= bits || w_b >= bits + 1) return 0;
+    const std::size_t n = std::min(a.size(), b.size());
+    const i64 lim = i64{1} << (bits - 1);
+    const i64 lo = -lim, hi = lim - 1;
+    const i64 step_a = i64{1} << w_a;
+    const i64 step_b = i64{1} << w_b;
+    const i64 qmin = static_cast<i64>(INT32_MIN);
+    const i64 qmax = static_cast<i64>(INT32_MAX);
+    std::size_t adjusted = 0;
+
+    auto reconstruct = [&](i64 A, i64 B, i64& L, i64& R) {
+        switch (mode) {
+        case Mode::LeftSide:  L = A;     R = A - B; break;
+        case Mode::RightSide: L = A + B; R = A;     break;
+        default:
+            L = A + (B >> 1) + (B & 1);
+            R = A - (B >> 1);
+            break;
+        }
+    };
+
+    for (std::size_t i = 0; i < n; ++i) {
+        i64 A = static_cast<i64>(a[i]) * step_a;
+        i64 B = static_cast<i64>(b[i]) * step_b;
+        i64 L = 0, R = 0;
+        reconstruct(A, B, L, R);
+        if (L >= lo && L <= hi && R >= lo && R <= hi) continue;
+
+        bool ok = false;
+        for (int t = 0; t < 64 && !ok; ++t) {
+            const i64 nb = (L > hi || R < lo) ? B - step_b : B + step_b;
+            const i64 nq = nb / step_b;
+            if (nq < qmin || nq > qmax) break;
+            B = nq * step_b;
+            reconstruct(A, B, L, R);
+            ok = (L >= lo && L <= hi && R >= lo && R <= hi);
+        }
+        for (int t = 0; t < 64 && !ok; ++t) {
+            const i64 na = (L > hi || R > hi) ? A - step_a : A + step_a;
+            const i64 nq = na / step_a;
+            if (nq < qmin || nq > qmax) break;
+            A = nq * step_a;
+            reconstruct(A, B, L, R);
+            ok = (L >= lo && L <= hi && R >= lo && R <= hi);
+        }
+        if (!ok) {
+            B = 0;
+            const i64 qlo = lo / step_a, qhi = hi / step_a;
+            A = std::clamp(A / step_a, qlo, qhi) * step_a;
+            reconstruct(A, B, L, R);
+            if (L < lo || L > hi || R < lo || R > hi) { A = 0; B = 0; }
+        }
+        a[i] = static_cast<i32>(A / step_a);
+        b[i] = static_cast<i32>(B / step_b);
+        ++adjusted;
+    }
+    return adjusted;
 }
 
 } // namespace flakepp::stereo

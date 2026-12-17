@@ -78,6 +78,11 @@ struct SearchConfig {
     //   Skewed    — Histogram refined by third-moment correction
     //               (default)
     enum class RiceEstimator { Fast, Histogram, Adaptive, Skewed, Recursive };
+// Zhao-2007 A1: Variance derives the Rice parameter from the
+// Levinson-Durbin error E (sigma2 = E/N) in O(1), skipping both the
+// residual computation and the histogram scan during ranking.
+enum class RiceEstimator { Fast, Histogram, Adaptive, Skewed, Recursive,
+                           Variance };
     RiceEstimator rice_estimator = RiceEstimator::Skewed;
 };
 
@@ -253,10 +258,22 @@ struct LpcOrderCap {
 [[nodiscard]] i64 fixed_predictor(std::span<const i32> samples,
                                    std::size_t i, int order) noexcept;
 
+// Residual range safety (RFC 9639 §9.2.6/§9.2.7). The residual is a
+// signed 32-bit Rice-coded value; a predictor whose residual overflows
+// i32 would produce a frame no conforming decoder can reconstruct.
+// The encoder falls back to verbatim when these return false.
+[[nodiscard]] bool residual_fits_i32(std::span<const i32> samples,
+                                     std::span<const i32> coeffs,
+                                     int shift);
+[[nodiscard]] bool fixed_residual_fits_i32(std::span<const i32> samples,
+                                           int order);
+
 // Estimate the number of bits needed to encode one channel as an
 // LPC subframe. Used by both the encoder and stereo mode selection.
 // Thin wrapper over estimate_channel_bits_with_lpc().
 // Prefer the _with_lpc overload to avoid a redundant search.
+// API-EXTENSION: implemented, not called by the codec/CLI today;
+// retained as a stable public extension point (estimate_channel_bits).
 u64 estimate_channel_bits(std::span<const i32> channel, int bits,
                           const SearchConfig& cfg);
 

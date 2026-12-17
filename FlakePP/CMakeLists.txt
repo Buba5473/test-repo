@@ -35,6 +35,9 @@ option(FLAKEPP_INTERMEDIATE_WMA     "Compile the native WMA Lossless decoder"   
 option(FLAKEPP_INTERMEDIATE_TTA    "Compile the native TTA input decoder"        ON)
 option(FLAKEPP_INTERMEDIATE_DSD    "Compile the native DSD (DSF/DFF) decoder"    ON)
 
+option(FLAKEPP_ENABLE_EXTREME_BLOCKSIZE
+       "Zhao-2007 extreme block-size search (interval DP; very slow)" OFF)
+
 # Mimalloc: глобальный аллокатор. Даёт существенный выигрыш
 # в многопоточных сценариях (-j N) и batch-обработке (--recursive)
 # за счёт per-thread free-list и меньшей конкуренции на malloc/free.
@@ -213,6 +216,7 @@ set(FLAKEPP_SOURCES
 
     src/encode/encoder.cpp
     src/encode/planar.cpp
+src/encode/pcm_probe.cpp
     src/decode/wav_writer.cpp
     src/encode/wav_reader.cpp
     src/encode/aiff_reader.cpp
@@ -252,6 +256,12 @@ src/core/process.cpp
     src/intermediate/tak_decode.cpp
     src/metadata/wave_metadata.cpp)
 
+# Zhao-2007 B1: extreme block-size search. Exactly one of the two
+# TUs defines partition_extreme(); the other compiles to nothing.
+list(APPEND FLAKEPP_SOURCES
+     src/partition/extreme_blocksize.cpp
+     src/partition/extreme_blocksize_stub.cpp)
+
 if(FLAKEPP_BUILD_SHARED)
     add_library(flakepp_lib SHARED ${FLAKEPP_SOURCES})
 else()
@@ -259,6 +269,13 @@ else()
 endif()
 
 add_library(FlakePP::lib ALIAS flakepp_lib)
+if(FLAKEPP_ENABLE_EXTREME_BLOCKSIZE)
+    target_compile_definitions(flakepp_lib PUBLIC
+        FLAKEPP_ENABLE_EXTREME_BLOCKSIZE=1)
+    message(STATUS "Flake++: extreme block-size search = ON (slow)")
+else()
+    message(STATUS "Flake++: extreme block-size search = OFF")
+endif()
 
 # audiojs/decode pattern: each intermediate decoder is an
 # OPTIONAL object library. Keep the core FLAC library small
@@ -452,10 +469,8 @@ set_target_properties(flakepp_lib PROPERTIES
     SOVERSION   ${PROJECT_VERSION_MAJOR}
 )
 
-# Версия как заголовок (если позже понадобится configure_file).
-# configure_file(include/flakepp/version.hpp.in
-#                ${CMAKE_CURRENT_BINARY_DIR}/include/flakepp/version.hpp
-#                @ONLY)
+# Version header generation is intentionally disabled: version_string
+# lives in core.hpp. Re-enable configure_file here if that changes.
 
 # ---------------------------------------------------------------------------
 # CLI
@@ -661,7 +676,25 @@ if(FLAKEPP_BUILD_TESTS)
     flakepp_add_test(test_roadmap
         SOURCES tests/test_roadmap.cpp ${FLAKEPP_TEST_COMMON})
 
-    # Интеграционный round-trip: encode -> verify -> recompress -> verify.
+    flakepp_add_test(test_patch_regressions
+SOURCES tests/test_patch_regressions.cpp ${FLAKEPP_TEST_COMMON})
+
+flakepp_add_test(test_reanim_v5
+SOURCES tests/test_reanim_v5.cpp ${FLAKEPP_TEST_COMMON})
+
+flakepp_add_test(test_thesis_features
+    SOURCES tests/test_thesis_features.cpp ${FLAKEPP_TEST_COMMON})
+
+flakepp_add_test(test_zhao_features
+    SOURCES tests/test_zhao_features.cpp ${FLAKEPP_TEST_COMMON})
+
+flakepp_add_test(test_v9_gating
+    SOURCES tests/test_v9_gating.cpp ${FLAKEPP_TEST_COMMON})
+
+flakepp_add_test(test_v10
+    SOURCES tests/test_v10.cpp ${FLAKEPP_TEST_COMMON})
+
+# Интеграционный round-trip: encode -> verify -> recompress -> verify.
     # Тест самостоятельно скипается, если tests/data/sine.wav отсутствует.
     add_test(NAME test_roundtrip
         COMMAND ${CMAKE_COMMAND}

@@ -40,7 +40,9 @@ int parallel_batch(const std::vector<std::filesystem::path>& files,
         return rc;
     }
     const unsigned saved = flakepp::global_threads();
-    flakepp::set_global_threads(1);
+struct ThreadRestore { unsigned s; ~ThreadRestore(){
+flakepp::set_global_threads(s); } } guard{saved};
+flakepp::set_global_threads(1);
     std::atomic<int> rc{0};
     flakepp::ThreadPool pool(static_cast<unsigned>(jobs));
     pool.parallel_for(files.size(), [&](std::size_t i) {
@@ -49,7 +51,7 @@ int parallel_batch(const std::vector<std::filesystem::path>& files,
         if (r == 130) rc.store(130);
         else if (r != 0 && rc.load() != 130) rc.store(r);
     });
-    flakepp::set_global_threads(saved);
-    return rc.load();
+    (void)guard;
+return rc.load();
 }
 } // namespace flakepp::cli

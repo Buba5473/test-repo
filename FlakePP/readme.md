@@ -86,6 +86,7 @@ tests — those tests skip cleanly when the tools are absent).
 | `FLAKEPP_FETCH_MIMALLOC` | `OFF` | fetch mimalloc if not installed |
 | `FLAKEPP_EMSCRIPTEN` | `OFF` | WASM build (scalar path only) |
 | `FLAKEPP_INTERMEDIATE_*` | `ON` | per-format input decoders (below) |
+| `FLAKEPP_ENABLE_EXTREME_BLOCKSIZE` | `OFF` | Zhao-2007 interval-DP breakpoint search (hours per minute of audio) |
 
 `FLAKEPP_INTERMEDIATE_ALAC`, `_WAVPACK`, `_MONKEY`, `_WMA`, `_TTA`, `_DSD` can
 each be turned `OFF` to drop that decoder from the build. Shorten, TAK and
@@ -115,6 +116,7 @@ flakepp encode  ./music --recursive -o ./flac -j 8
 flakepp encode  in.wav  out.flac --stream            # O(block) memory
 flakepp decode  in.flac out.wav
 flakepp decode  in.flac out.wav --decode-range 44100:88200
+flakepp decode  in.flac out.wav --max-decode-mem 67108864   # cap decoder allocation
 flakepp decode  in.flac out.aiff --format aiff
 flakepp recompress in.flac out.flac -e 12
 flakepp recompress ./music --recursive --in-place -j 8
@@ -173,14 +175,22 @@ depth. **Output is bit-exact at every level.**
 | `--lpc-order`, `--min-lpc-order`, `--lpc-candidates`, `--lpc-precision` | manual LPC bounds (QLP precision 5..15) |
 | `--parcor`, `--tap-quant`, `--stochastic-lpc` | alternative coefficient quantization |
 | `--dds`, `--dds-iterations`, `--dds-seed`, `--ridge` | DDS search and Levinson-Durbin regularization |
-| `--variable-block`, `--vbs-strategy`, `--vbs-merge`, `--vbs-tweak` | variable block size (`dp`, `greedy`, `peakset`, `gasc`, `gset`, `chunk`) |
+| `--variable-block`, `--vbs-strategy`, `--vbs-merge`, `--vbs-tweak` | variable block size (`dp`, `greedy`, `peakset`, `gasc`, `gset`, `chunk`, `extreme`) |
 | `--multiscale`, `--lookahead` | change-point splitting and lookahead |
 | `--joint-partitions` | one partition order for both stereo channels (decoder-friendly; never smaller) |
-| `--rice-estimator fast\|histogram\|adaptive\|skewed\|recursive` | Rice parameter search trade-off |
+| `--rice-estimator fast\|histogram\|adaptive\|skewed\|recursive\|variance` | Rice parameter search trade-off |
 | `--abr`, `--abr-target S` | adaptive effort to hit a time budget (bit-exact) |
 | `--stereo`, `--loose-stereo` | forced stereo mode / cheap covariance prefilter |
 | `--block-size N\|auto`, `--padding-size`, `--no-seektable` | container tuning |
 | `--max-residual-bits N` | reject candidates whose residual exceeds the cap |
+| `--model-changepoints` | Zhao-2007 Method-1 change-point detector: one LPC model on block A, error on B (implies `--multiscale`) |
+| `--dp-prefilter K` | two-stage DP: cheap variance ranking, full LPC on the best K candidates (0 = off) |
+| `--vbs-cheap-prefilter` | gate the VBS merge search behind the cheap frame-size estimate |
+| `--extreme-blocksize` | globally-optimal breakpoint search (interval DP); requires `-DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON` |
+| `--model-changepoints` | Zhao-2007 Method-1 detector: one LPC model on A, error on B (implies `--multiscale`) |
+| `--dp-prefilter K` | two-stage DP: cheap variance ranking, full LPC on the best K (0 = off) |
+| `--vbs-cheap-prefilter` | gate the VBS merge search behind the cheap frame-size estimate |
+| `--extreme-blocksize` | globally-optimal breakpoints; requires `-DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON` |
 
 `--block-size auto` derives ~30 ms from the sample rate, clamped to 256..8192.
 
@@ -200,7 +210,7 @@ Optional perceptual models: `--psychoacoustic`, `--multiscale-psycho`,
 `--mdct-psycho`, `--mdct-vad`, `--vad-gate`, `--banded-lsb`, `--a-weighting`,
 `--spectral-weighting`, `--use-gradient-lsb`, `--lossy-exhaustive-k`,
 `--lossy-fast`, `--lossy-target-ratio`, `--no-noise-shaping`,
-`--no-parcor-noise-floor`.
+`--no-parcor-noise-floor`, `--haar-bands` (S-transform band split for LSB allocation).
 
 ### Hybrid correction
 
@@ -303,6 +313,9 @@ Notable design points:
   subframes, checks the header CRC-8 and the frame CRC-16; the encoder,
   recompressor, verifier and streaming decoder all share it, so they cannot
   disagree about boundaries.
+- **Coding-efficiency diagnostics.** `flakepp_flacdiff` reports the empirical
+  entropy floor of the first-order residual, the coded bits/sample, and the
+  code efficiency / redundancy (Zhao-2007 §2.1) per file.
 - **Demuxer / PacketDecoder split.** Streaming formats yield one packet per
   coded unit; eager formats fall back to a single-shot adapter.
 - **Planar buffers** are kept until the encode boundary, so multichannel
@@ -310,6 +323,10 @@ Notable design points:
 - **Residual safety.** Fixed and LPC candidates whose residual would overflow
   the 32-bit field fall back to verbatim, so no frame is emitted that a
   conforming decoder cannot reconstruct.
+- **Escape partitions.** The residual planner sweeps every legal partition
+  order and picks Rice-or-escape per partition (RFC 9639 §9.2.7): all-zero
+  partitions cost 9 bits, and heavy-tailed partitions use raw bits instead of
+  long unary prefixes. All three decoders already parse escape codes.
 - **MDCT via FFT.** The lossy analyser folds a 512-sample Hann-windowed MDCT
   into a 256-point DCT-IV evaluated with a 512-point FFT; an equivalence test
   locks it against the direct O(N²) definition.
@@ -322,11 +339,10 @@ Runtime dispatch across `scalar`, `sse41`, `avx2`, `avx512` (x86) and `neon`
 (AArch64). Force a level with `--simd=<level>`; unsupported levels fall back
 to scalar with a warning.
 
-Only `compute_residual` is vectorized. Autocorrelation stays scalar on every
-level because the encoder's LPC decisions depend on the exact summation
-order. Material whose 32-bit accumulation would overflow (typically 24-bit
-with high-order predictors) uses 64-bit widening kernels instead of falling
-back to scalar.
+`compute_residual` and autocorrelation are lag-vectorized on SIMD levels;
+autocorrelation preserves the per-lag summation order, so results are
+bit-identical to the scalar reference. Material whose 32-bit accumulation
+would overflow uses 64-bit widening kernels instead of falling back to scalar.
 
 ---
 
@@ -349,6 +365,7 @@ ctest --test-dir build --output-on-failure
 ctest --test-dir build -R "conformance|reference|property|reanim|roadmap"
 cmake -S . -B build -DFLAKEPP_BUILD_BENCHMARKS=ON && ./build/flakepp_bench --list
 ./tools/quality_benchmark.sh input.wav     # SNR + spectrogram report
+./tools/corpus_benchmark.sh /path/to/wavs  # aggregate report over a corpus (Zhao-2007 test-set harness)
 ```
 
 ---
@@ -369,6 +386,9 @@ cmake -S . -B build -DFLAKEPP_BUILD_BENCHMARKS=ON && ./build/flakepp_bench --lis
 - Unicode NFC normalization covers Latin-1 / Latin Extended-A; other code
   points pass through unchanged.
 - `recompress --in-place` refuses to rewrite symlinks.
+- `--extreme-blocksize` (Zhao-2007 interval DP) is compiled only with
+  `-DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON`; the default build rejects it before
+  reading the input. It is a research tool (hours of CPU per minute of audio).
 
 ---
 

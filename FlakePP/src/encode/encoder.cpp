@@ -58,7 +58,7 @@ constexpr int kSampleRateCode_8bit = 12;
 constexpr int kSampleRateCode_16bit = 13;
 constexpr int kSampleRateCode_16hz10 = 14;  // 16-bit field, tens of Hz
 
-constexpr int kChannelAssignmentIndependent = 0;
+// stereo::channel_code() is the single source of truth.
 
 constexpr int kSampleSize_8  = 1;
 constexpr int kSampleSize_12 = 2;
@@ -97,7 +97,7 @@ int block_size_code(int bs, bool& need_8, bool& need_16) {
 int sample_rate_code(int sr, bool& need_8khz, bool& need_16hz,
                      bool& need_16hz10) {
     need_8khz = need_16hz = need_16hz10 = false;
-    // sr-zero-guard: rate 0 is invalid in STREAMINFO and in the
+    // rate 0 is invalid in STREAMINFO and in the
     // frame header (code 12 with a zero kHz field).
     if (sr <= 0) {
         throw FormatError("encoder: sample rate must be positive");
@@ -175,7 +175,7 @@ void write_utf8_number(BitWriter& bw, u64 value) {
         bw.write_bits(0x80u | static_cast<u32>((value >> 6) & 0x3Fu), 8);
         bw.write_bits(0x80u | static_cast<u32>(value & 0x3Fu), 8);
     } else if (value < 0x1000000000ull) {
-        // utf8-36bit: RFC 9639 extends the UTF-8-like coding to 7 bytes so
+        // RFC 9639 extends the UTF-8-like coding to 7 bytes so
         // a 36-bit sample number (variable-block streams) is representable.
         bw.write_bits(0xFEu, 8);
         bw.write_bits(0x80u | static_cast<u32>((value >> 30) & 0x3Fu), 8);
@@ -217,7 +217,7 @@ void write_lpc_header_fields(BitWriter& bw,
     bw.write_bits(0u, 1);
     bw.write_bits(0b100000 | (r.order - 1), 6);
     write_wasted_flag(bw, wasted);
-    // qlp-precision-guard: coefficients were quantised at r.precision.
+    // coefficients were quantised at r.precision.
     // Writing them at another width truncates them and desynchronises
     // the predictor from the coded residual (RFC 9639 §9.2.6).
     const int real_precision = r.precision;
@@ -287,82 +287,66 @@ void write_subframe_verbatim(BitWriter& bw,
     }
 }
 
+// A1/A2 knobs, set per frame from EncoderConfig::compression_level.
+// thread_local: frame writing is parallel, each worker sets its own copy.
+struct ResidualEncodingOptions {
+    int  max_partition_order = 4;   // A2: raised at high effort
+    bool allow_escape        = true; // A1: RFC 9639 §9.2.7
+};
+thread_local ResidualEncodingOptions g_res_opts;
 void write_residual(BitWriter& bw,
                     std::span<const i32> residual,
                     int block_size,
                     int order) {
-    // coding method = 00 (4-bit Rice).
+    // coding method = 00 (4-bit Rice parameters, 15 = escape).
     bw.write_bits(0u, 2);
-
     if (block_size <= 0 ||
         residual.size() < static_cast<std::size_t>(block_size) ||
         order < 0 || order >= block_size) {
-        // residual-arity-guard: a partition header without residuals
-        // is a malformed subframe. Fail loudly instead.
         throw FlakeError("write_residual: invalid block/order arity",
                          ErrorCode::Internal);
     }
-
     int max_order = 0;
     while (max_order < 15 &&
            (block_size % (1 << (max_order + 1)) == 0) &&
            ((block_size >> (max_order + 1)) >= 16)) {
         ++max_order;
     }
-    while (max_order > 0 &&
-           ((block_size >> max_order) <= order)) {
-        --max_order;
+    while (max_order > 0 && ((block_size >> max_order) <= order)) --max_order;
+    if (max_order > g_res_opts.max_partition_order) {
+        max_order = g_res_opts.max_partition_order;
     }
-
-    // Exact Rice cost with prefix sums (MP5-L style, unescaped).
     entropy::PrefixRiceCostTable cost_table(
         residual.subspan(static_cast<std::size_t>(order)));
-    const std::size_t residual_len =
-        static_cast<std::size_t>(block_size - order);
-
-    auto [best_ks, best_rice_bits] =
-        cost_table.best_partitioned_ks_and_bits(
-            residual_len, static_cast<std::size_t>(order));
-
-    std::size_t best_partitions = best_ks.size();
-    u64 best_bits = 4 + static_cast<u64>(best_ks.size()) * 4
-                  + best_rice_bits;
-
-    // Clamp to the RFC 9639 partition limit. The helper tries up to
-    // 16 partitions; if max_order is lower (very short blocks), fall
-    // back to a single partition.
-    if (best_partitions > (std::size_t{1} << max_order)) {
-        best_partitions = 1;
-        const int k = lpc::find_optimal_rice_param(
-            residual.subspan(static_cast<std::size_t>(order)));
-        best_ks.assign(1, k);
-        // Residual header for a single partition:
-        // 2 (method) + 4 (partition order) + 4 (Rice parameter) = 10.
-        best_bits = 10u + entropy::rice_cost_exact(
-            residual.subspan(static_cast<std::size_t>(order)), k);
-    }
-
-    // best_partitions is a power of two (1, 2, 4, 8 or 16), so
-    // best_order == log2_ceil(best_partitions) exactly.
-    const int best_order = log2_ceil(static_cast<u32>(best_partitions));
-    bw.write_bits(static_cast<u32>(best_order), 4);
-
+    const auto plan = cost_table.best_residual_plan(
+        static_cast<std::size_t>(block_size - order),
+        static_cast<std::size_t>(order), max_order,
+        g_res_opts.allow_escape);
+    bw.write_bits(static_cast<u32>(plan.order), 4);
+    const std::size_t parts = std::size_t{1} << plan.order;
     const std::size_t partition_samples =
-        static_cast<std::size_t>(block_size) / best_partitions;
-
+        static_cast<std::size_t>(block_size) / parts;
     std::size_t offset = static_cast<std::size_t>(order);
-    for (std::size_t pid = 0; pid < best_partitions; ++pid) {
+    for (std::size_t pid = 0; pid < parts; ++pid) {
         std::size_t count = partition_samples;
         if (pid == 0) count -= static_cast<std::size_t>(order);
         const auto chunk = residual.subspan(offset, count);
         offset += count;
-        const int rp = (pid < best_ks.size())
-            ? best_ks[pid]
-            : lpc::find_optimal_rice_param(chunk);
-        bw.write_bits(static_cast<u32>(rp), 4);
-        bw.write_rice_signed_batch(chunk, rp);
+        const int rp = (pid < plan.parts.size()) ? plan.parts[pid].k : 0;
+        if (rp == entropy::kRiceEscape) {
+            const int rb = plan.parts[pid].raw_bits;
+            bw.write_bits(15u, 4);
+            bw.write_bits(static_cast<u32>(rb), 5);
+            if (rb > 0) {
+                for (i32 v : chunk) bw.write_signed(v, rb);
+            }
+        } else {
+            bw.write_bits(static_cast<u32>(rp), 4);
+            bw.write_rice_signed_batch(chunk, rp);
+        }
     }
 }
+
 
 void write_subframe_fixed(BitWriter& bw,
                           std::span<const i32> samples,
@@ -413,13 +397,7 @@ void write_subframe_lpc(BitWriter& bw,
 // ---------------------------------------------------------------------------
 
 int trailing_zero_bits(std::span<const i32> samples) {
-    if (samples.empty()) return 0;
-    i32 acc = 0;
-    for (i32 s : samples) acc |= s;
-    if (acc == 0) return 0;
-    int k = 0;
-    while (k < 31 && ((acc >> k) & 1) == 0) ++k;
-    return k;
+return flakepp::shared_trailing_zero_bits(samples); // dedup
 }
 
 void encode_channel(BitWriter& bw,
@@ -446,7 +424,7 @@ void encode_channel(BitWriter& bw,
         // A fixed subframe with order > 0 has no coefficients; do not
         // fall through to verbatim for it.
         if (lpc_res.is_fixed && lpc_res.order > 0) {
-            // residual-safety: never emit a residual that overflows i32.
+            // never emit a residual that overflows i32.
             if (lpc::fixed_residual_fits_i32(samples, lpc_res.order)) {
                 write_subframe_fixed(bw, samples, lpc_res.order,
                                      bits, wasted);
@@ -456,7 +434,7 @@ void encode_channel(BitWriter& bw,
         write_subframe_verbatim(bw, samples, bits, wasted);
         return;
     }
-    // residual-safety: same guard for the LPC path (RFC 9639 §9.2.6).
+    // same guard for the LPC path (RFC 9639 §9.2.6).
     if (!lpc::residual_fits_i32(samples, lpc_res.coeffs, lpc_res.shift)) {
         write_subframe_verbatim(bw, samples, bits, wasted);
         return;
@@ -690,16 +668,13 @@ std::vector<u8> build_extra_metadata(const EncoderConfig& cfg) {
         // that already carries one. A duplicate block would
         // waste ~8 KiB and confuse some tag readers.
         {
-            bool has_padding = false;
-            std::size_t _pp = 0;
-            while (_pp + 4 <= extra_meta.size()) {
-                const int _t = extra_meta[_pp] & 0x7F;
-                const u32 _l = (static_cast<u32>(extra_meta[_pp+1]) << 16)
-                             | (static_cast<u32>(extra_meta[_pp+2]) << 8)
-                             |  static_cast<u32>(extra_meta[_pp+3]);
-                if (_t == 1) { has_padding = true; break; }
-                _pp += 4 + _l;
-            }
+            // dedup:enc-padding
+bool has_padding = false;
+std::size_t _pp = 0;
+while (auto _h = metadata::read_block_header(extra_meta, _pp)) {
+if (_h->type == 1) { has_padding = true; break; }
+if (_h->is_last) break;
+}
             if (has_padding) {
                 metadata::finalize_last_flag(extra_meta);
                 return extra_meta;
@@ -813,7 +788,7 @@ void write_stereo_lpc_pair(BitWriter& bw, const BlockPlan& pl,
                        lpc_cfg.precision_bits, wasted_b);
         return;
     }
-    // joint-residual-safety: the joint path writes subframes directly,
+    // the joint path writes subframes directly,
     // bypassing encode_channel(). Apply the same i32 residual guard here
     // so --joint-partitions cannot emit a frame no decoder can reconstruct
     // (RFC 9639 §9.2.6). Fall back to the per-channel path on failure.
@@ -881,6 +856,13 @@ void write_one_frame(std::size_t bi,
                      const lpc::SearchConfig& lpc_cfg,
                      std::size_t ch) {
     const auto hf = compute_header_fields(pl.bs, audio.sample_rate);
+    // A2: finer partitions only at high effort (search cost scales with
+    // the number of partitions). A1 escape is always available.
+    g_res_opts.allow_escape = true;
+    g_res_opts.max_partition_order =
+        (cfg.compression_level >= 8) ? 8 :
+        (cfg.compression_level >= 5) ? 6 : 4;
+
 
     BitWriter bw(buf);
     std::vector<u8> local_header;
@@ -973,15 +955,11 @@ void emit_seektable(std::vector<u8>& output,
                     const AudioBuffer& audio,
                     const EncoderConfig& cfg) {
     if (cfg.write_seektable && cfg.seektable_points > 0) {
-        std::size_t mp = 4;
-        while (mp + 4 <= output.size()) {
-            const bool last = (output[mp] & 0x80u) != 0;
-            const u32 len = (static_cast<u32>(output[mp + 1]) << 16)
-                          | (static_cast<u32>(output[mp + 2]) << 8)
-                          |  static_cast<u32>(output[mp + 3]);
-            mp += 4 + len;
-            if (last) break;
-        }
+        // dedup:enc-seek-walk1
+std::size_t mp = 4;
+while (auto h = metadata::read_block_header(output, mp)) {
+if (h->is_last) break;
+}
         const std::size_t audio_start = mp;
 
         std::vector<metadata::seektable::SeekPoint> candidates;
@@ -1015,18 +993,11 @@ void emit_seektable(std::vector<u8>& output,
                 audio.total_frames);
             const auto body = metadata::seektable::serialize_body(picks);
 
-            std::size_t p2 = 4;
-            while (p2 + 4 <= output.size()) {
-                const bool last = (output[p2] & 0x80u) != 0;
-                const u32 len = (static_cast<u32>(output[p2 + 1]) << 16)
-                              | (static_cast<u32>(output[p2 + 2]) << 8)
-                              |  static_cast<u32>(output[p2 + 3]);
-                if (last) {
-                    output[p2] &= 0x7Fu;
-                    break;
-                }
-                p2 += 4 + len;
-            }
+            // dedup:enc-seek-walk2
+std::size_t p2 = 4;
+while (auto h = metadata::read_block_header(output, p2)) {
+if (h->is_last) { output[h->header_offset] &= 0x7Fu; break; }
+}
 
             std::vector<u8> block;
             block.reserve(4 + body.size());
@@ -1045,25 +1016,16 @@ void emit_seektable(std::vector<u8>& output,
 }
 
 std::vector<u8> maybe_wrap_ogg(std::vector<u8> output,
-                               const AudioBuffer& audio,
-                               const EncoderConfig& cfg) {
-    if (cfg.container == EncoderConfig::Container::Ogg) {
-        // Deterministic serial: FNV-1a of stream parameters.
-        u32 serial = 2166136261u;
-        auto mix = [&serial](u64 v) {
-            for (int i = 0; i < 8; ++i) {
-                serial ^= static_cast<u8>((v >> (i * 8)) & 0xFFu);
-                serial *= 16777619u;
-            }
-        };
-        mix(static_cast<u64>(audio.sample_rate));
-        mix(static_cast<u64>(audio.channels));
-        mix(static_cast<u64>(audio.bits_per_sample));
-        mix(audio.total_frames);
-        return ogg::wrap_flac(output, serial);
-    }
-
-    return output;
+const AudioBuffer& audio,
+const EncoderConfig& cfg) {
+if (cfg.container == EncoderConfig::Container::Ogg) {
+return ogg::wrap_flac(output, ogg::deterministic_serial(
+static_cast<u64>(audio.sample_rate),
+static_cast<u64>(audio.channels),
+static_cast<u64>(audio.bits_per_sample),
+audio.total_frames));
+}
+return output;
 }
 } // namespace
 
@@ -1188,6 +1150,8 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
     part_cfg.default_block_size = active_block_size;
     part_cfg.allow_variable = cfg.variable_block;
     part_cfg.bits_per_sample = audio.bits_per_sample;
+part_cfg.dp_prefilter = cfg.dp_prefilter;
+part_cfg.vbs_cheap_prefilter = cfg.vbs_cheap_prefilter;
     if (!cfg.variable_block && active_block_size > 0) {
         part_cfg.min_block_size = active_block_size;
         part_cfg.max_block_size = active_block_size;
@@ -1246,9 +1210,12 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
                                                  lpc_cfg);
                 break;
             case VS::Chunk:
-                part = partition::partition_chunk(lead, part_cfg,
-                                                  lpc_cfg);
-                break;
+part = partition::partition_chunk(lead, part_cfg,
+lpc_cfg);
+break;
+case VS::Extreme:
+part = partition::partition_extreme(lead, part_cfg, lpc_cfg);
+break;
         }
         if (part_cfg.vbs_merge_threshold_bytes > 0) {
             partition::merge_blocks_variable(lead, part, part_cfg);
@@ -1262,7 +1229,7 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
 
     std::vector<BlockPlan> plans(part.blocks.size());
 
-    // lossy-deterministic: the noise-shaping state is carried across
+    // the noise-shaping state is carried across
     // blocks only in sequential planning. Force it for lossy so the
     // output does not depend on -j / hardware_concurrency.
     const bool sequential_planning =
@@ -1329,6 +1296,7 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
                 lcfg.use_multiscale_psycho =
                     cfg.lossy_psychoacoustic_multiscale;
                 lcfg.use_banded_lsb = cfg.lossy_banded_lsb;
+lcfg.use_haar_bands = cfg.lossy_haar_bands;
                 lcfg.use_mdct_psd = cfg.lossy_mdct_psycho;
                 lcfg.use_mdct_vad = cfg.lossy_mdct_vad;
                 lcfg.fixed         = (cfg.lossy_mode ==
@@ -1356,8 +1324,11 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
                         lossy::hybrid::AdaptiveConfig acfg;
                         acfg.target_block_bytes =
                             cfg.hybrid_target_block_bytes;
-                        const auto plan = lossy::hybrid::decide_block(
-                            pre_quant, buf, acfg);
+                        std::vector<i32> rec(buf.size());
+for (std::size_t i = 0; i < buf.size(); ++i)
+rec[i] = static_cast<i32>(static_cast<u32>(buf[i]) << cvbr);
+const auto plan = lossy::hybrid::decide_block(
+pre_quant, rec, acfg);
                         keep_lossy = !plan.lossless;
                     }
                     if (keep_lossy) {
@@ -1423,7 +1394,7 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
             std::vector<i32> inter(
                 audio.samples.begin() + static_cast<std::ptrdiff_t>(blk.offset * ch),
                 audio.samples.begin() + static_cast<std::ptrdiff_t>((blk.offset + blk.length) * ch));
-            // force-independent-32bit: the side channel needs bits+1 bits;
+            // the side channel needs bits+1 bits;
             // at 32-bit input that is 33, which no subframe can carry, and
             // L-R would overflow i32 (RFC 9639 §9.1.4).
             if (audio.bits_per_sample > 24 &&
@@ -1656,43 +1627,39 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
         std::snprintf(mask_buf, sizeof(mask_buf), "0x%04X",
                       static_cast<unsigned>(audio.channel_mask));
         metadata::VorbisComment vc_mask;
-        std::size_t hp = 0;
-        while (hp + 4 <= extra_meta.size()) {
-            const u32 len = (static_cast<u32>(extra_meta[hp + 1]) << 16)
-                          | (static_cast<u32>(extra_meta[hp + 2]) <<  8)
-                          |  static_cast<u32>(extra_meta[hp + 3]);
-            if ((extra_meta[hp] & 0x7Fu) == 4) {
-                vc_mask = metadata::VorbisComment::parse(
-                    std::span<const u8>(extra_meta.data() + hp + 4, len));
-                break;
-            }
-            hp += 4 + len;
-        }
+        // dedup:enc-vc-walk
+std::size_t hp = 0;
+while (auto h = metadata::read_block_header(extra_meta, hp)) {
+if (h->type == 4) {
+vc_mask = metadata::VorbisComment::parse(
+std::span<const u8>(extra_meta.data() + h->header_offset + 4, h->length));
+break;
+}
+if (h->is_last) break;
+}
         vc_mask.set("WAVEFORMATEXTENSIBLE_CHANNEL_MASK", mask_buf);
         std::vector<u8> new_meta;
-        std::size_t rp = 0;
-        bool vc_written = false;
-        while (rp + 4 <= extra_meta.size()) {
-            const u32 len = (static_cast<u32>(extra_meta[rp + 1]) << 16)
-                          | (static_cast<u32>(extra_meta[rp + 2]) <<  8)
-                          |  static_cast<u32>(extra_meta[rp + 3]);
-            if ((extra_meta[rp] & 0x7Fu) == 4) {
-                if (!vc_written) {
-                    const auto vc_bytes = vc_mask.serialize();
-                    new_meta.push_back(0x04u);
-                    new_meta.push_back(static_cast<u8>((vc_bytes.size() >> 16) & 0xFFu));
-                    new_meta.push_back(static_cast<u8>((vc_bytes.size() >>  8) & 0xFFu));
-                    new_meta.push_back(static_cast<u8>( vc_bytes.size()        & 0xFFu));
-                    new_meta.insert(new_meta.end(), vc_bytes.begin(), vc_bytes.end());
-                    vc_written = true;
-                }
-            } else {
-                new_meta.insert(new_meta.end(),
-                                extra_meta.begin() + static_cast<std::ptrdiff_t>(rp),
-                                extra_meta.begin() + static_cast<std::ptrdiff_t>(rp + 4 + len));
-            }
-            rp += 4 + len;
-        }
+        // dedup:enc-vc-rebuild
+std::size_t rp = 0;
+bool vc_written = false;
+while (auto h = metadata::read_block_header(extra_meta, rp)) {
+if (h->type == 4) {
+if (!vc_written) {
+const auto vc_bytes = vc_mask.serialize();
+new_meta.push_back(0x04u);
+new_meta.push_back(static_cast<u8>((vc_bytes.size() >> 16) & 0xFFu));
+new_meta.push_back(static_cast<u8>((vc_bytes.size() >>  8) & 0xFFu));
+new_meta.push_back(static_cast<u8>( vc_bytes.size()        & 0xFFu));
+new_meta.insert(new_meta.end(), vc_bytes.begin(), vc_bytes.end());
+vc_written = true;
+}
+} else {
+new_meta.insert(new_meta.end(),
+extra_meta.begin() + static_cast<std::ptrdiff_t>(h->header_offset),
+extra_meta.begin() + static_cast<std::ptrdiff_t>(h->header_offset + 4 + h->length));
+}
+if (h->is_last) break;
+}
         if (!vc_written) {
             const auto vc_bytes = vc_mask.serialize();
             new_meta.push_back(0x04u);
@@ -1908,7 +1875,7 @@ bool verify_flac_native(std::span<const u8> data) {
     const int bytes_per_sample = (stream_bps + 7) / 8;
     if (bytes_per_sample < 1 || bytes_per_sample > 4) return false;
 
-    // verify-truncation-aware: mirror decode_stream() exactly. It decodes
+    // mirror decode_stream() exactly. It decodes
     // every frame but keeps only the first total_samples samples, so a
     // spurious trailing block does not invalidate the MD5. Hash the same
     // prefix here, and reject a stream SHORTER than declared.
@@ -2215,7 +2182,18 @@ struct StreamingEncoder::Impl {
         if (fb_u > max_frame_size) max_frame_size = fb_u;
         total_samples_written += static_cast<u64>(block_frames);
         frame_number++;
-        update_md5_decoded(mini_flac, audio_start);
+        if (cfg.lossy) {
+update_md5_decoded(mini_flac, audio_start);
+} else {
+// lossless-md5-fastpath: hash input directly, skip per-block re-decode
+const int bp = (bits + 7) / 8;
+std::vector<u8> raw(block.size() * static_cast<std::size_t>(bp));
+u8* dst = raw.data();
+for (i32 sv : block) {
+pcm_common::pack_i32_le(dst, sv, bp); dst += bp;
+}
+md5.update(raw.data(), raw.size());
+}
     }
 
     void patch_streaminfo() {
@@ -2238,7 +2216,7 @@ struct StreamingEncoder::Impl {
             const u32 last_bs =
                 static_cast<u32>(pending_block_frames_);
             if (last_bs > max_block_size) max_block_size = last_bs;
-            // stream-minblock-rule: the last frame is exempt from
+            // the last frame is exempt from
             // min_block_size; a single frame reports the nominal size.
             if (min_block_size == 0xFFFFu) {
                 min_block_size = static_cast<u32>(block_size);
@@ -2319,7 +2297,7 @@ void StreamingEncoder::begin(int channels, int bits_per_sample,
     if (channels < 1 || channels > 8) throw FormatError("invalid channels");
     if (bits_per_sample < 8 || bits_per_sample > 32)
         throw FormatError("invalid bits_per_sample");
-    // stream-begin-range: same STREAMINFO limits as encode_buffer.
+    // same STREAMINFO limits as encode_buffer.
     if (sample_rate < 1 || sample_rate > 1048575)
         throw FormatError("invalid sample_rate (1..1048575)");
     if (total_frames_expected >= (u64{1} << 36))

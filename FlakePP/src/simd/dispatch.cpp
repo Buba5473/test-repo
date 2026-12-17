@@ -146,6 +146,18 @@ void compute_residual_avx512(std::span<const i32>, std::span<const i32>,
                              int, std::span<i32>);
 #endif
 
+#ifdef FLAKEPP_HAVE_sse41
+void autocorrelation_sse41(std::span<const i32>,std::span<double>,int);
+#endif
+#ifdef FLAKEPP_HAVE_avx2
+void autocorrelation_avx2(std::span<const i32>,std::span<double>,int);
+#endif
+#ifdef FLAKEPP_HAVE_avx512
+void autocorrelation_avx512(std::span<const i32>,std::span<double>,int);
+#endif
+#ifdef FLAKEPP_HAVE_neon
+void autocorrelation_neon(std::span<const i32>,std::span<double>,int);
+#endif
 } // namespace detail
 
 // ---------------------------------------------------------------------------
@@ -195,14 +207,25 @@ void restore_signal(std::span<const i32> residual,
 }
 
 void autocorrelation(std::span<const i32> samples,
-                     std::span<double> autoc,
-                     int max_order) {
-    // Autocorrelation must be bit-exact with the scalar
-    // reference: the encoder's LPC coefficients (and therefore
-    // the whole bitstream) depend on the exact summation
-    // order. Vectorised lane reductions reorder additions and
-    // would break byte-identical output across SIMD levels.
-    scalar::autocorrelation(samples, autoc, max_order);
+ std::span<double> autoc,
+ int max_order){
+ // lagwise-dispatch
+ switch(current_level()){
+#ifdef FLAKEPP_HAVE_neon
+ case Level::Neon: detail::autocorrelation_neon(samples,autoc,max_order);return;
+#endif
+#ifdef FLAKEPP_HAVE_avx512
+ case Level::Avx512: detail::autocorrelation_avx512(samples,autoc,max_order);return;
+#endif
+#ifdef FLAKEPP_HAVE_avx2
+ case Level::Avx2: detail::autocorrelation_avx2(samples,autoc,max_order);return;
+#endif
+#ifdef FLAKEPP_HAVE_sse41
+ case Level::Sse41: detail::autocorrelation_sse41(samples,autoc,max_order);return;
+#endif
+ default: scalar::autocorrelation(samples,autoc,max_order);return;
+ }
 }
+
 
 } // namespace flakepp::simd

@@ -79,6 +79,10 @@ struct Config {
     // difference) and takes the min k across them; the
     // perceptually most demanding band wins. Off by default.
     bool use_banded_lsb = false;
+// Liu-2002-inspired Haar band split: approximation a=(x+y)>>1 vs detail
+// d=x-y, min-k across the two bands. Only takes effect with
+// use_banded_lsb; lossless bitstream is never affected.
+bool use_haar_bands = false;
 
     // libhca-inspired MDCT-based PSD for the psychoacoustic
     // cap. Replaces the LPC-based PSD estimate with real MDCT
@@ -102,6 +106,8 @@ int decide_wasted_bits(std::span<const i32> samples,
 // Round-to-nearest then clear the low k bits of every sample.
 // Elementary primitive. The encoder uses
 // quantize_with_shaping() for the full pipeline.
+// API-EXTENSION: implemented, not called by the codec/CLI today;
+// retained as a stable public extension point (zero_lsb).
 void zero_lsb(std::span<i32> samples, int k);
 
 // Stateful [2, -1] error-feedback state. Thread across
@@ -193,6 +199,8 @@ void apply_noise_shaping(std::span<i32> samples, int bits_per_sample,
 // reconstructed L/R stay within the nominal bps range. This
 // prevents decoder-side clipping after lossy pre-processing.
 // Adjustment is at most 1-2 LSBs per sample.
+// API-EXTENSION: implemented, not called by the codec/CLI today;
+// retained as a stable public extension point (clip_mid_side_pairs).
 void clip_mid_side_pairs(std::span<i32> mid, std::span<i32> side,
                          int bits_per_sample);
 

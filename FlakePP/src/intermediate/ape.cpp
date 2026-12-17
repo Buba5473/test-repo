@@ -278,7 +278,8 @@ encode::AudioBuffer decode(std::span<const u8> data) {
 
     // APE block size: 73728 samples per block for 16-bit, scaled
     // to byte size by bit depth.
-    const u32 block_frames = 73728u * (h.bits_per_sample / 16u);
+    // APE 3.98: 73728 blocks/frame; 3.99: x4. Independent of bit depth.
+const u32 block_frames = (h.version >= 3990) ? 73728u * 4u : 73728u;
     const u32 total_blocks = h.total_blocks;
 
     std::vector<i32> out;
@@ -439,21 +440,13 @@ encode::AudioBuffer decode(std::span<const u8> data) {
 //      If a file with large residuals diverges, this is the first
 //      place to look.
 //
-//   From MAC_SDK (BSD-3-Clause): the reference implementation
-//   for 8-bit stereo decodes L then derives R via XOR:
-//       right = left ^ 0xFF;
-//   See Source/MACLib/APEDecompress.cpp in the SDK. This
-//   path is intentionally NOT ported here yet: verifying it
-//   requires 8-bit stereo reference files, which are rare in
-//   the wild. When they are available, port from the SDK and
-//   add tests/test_ape_8bit.cpp.
-// 8-bit APE: FFmpeg apedec.c (commit b60620bf) показывает, что
-// «XOR» не используется; signed-декод совместим с внутренним
-// signed i32-представлением AudioBuffer. Pseudo-stereo
-// (APE_FRAMECODE_PSEUDO_STEREO) требует отдельного чтения
-// frameflags — отмечено в отчёте как следующий шаг.
-//      depth should be converted via `ffmpeg -i input.ape ...`
-//      until this is addressed.
+//   8-bit stereo. Two conflicting notes existed here: MAC_SDK's
+//   APEDecompress.cpp derives R from L via XOR, while FFmpeg
+//   apedec.c shows the XOR path is not used by real streams.
+//   This decoder follows FFmpeg (signed decode, compatible with
+//   AudioBuffer's signed i32 representation). PSEUDO_STEREO needs
+//   a separate frameflags read and is not implemented; such files
+//   should be converted with `ffmpeg -i input.ape ...` for now.
 //
 //   4. MONO_SILENCE fast path. MAC_SDK's APEDecompress.cpp
 //      has a fast path for mono blocks where every sample
@@ -465,7 +458,7 @@ encode::AudioBuffer decode(std::span<const u8> data) {
 //      correctness fix; deferred until profiling shows it
 //      matters in practice.
 //
-//   4. Multichannel. APE does not define multichannel; the format
+//   5. Multichannel. APE does not define multichannel; the format
 //      is mono or stereo only. This is not a limitation, just
 //      scope.
 

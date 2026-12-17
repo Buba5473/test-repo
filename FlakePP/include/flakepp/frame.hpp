@@ -71,7 +71,6 @@ FrameSizeRange scan_frame_sizes(std::span<const u8> data,
 // Headers that FrameScanner needs but core.hpp does not guarantee
 // transitively. Idempotent — header guards make repeats free.
 #include <optional>
-#include <span>
 #include <vector>
 
 namespace flakepp::frame {
@@ -87,8 +86,11 @@ public:
 
     bool consumed_all() const noexcept { return pos_ >= buf_.size(); }
     std::size_t buffered() const noexcept { return buf_.size() - pos_; }
-    int stream_bps() const noexcept { return stream_bps_; }
-    std::size_t frames_emitted() const noexcept { return frames_emitted_; }
+    // API-EXTENSION: scanner introspection (stream_bps / bytes_discarded);
+// not consumed by the codec itself.
+int stream_bps() const noexcept { return stream_bps_; }
+    // API-EXTENSION: scanner diagnostics for external tools.
+std::size_t frames_emitted() const noexcept { return frames_emitted_; }
     std::size_t bytes_discarded() const noexcept { return bytes_discarded_; }
 
 private:

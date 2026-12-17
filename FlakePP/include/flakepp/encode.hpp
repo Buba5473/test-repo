@@ -44,8 +44,6 @@ struct EncoderConfig {
     enum class Profile { None, Fast, Normal, High, VeryHigh, Best };
     Profile profile = Profile::None;
 
-    // flakepp::presets::apply_lossless(), which offers a
-    // wider ladder (ultrafast .. paranoid) plus lossy presets.
     // apply_profile() delegates to presets::apply_lossless(); both
 // entry points produce the same effective config for the same
 // named profile.
@@ -71,7 +69,7 @@ struct EncoderConfig {
     bool use_parcor_quant = false;
     // Bonk-inspired tap-weighted LPC coefficient
     // quantization (sqrt(i+1) step). Off by default.
-    bool use_tap_quant = false;    // reuse stereo decision, skip full LPC eval of candidates
+    bool use_tap_quant = false;
 
     // Progress callback: (bytes_done, samples_done, samples_total).
     // Called from encode_buffer() after each block is planned.
@@ -133,6 +131,8 @@ struct EncoderConfig {
     bool   lossy_psychoacoustic_multiscale = false;
     // LayaCodec-inspired 3-band LSB allocation (opt-in).
     bool   lossy_banded_lsb = false;
+// Haar (S-transform) band split for --banded-lsb. Opt-in, lossy only.
+bool   lossy_haar_bands = false;
     // libhca-inspired MDCT-based PSD for the psychoacoustic
     // cap. Only takes effect with lossy_psychoacoustic=true.
     bool   lossy_mdct_psycho = false;
@@ -179,6 +179,10 @@ struct EncoderConfig {
     // not the total size of the output frame buffer, which stays
     // O(block_count).
     std::size_t planning_queue_size = 0;
+// Zhao-2007 A2: two-stage DP (0 = off, K = full LPC on best K).
+int  dp_prefilter = 0;
+// Zhao-2007 A4: cheap pre-filter for the VBS merge search.
+bool vbs_cheap_prefilter = false;
 
     lpc::SearchConfig lpc{};
     partition::PartitionConfig partition{};
@@ -329,6 +333,7 @@ void encode_stream(const AudioBuffer& audio,
 // sequentially. Not called by the codec; retained for API
 // symmetry and for future incremental encoders that emit
 // placeholder STREAMINFO fields and patch them in place.
+// API-EXTENSION: seekable-stream entry; not called by the CLI today.
 void encode_stream_seekable(const AudioBuffer& audio,
                             const EncoderConfig& cfg,
                             std::ostream& out);

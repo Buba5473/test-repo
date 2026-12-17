@@ -41,7 +41,9 @@ struct Options {
     // ===== GROUP: global =====
     int  jobs = 0;
     bool json_output = false;
-    std::string config_path;
+    // API-EXTENSION: retained for introspection; the document is loaded
+// during the --config pre-scan and not read afterwards.
+std::string config_path;
     std::vector<std::string> exclude_patterns;
     bool no_lock = false;
     bool no_quota_check = false;
@@ -49,7 +51,8 @@ struct Options {
 
     // ===== GROUP: lossy =====
     bool        lossy = false;
-    int         lossy_quality = 5;
+    // API-EXTENSION: legacy field; the CLI uses lossy_quality_override.
+int         lossy_quality = 5;
     std::string lossy_mode = "auto";
     int         lossy_bits = 2;
     bool        no_noise_shaping = false;
@@ -79,6 +82,11 @@ struct Options {
     double lossy_target_ratio = 0.0;
     bool   stochastic_lpc = false;
     bool   multiscale = false;
+bool haar_changepoints = false;
+bool haar_bands = false;
+bool model_changepoints = false;
+int  dp_prefilter = 0;
+bool vbs_cheap_prefilter = false;
     bool   stream = false;
 
     // recompress
@@ -106,13 +114,15 @@ struct Options {
     std::string overwrite_mode = "skip";
     bool dry_run = false;
     bool delete_source = false;
-    bool prepend_pregap = false;
+    // API-EXTENSION: legacy flag; split derives the policy from cue_style.
+bool prepend_pregap = false;
     std::string cue_style = "auto";    // auto|appended|prepended|left-out
     std::string htoa_policy;             // keep|discard|auto (empty = default)
     int htoa_threshold_ms = 5000;        // 5 s
 
     // ===== GROUP: simd =====
-    std::string simd_level;
+    // API-EXTENSION: level applied by the --simd pre-scan; kept for compatibility.
+std::string simd_level;
     std::string decode_range;  // "START:END" in samples
 
     // padding / seektable
@@ -136,6 +146,7 @@ struct Options {
     bool verify_detailed = false;
     bool preserve_wave = true;
     bool md5_check_decode = true;
+int max_decode_mem = 0; // --max-decode-mem
 
     // generic subcommand action (meta/ogg/cue)
     std::string action;

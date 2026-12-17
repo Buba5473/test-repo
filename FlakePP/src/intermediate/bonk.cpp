@@ -6,6 +6,7 @@
 #include "flakepp/intermediate/bonk.hpp"
 #include "flakepp/intermediate/decoder.hpp"
 #include "flakepp/core.hpp"
+#include "flakepp/bitstream_lsb.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@ namespace {
 
 constexpr int kLatticeShift  = 10;
 constexpr int kSampleShift   = 4;
+// API-EXTENSION: lattice scale constant; codec uses kLatticeShift directly.
 constexpr int kLatticeFactor = 1 << kLatticeShift;
 constexpr int kSampleFactor  = 1 << kSampleShift;
 constexpr int kMaxTap        = 2048;
@@ -49,58 +51,21 @@ const std::array<int, kMaxTap>& tap_quant() {
     return t;
 }
 
-// API-HOOK: local BitReader — интерфейс read_bit/read_uint_max отличается от LsbReaderBase
-// FLAKEPP_REFACTOR:bonk_bitreader_hook
-class BitReader {
+// BitReader is a thin wrapper over LsbReaderBase (unified).
+class BitReader : public flakepp::bitstream::LsbReaderBase {
 public:
-    BitReader(std::span<const u8> d, std::size_t pos)
-        : d_(d), byte_pos_(pos) {}
-
-    int read_bit() {
-        if (byte_pos_ >= d_.size())
-            throw FormatError("bonk: bitstream ended");
-        const int bit = (d_[byte_pos_] >> bit_no_) & 1;
-        if (++bit_no_ == 8) { bit_no_ = 0; ++byte_pos_; }
-        return bit;
-    }
-
-    u32 read_uint(int n) {
-        u32 v = 0;
-        for (int i = 0; i < n; ++i) {
-            v |= static_cast<u32>(read_bit()) << static_cast<unsigned>(i);
-        }
-        return v;
-    }
-
-    u32 read_uint_max(int max) {
-        if (!max) return 0;
-        int bits = bits_to_store(static_cast<u32>(max));
-        u32 value = 0;
-        for (int i = 0; i < bits - 1; ++i) {
-            if (read_bit()) value += 1u << static_cast<unsigned>(i);
-        }
-        if ((value | (1u << static_cast<unsigned>(bits - 1)))
-            <= static_cast<u32>(max)) {
-            if (read_bit()) {
-                value += 1u << static_cast<unsigned>(bits - 1);
-            }
-        }
-        return value;
-    }
-
-    std::size_t byte_pos() const noexcept { return byte_pos_; }
-
+ BitReader(std::span<const u8> d, std::size_t pos) : LsbReaderBase(d) { seek_byte(pos); }
+ int read_bit(){ return static_cast<int>(read_bits(1)); }
+ u32 read_uint(int n){ return read_bits(n); }
+ u32 read_uint_max(int max){ if(!max)return 0; int bits=bits_to_store(static_cast<u32>(max));
+  u32 value=0; for(int i=0;i<bits-1;++i) if(read_bit()) value+=1u<<static_cast<unsigned>(i);
+  if((value|(1u<<static_cast<unsigned>(bits-1)))<=static_cast<u32>(max)){
+    if(read_bit()) value+=1u<<static_cast<unsigned>(bits-1);} return value; }
+ std::size_t byte_pos() const noexcept { return byte_position(); }
 private:
-    static int bits_to_store(u32 v) {
-        int r = 0;
-        while (v) { ++r; v >>= 1; }
-        return r;
-    }
-
-    std::span<const u8> d_;
-    std::size_t byte_pos_ = 0;
-    int bit_no_ = 0;
+ static int bits_to_store(u32 v){int r=0;while(v){++r;v>>=1;}return r;}
 };
+
 
 void read_list(std::vector<int>& list, bool base_2_part, BitReader& in) {
     const int low_bits = base_2_part ? static_cast<int>(in.read_uint(4)) : 0;
@@ -116,6 +81,8 @@ void read_list(std::vector<int>& list, bool base_2_part, BitReader& in) {
 
     while (n_zeros < list_size) {
         const int steplet = step >> 8;
+if (bits.size() > static_cast<std::size_t>(list_size) * 512u + 4096u)
+throw FormatError("bonk: RLE expansion exceeds bound");
         if (!in.read_bit()) {
             for (int i = 0; i < steplet; ++i) {
                 bits.push_back(static_cast<u8>(dominant ? 1 : 0));
@@ -315,8 +282,7 @@ Header parse_header(std::span<const u8> data) {
 
 } // namespace
 
-// FLAKEPP_REFACTOR2:bonk_hook
-// API-HOOK: Bonk остаётся в SingleShotDemuxer. Per-packet
+// API-EXTENSION: Bonk остаётся в SingleShotDemuxer. Per-packet
 // decode требует выделения packet-loop из decode() с
 // сохранением Lattice + initers state между пакетами;
 // реализация отложена.
@@ -347,7 +313,9 @@ encode::AudioBuffer decode(std::span<const u8> data) {
     BitReader br(data, h.audio_start);
 
     std::vector<i32> samples;
-    samples.reserve(static_cast<std::size_t>(h.length) * channels);
+    samples.reserve(std::min<std::size_t>(
+        static_cast<std::size_t>(h.length) * channels,
+        data.size() * 64)); // reserve-guard
     u64 produced = 0;
     u64 remaining = h.length;
 

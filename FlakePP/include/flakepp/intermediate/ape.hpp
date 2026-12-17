@@ -50,7 +50,9 @@ struct TagEntry {
 // Replace the APEv2 tag at the end of `data` with the given
 // key/value pairs. The old tag (if any) is stripped; a new
 // one is appended. Returns the resulting file bytes.
-[[nodiscard]] std::vector<u8> write_tags(
+[[nodiscard]] // API-EXTENSION: implemented, not called by the codec/CLI today;
+// retained as a stable public extension point (write_tags).
+std::vector<u8> write_tags(
     std::span<const u8> data,
     std::span<const TagEntry> tags);
 
@@ -79,11 +81,11 @@ struct VerifyResult {
 // Decode only [start, start+count) frames. Currently
 // implemented as full decode + slice (memory O(total)); a
 // streaming variant is planned. count == 0 means "to end".
+// API-EXTENSION: range decode; not called by the CLI today.
 [[nodiscard]] encode::AudioBuffer decode_range(
     std::span<const u8> data, u64 start, u64 count);
 
 
-// FLAKEPP_REFACTOR:ape_stateful_hpp
 // Stateful APE frame decoder: one APE audio block per call.
 // Per-channel CascadeFilter state carries across blocks (matches
 // the reference stream contract: predictor history is continuous).
@@ -101,7 +103,6 @@ public:
     void configure(int channels, int bits_per_sample, int sample_rate,
                    int compression_level);
     encode::AudioBuffer decode_block(std::span<const u8> block);
-    // FLAKEPP_REFACTOR2:ape_stream_overload
     // Decode one block with an explicit sample count. Use when the
     // demuxer knows the exact frame length (from the APE header);
     // otherwise the range coder EOF terminates the block.

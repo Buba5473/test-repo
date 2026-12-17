@@ -17,10 +17,10 @@ namespace flakepp::intermediate {
 namespace {
 
 // FormatCapabilities::OutputKind::Pcm unless noted.
-constexpr FormatCapabilities kPcmNoSeekNoStream  = {FormatCapabilities::OutputKind::Pcm, false, false, false};
+[[maybe_unused]] constexpr FormatCapabilities kPcmNoSeekNoStream  = {FormatCapabilities::OutputKind::Pcm, false, false, false};
 constexpr FormatCapabilities kPcmHeaderOnlyNoSeek = {FormatCapabilities::OutputKind::Pcm, false, false, true};
 constexpr FormatCapabilities kPcmHeaderOnlyStream = {FormatCapabilities::OutputKind::Pcm, false, true,  true};
-constexpr FormatCapabilities kDsdHeaderOnly       = {FormatCapabilities::OutputKind::Dsd, false, false, true};
+[[maybe_unused]] constexpr FormatCapabilities kDsdHeaderOnly       = {FormatCapabilities::OutputKind::Dsd, false, false, true};
 constexpr FormatCapabilities kPcmSeekStream       = {FormatCapabilities::OutputKind::Pcm, true, true, false};
 constexpr FormatCapabilities kDsdHeaderOnlyStream = {FormatCapabilities::OutputKind::Dsd, false, true, true};
 

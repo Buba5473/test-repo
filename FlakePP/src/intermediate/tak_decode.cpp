@@ -34,7 +34,6 @@ constexpr int kMaxStages   = 4;
 constexpr int kMaxOrder    = 16;
 
 // ---- Bit reader (LSB-first within each byte, per TAK convention) ----
-// FLAKEPP_REFACTOR:tak_decode_bitreader
 class BitReader : public flakepp::bitstream::LsbReaderBase {
 public:
     BitReader(std::span<const u8> d, std::size_t pos)
@@ -57,15 +56,7 @@ struct XCode {
     int aescape;
     int bias;
 };
-// uses different (init_bits, escape, aescape, bias, scale)
-// tuples per xcode mode; populating them requires a TAK
-// reference decoder and test vectors. Until then
-// read_residue() correctly decodes only mode 1 and raises
-// FormatError on modes 2/3 via its sanity check.
-// FLAKEPP_PORT:tak_xcodes
-// Полная таблица из FFmpeg libavcodec/takdec.c (Paul B Mahol).
-// FLAKEPP_PATCH:tak_xcodes
-// Полная таблица из FFmpeg libavcodec/takdec.c (Paul B Mahol, LGPL-2.1+).
+// Full table from FFmpeg libavcodec/takdec.c (Paul B Mahol, LGPL-2.1+).
 // Поля: init_bits, escape, scale, aescape, bias.
 constexpr std::array<XCode, 50> kXCodes = {{
     {  1, 0x00000001, 0x00000001, 0x00000003, 0x00000008 },

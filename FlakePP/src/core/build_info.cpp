@@ -90,6 +90,9 @@ Capabilities capabilities() {
 #ifdef FLAKEPP_USE_MIMALLOC
     c.mimalloc = true;
 #endif
+    #ifdef FLAKEPP_ENABLE_EXTREME_BLOCKSIZE
+    c.extreme_blocksize = true;
+#endif
     return c;
 }
 

@@ -11,6 +11,7 @@
 #include "flakepp/intermediate/dsd.hpp"
 #include "flakepp/intermediate/mp4_atoms.hpp"
 #include "flakepp/intermediate/tak_decode.hpp"
+#include "flakepp/intermediate/tak.hpp"
 #include "flakepp/bytes.hpp"
 #include "flakepp/intermediate/wavpack.hpp"
 #include "flakepp/io/source.hpp"
@@ -43,7 +44,7 @@ public:
         // normal metadata chain — then keep the rest as a "pending"
         // buffer.
         std::vector<u8> head;
-        head.reserve(64u * 1024u * 1024u);
+        head.reserve(256u * 1024u); // grow on demand; cap stays 64 MiB
         u8 chunk[8192];
         bool saw_magic = false;
         bool saw_streaminfo = false;
@@ -139,7 +140,12 @@ public:
                     pkt.duration = static_cast<u64>(h.block_size);
                 } catch (...) { pkt.duration = 0; }
                 current_samples_ += pkt.duration;
-                if (scanner_.consumed_all() && src_eof_) pkt.is_last = true;
+                if (scanner_.consumed_all() && !src_eof_) {
+u8 probe; // peek one byte to detect exact-EOF last frame
+if (src_->read(std::span<u8>(&probe, 1)) == 0) src_eof_ = true;
+else scanner_.feed(std::span<const u8>(&probe, 1));
+}
+if (scanner_.consumed_all() && src_eof_) pkt.is_last = true;
                 return pkt;
             }
             if (src_eof_) {
@@ -263,7 +269,10 @@ public:
         }
         return std::span<const u8>(buf_.data() + (pos - base_), len);
     }
-    void advance(std::size_t nb) {
+    std::size_t buffered() const noexcept { return buf_.size(); }
+std::size_t base() const noexcept { return base_; }
+bool eof() const noexcept { return eof_; }
+void advance(std::size_t nb) {
         if (nb <= base_) return;
         const std::size_t d = nb - base_;
         if (d >= buf_.size()) buf_.clear();
@@ -459,59 +468,47 @@ private:
 // ===========================================================================
 class TakDemuxer final : public Demuxer {
 public:
-    void open(io::Source& src) override {
-        data_ = io::drain(src);
-        // Header walk omitted; per-frame packets are self-delimited
-        // by sync codes. Track info is left minimal.
-        track_ = TrackInfo{};
-        track_.id    = 0;
-        track_.codec = Codec::Tak;
-        // First audio frame starts after the metadata chain. For
-        // simplicity scan for the first sync pair past the header.
-        std::size_t p = 4;
-        while (p + 2 <= data_.size()) {
-            if (data_[p] == 0xFF && data_[p + 1] == 0xA0) break;
-            ++p;
-        }
-        pos_ = p;
-    }
-    std::span<const TrackInfo> tracks() const override {
-        return std::span<const TrackInfo>(&track_, 1);
-    }
-    std::optional<Packet> next_packet() override {
-        if (pos_ + 2 > data_.size()) return std::nullopt;
-        if (!(data_[pos_] == 0xFF && data_[pos_ + 1] == 0xA0)) {
-            return std::nullopt;
-        }
-        std::size_t end = pos_ + 2;
-        while (end + 2 <= data_.size()) {
-            if (data_[end] == 0xFF && data_[end + 1] == 0xA0) break;
-            ++end;
-        }
-        if (end + 2 > data_.size()) end = data_.size();
-        Packet pkt;
-        pkt.track_id    = 0;
-        pkt.pts         = current_samples_;
-        pkt.is_keyframe = true;
-        pkt.data.assign(
-            data_.begin() + static_cast<std::ptrdiff_t>(pos_),
-            data_.begin() + static_cast<std::ptrdiff_t>(end));
-        pos_ = end;
-        if (pos_ + 2 > data_.size()) pkt.is_last = true;
-        return pkt;
-    }
-    void seek(u32, u64, SeekMode) override {
-        throw FormatError("TakDemuxer: seek not supported");
-    }
-    bool can_seek() const noexcept override { return false; }
-    StreamTimestamp current_timestamp() const override { return {}; }
-    const char* container_name() const noexcept override { return "TAK"; }
+ void open(io::Source& src) override {
+  win_.emplace(src, 4u << 20);
+  if (!win_->available(0, 4)) throw FormatError("TakDemuxer: truncated");
+  win_->available(0, 256u * 1024u);
+  const auto head = win_->view(0, win_->buffered());
+  const auto ti = tak::probe_info(head);
+  track_ = TrackInfo{}; track_.id=0; track_.codec=Codec::Tak;
+  track_.channels=ti.channels; track_.bits_per_sample=ti.bits_per_sample;
+  track_.sample_rate=ti.sample_rate; track_.total_frames=ti.total_samples;
+  if (ti.has_md5) track_.md5=ti.md5;
+  track_.encoder_version=ti.encoder_version; track_.preset=ti.preset;
+  if (ti.has_last_frame){track_.last_frame_pos=ti.last_frame_pos;track_.last_frame_size=ti.last_frame_size;}
+  pos_ = ti.audio_start;
+ }
+ std::span<const TrackInfo> tracks() const override { return std::span<const TrackInfo>(&track_,1); }
+ std::optional<Packet> next_packet() override {
+  if (!win_ || !win_->available(pos_,2)) return std::nullopt;
+  const auto h = win_->view(pos_,2);
+  if (!(h[0]==0xFF && h[1]==0xA0)) return std::nullopt;
+  std::size_t end = pos_+2;
+  while (win_->available(end,2)) { const auto p=win_->view(end,2);
+    if (p[0]==0xFF && p[1]==0xA0) break; ++end; }
+  if (!win_->available(end,2)) end = win_->base()+win_->buffered();
+  Packet pkt; pkt.track_id=0; pkt.pts=current_samples_; pkt.is_keyframe=true;
+  pkt.duration = (track_.total_frames>current_samples_)
+    ? std::min<u64>(2048, track_.total_frames-current_samples_) : 0;
+  const auto v = win_->view(pos_, end-pos_);
+  pkt.data.assign(v.begin(), v.end());
+  current_samples_ += pkt.duration; pos_=end; win_->advance(pos_);
+  if (!win_->available(pos_,2)) pkt.is_last=true;
+  return pkt;
+ }
+ void seek(u32,u64,SeekMode) override { throw FormatError("TakDemuxer: seek not supported"); }
+ bool can_seek() const noexcept override { return false; }
+ StreamTimestamp current_timestamp() const override {
+  StreamTimestamp t; t.track_id=0; t.samples=current_samples_; t.sample_rate=track_.sample_rate; return t; }
+ const char* container_name() const noexcept override { return "TAK"; }
 private:
-    std::vector<u8> data_;
-    std::size_t pos_ = 0;
-    TrackInfo track_;
-    u64 current_samples_ = 0;
+ std::optional<SeqWindow> win_; std::size_t pos_=0; TrackInfo track_; u64 current_samples_=0;
 };
+
 
 class TakPacketDecoder final : public PacketDecoder {
 public:
@@ -536,109 +533,49 @@ private:
 // ===========================================================================
 class DsfDemuxer final : public Demuxer {
 public:
-    void open(io::Source& src) override;
-    std::span<const TrackInfo> tracks() const override {
-        return std::span<const TrackInfo>(&track_, 1);
-    }
-    std::optional<Packet> next_packet() override;
-    void seek(u32, u64, SeekMode) override {
-        throw FormatError("DsfDemuxer: seek not supported");
-    }
-    bool can_seek() const noexcept override { return false; }
-    StreamTimestamp current_timestamp() const override { return {}; }
-    const char* container_name() const noexcept override { return "DSF"; }
+ void open(io::Source& src) override {
+  win_.emplace(src, 4u << 20);
+  if (!win_->available(0, 28+52+12)) throw FormatError("DsfDemuxer: too small");
+  const auto head = win_->view(0, 28+52+12);
+  const auto pr = dsd::probe(head);
+  track_ = TrackInfo{}; track_.id=0; track_.codec=Codec::Dsd;
+  track_.channels=pr.channels; track_.bits_per_sample=pr.bits_per_sample;
+  track_.sample_rate=pr.sample_rate; track_.total_frames=pr.total_frames;
+  const u8* f = head.data()+28+12;
+  block_size_ = bytes::rd_le32(f+24); channels_=pr.channels;
+  const u32 dsd_rate = bytes::rd_le32(f+8);
+  track_.last_frame_size=block_size_;
+  track_.extradata.resize(4); bytes::wr_le32(track_.extradata.data(), dsd_rate);
+  data_off_ = 28 + static_cast<std::size_t>(bytes::rd_le64(head.data()+32));
+  block_index_=0;
+ }
+ std::span<const TrackInfo> tracks() const override { return std::span<const TrackInfo>(&track_,1); }
+ std::optional<Packet> next_packet() override {
+  if (!win_ || block_size_==0) return std::nullopt;
+  const std::size_t bpb = block_size_*static_cast<std::size_t>(channels_);
+  const std::size_t off = data_off_ + block_index_*bpb;
+  if (!win_->available(off,bpb)) return std::nullopt;
+  Packet pkt; pkt.track_id=0; pkt.pts=0; pkt.is_keyframe=true;
+  const auto v = win_->view(off,bpb); pkt.data.assign(v.begin(),v.end());
+  ++block_index_;
+  if (!win_->available(off+bpb,bpb)) pkt.is_last=true;
+  win_->advance(off+bpb); return pkt;
+ }
+ void seek(u32,u64,SeekMode) override { throw FormatError("DsfDemuxer: seek not supported"); }
+ bool can_seek() const noexcept override { return false; }
+ StreamTimestamp current_timestamp() const override { return {}; }
+ const char* container_name() const noexcept override { return "DSF"; }
 private:
-    std::vector<u8> data_;
-    std::size_t data_off_  = 0;
-    std::size_t block_size_ = 0;
-    std::size_t block_index_ = 0;
-    int channels_ = 0;
-    TrackInfo track_;
+ std::optional<SeqWindow> win_; std::size_t data_off_=0,block_size_=0,block_index_=0;
+ int channels_=0; TrackInfo track_;
 };
-
-std::optional<Packet> DsfDemuxer::next_packet() {
-    if (block_size_ == 0) return std::nullopt;
-    const std::size_t bytes_per_block =
-        block_size_ * static_cast<std::size_t>(channels_);
-    const std::size_t off = data_off_ + block_index_ * bytes_per_block;
-    if (off + bytes_per_block > data_.size()) return std::nullopt;
-    Packet pkt;
-    pkt.track_id    = 0;
-    pkt.pts         = 0;
-    pkt.is_keyframe = true;
-    pkt.data.assign(
-        data_.begin() + static_cast<std::ptrdiff_t>(off),
-        data_.begin() + static_cast<std::ptrdiff_t>(off + bytes_per_block));
-    ++block_index_;
-    if (off + 2 * bytes_per_block > data_.size()) pkt.is_last = true;
-    return pkt;
-}
-
-void DsfDemuxer::open(io::Source& src) {
-    data_ = io::drain(src);
-    if (data_.size() < 28 + 52 + 12) {
-        throw FormatError("DsfDemuxer: too small");
-    }
-    if (std::memcmp(data_.data(), "DSD ", 4) != 0) {
-        throw FormatError("DsfDemuxer: missing DSD chunk");
-    }
-    // Итерируем по chunk'ам: 'fmt ' и 'data'.
-    std::size_t p = 28;
-    int channels       = 0;
-    u32 sampling_freq  = 2822400;
-    u32 block_size     = 0;
-    std::size_t data_off = 0;
-    while (p + 12 <= data_.size()) {
-        if (std::memcmp(data_.data() + p, "fmt ", 4) == 0) {
-            if (p + 12 + 52 > data_.size()) {
-                throw FormatError("DsfDemuxer: truncated fmt chunk");
-            }
-            const u8* f = data_.data() + p + 12;
-            channels      = static_cast<int>(
-                u32(f[4]) | (u32(f[5]) << 8)
-                | (u32(f[6]) << 16) | (u32(f[7]) << 24));
-            sampling_freq = u32(f[8]) | (u32(f[9]) << 8)
-                | (u32(f[10]) << 16) | (u32(f[11]) << 24);
-            block_size    = u32(f[24]) | (u32(f[25]) << 8)
-                | (u32(f[26]) << 16) | (u32(f[27]) << 24);
-            const u64 fmt_size = bytes::rd_le64(data_.data() + p + 4);
-            p += 12 + static_cast<std::size_t>(fmt_size);
-            continue;
-        }
-        if (std::memcmp(data_.data() + p, "data", 4) == 0) {
-            data_off = p + 12;
-            break;
-        }
-        const u64 chunk_size = bytes::rd_le64(data_.data() + p + 4);
-        if (chunk_size == ~0ull || p + 12 + chunk_size > data_.size()) {
-            break;
-        }
-        p += 12 + static_cast<std::size_t>(chunk_size);
-    }
-    if (data_off == 0) {
-        throw FormatError("DsfDemuxer: missing data chunk");
-    }
-    if (channels < 1 || channels > 6 || block_size == 0) {
-        throw FormatError("DsfDemuxer: invalid fmt");
-    }
-    data_off_      = data_off;
-    block_size_    = block_size;
-    block_index_   = 0;
-    channels_      = channels;
-    track_ = TrackInfo{};
-    track_.id           = 0;
-    track_.codec        = Codec::Dsd;
-    track_.channels     = channels;
-    track_.sample_rate  = static_cast<int>(sampling_freq);
-    track_.last_frame_size = block_size;
-}
-
 class DsfPacketDecoder final : public PacketDecoder {
 public:
     void configure(const TrackInfo& info) override {
         info_ = info;
-        const u32 dsd_rate = static_cast<u32>(
-            info.sample_rate > 0 ? info.sample_rate : 2822400);
+        u32 dsd_rate = 2822400;
+if (info.extradata.size() >= 4)
+dsd_rate = bytes::rd_le32(info.extradata.data());
         const int block = static_cast<int>(
             info.last_frame_size.value_or(4096u));
         state_.configure(info.channels, block, dsd_rate);
@@ -813,9 +750,12 @@ void Mp4Demuxer::open(io::Source& src) {
 }
 
 std::optional<Packet> Mp4Demuxer::next_packet() {
-    if (active_track_ >= tracks_.size()) return std::nullopt;
-    auto& t = tracks_[active_track_];
-    if (sample_index_ >= t.samples.size()) return std::nullopt;
+    while (active_track_ < tracks_.size() &&
+sample_index_ >= tracks_[active_track_].samples.size()) {
+++active_track_; sample_index_ = 0; // advance to next track
+}
+if (active_track_ >= tracks_.size()) return std::nullopt;
+auto& t = tracks_[active_track_];
     const auto [off, len] = t.samples[sample_index_];
     if (off + len > data_.size()) {
         throw FormatError("Mp4Demuxer: sample extends past mdat");
@@ -835,8 +775,9 @@ std::optional<Packet> Mp4Demuxer::next_packet() {
         data_.begin() + static_cast<std::ptrdiff_t>(off),
         data_.begin() + static_cast<std::ptrdiff_t>(off + len));
     ++sample_index_;
-    current_sample_ = pkt.pts;
-    if (sample_index_ >= t.samples.size()) pkt.is_last = true;
+    current_sample_ = pkt.pts + pkt.duration;
+    if (active_track_ + 1 >= tracks_.size() &&
+sample_index_ >= t.samples.size()) pkt.is_last = true;
     return pkt;
 }
 
@@ -886,6 +827,7 @@ void configure(const TrackInfo& info) override {
         throw FormatError(
             "AlacPacketDecoder::configure: missing ALAC cookie");
     }
+    // API-EXTENSION: direct cookie injection for external callers.
     void set_cookie(const alac::Cookie& c) { cookie_ = c; configured_ = true; }
     encode::AudioBuffer decode(const Packet& pkt) override {
         if (!configured_) {

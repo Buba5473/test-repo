@@ -135,6 +135,15 @@ void property_lossless_roundtrip() {
         {16, 1, SigKind::Constant},
         {24, 1, SigKind::Noise},
         {24, 2, SigKind::Sine},
+        // full-range 32-bit and >2-channel coverage.
+        {32, 1, SigKind::Sine},
+        {32, 2, SigKind::Sine},
+        {32, 2, SigKind::Noise},
+        {32, 2, SigKind::SquareWave},
+        {20, 2, SigKind::Sine},
+        {12, 2, SigKind::Noise},
+        {16, 6, SigKind::Sine},
+        {24, 8, SigKind::AR1},
     };
     for (const auto& c : cases) {
         for (unsigned seed : {1u, 7u, 0xC0FFEEu}) {

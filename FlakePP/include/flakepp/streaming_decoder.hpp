@@ -75,8 +75,11 @@ public:
         flakepp::u64 first_error_offset = 0;
     };
 
-    void set_damage_policy(DamagePolicy p);
-    void set_damage_callback(DamageCallback cb);
+    // API-EXTENSION: implemented, not called by the codec/CLI today;
+// retained as a stable public extension point (set_damage_policy).
+void set_damage_policy(DamagePolicy p);
+    // API-EXTENSION: damage notification hook for external players/tools.
+void set_damage_callback(DamageCallback cb);
     void enable_md5_check(bool on = true);
     DecodeStats stats() const;
     flakepp::u32 last_frame_bits() const;
@@ -95,11 +98,10 @@ public:
 
     [[nodiscard]] const ProbeInfo& info() const noexcept { return info_; }
 
-    // seek() is always sample-accurate: it uses the file's
-    // own SEEKTABLE or a full frame index, then skips whole
-    // frames internally. A future SeekMode { Accurate, Fast }
-    // overload would let callers trade precision for speed.
-    // Deferred: no current caller needs approximate seek.
+    // seek() is frame-aligned (floor): it lands on the frame boundary
+// at or before the target. Use seek(target, SeekMode::Accurate) to
+// detect intra-frame targets via seek_failed(); RegionDecoder skips
+// the remainder for sample-accurate output.
     void seek(u64 target_sample);
     // SeekMode overload (Symphonia-inspired).
     //   Fast     — frame-aligned (same as the plain seek).

@@ -5,6 +5,7 @@
 
 #include "flakepp/partition.hpp"
 #include "flakepp/lpc.hpp"
+#include "flakepp/entropy.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -27,10 +28,26 @@ u64 merged_cost(std::span<const i32> samples,
         return std::numeric_limits<u64>::max() / 4;
     }
     if (merged_len < static_cast<std::size_t>(cfg.min_block_size)) {
-        return std::numeric_limits<u64>::max() / 4;
-    }
-
-    lpc::LpcResult lpc_res = lpc::find_best_lpc(
+return std::numeric_limits<u64>::max() / 4;
+}
+if (cfg.vbs_cheap_prefilter) {
+// zhao-A4: Method-2 pre-filter. All three costs use the SAME
+// cheap model so the comparison is internally consistent; a
+// 12.5% margin absorbs the ~4% model error (thesis fig. 5.6).
+const int ord = lpc_cfg.max_order > 0 ? lpc_cfg.max_order : 12;
+const int bps = cfg.bits_per_sample > 0 ? cfg.bits_per_sample : 16;
+const u64 ca = cheap_block_bits(
+    samples.subspan(a.offset, a.length), bps, ord);
+const u64 cb = cheap_block_bits(
+    samples.subspan(b.offset, b.length), bps, ord);
+const u64 cm = cheap_block_bits(
+    samples.subspan(a.offset, merged_len), bps, ord);
+const u64 sep = ca + cb;
+if (cm > sep + (sep >> 3)) {
+    return std::numeric_limits<u64>::max() / 4;
+}
+}
+lpc::LpcResult lpc_res = lpc::find_best_lpc(
         samples.subspan(a.offset, merged_len), lpc_cfg);
 
     if (out_lpc) *out_lpc = lpc_res;

@@ -100,7 +100,8 @@ namespace flac {
     inline constexpr int max_lpc_order_16bit_high = 16;
     inline constexpr int max_lpc_order_24bit  = 8;
     inline constexpr int max_rice_param       = 14;
-    inline constexpr int max_residual_bits    = 32;
+    // API-EXTENSION: format constant retained for external callers.
+inline constexpr int max_residual_bits    = 32;
     inline constexpr std::array<u8, 4> stream_marker = { 'f', 'L', 'a', 'C' };
 
     // Wire-format invariants (RFC 9639 §9): the FLAC frame header
@@ -275,6 +276,10 @@ struct Capabilities {
     bool avx2_compiled   = false;
     bool sse41_compiled  = false;
     bool mimalloc        = false;
+    // v9: build-gated encoder features. Mirrors
+    // FLAKEPP_ENABLE_EXTREME_BLOCKSIZE so CLI/tools can validate
+    // a flag before the expensive encode phase starts.
+    bool extreme_blocksize = false;
 };
 
 [[nodiscard]] Capabilities capabilities();
@@ -380,7 +385,6 @@ private:
 // lpc::block_size_for_rate() (see candidate_search.cpp).
 // Абсолютное значение без ветвления для горячих циклов энкодера.
 // Заменяет повторяющийся паттерн (x < 0) ? -x : x по всему проекту.
-// Inline utilities for future encoders.
 [[nodiscard]] inline i64 abs_i64(i32 v) noexcept {
     const i64 x = static_cast<i64>(v);
     return (x < 0) ? -x : x;
@@ -427,12 +431,22 @@ inline constexpr auto kBitWidthTable = make_bit_width_table();
 }
 
 // Количество бит для знакового значения в дополнительном коде.
-// callers; not used by the codec itself.
+// Used by BitWriter::write_signed's debug assert.
 [[nodiscard]] inline int bit_width_signed(i32 v) noexcept {
     if (v >= 0) return bit_width(static_cast<u32>(v)) + 1;
     return bit_width(static_cast<u32>(~v)) + 1;
 }
 
+// Shared trailing-zero count (OR of samples, then low zero bits).
+[[nodiscard]] inline int shared_trailing_zero_bits(std::span<const i32> samples) noexcept {
+if (samples.empty()) return 0;
+i32 acc = 0;
+for (i32 s : samples) acc |= s;
+if (acc == 0) return 0;
+int k = 0;
+while (k < 31 && ((acc >> k) & 1) == 0) ++k;
+return k;
+}
 // True iff every sample equals the first (true for an empty span).
 // Used by the encoder's subframe dispatch, the channel-bits estimator, and
 // the partitioner; replaces three independent copies.
@@ -461,11 +475,8 @@ inline constexpr auto kBitWidthTable = make_bit_width_table();
 // loop, which is what the encoder's partition arithmetic needs.
 // -----------------------------------------------------------------
 
-// deterministic utility for external callers.
-// floor(log2(v)) for v > 0. For v == 0 the result is
-// undefined (v - 1
-// never occurs in practice in Flake++, where partition counts start
-// at 1).
+// floor(log2(v)) for v > 0. Undefined for v == 0, which never
+// occurs in Flake++ (partition counts start at 1).
 // API-EXTENSION: deterministic integer helper retained for API stability
 [[nodiscard]] inline int log2_floor(u32 v) noexcept {
     return bit_width(v) - 1;
@@ -477,10 +488,8 @@ inline constexpr auto kBitWidthTable = make_bit_width_table();
     return (v <= 1) ? 0 : bit_width(v - 1);
 }
 
-// as a deterministic utility for external callers.
-// Smallest power of two >= v. Pure shift/or on the value,
-// so it is
-// a couple of instructions on every target. 1 for v <= 1.
+// Smallest power of two >= v. Pure shift/or, a couple of
+// instructions on every target. 1 for v <= 1.
 [[nodiscard]] inline u64 round_up_pow2(u64 v) noexcept {
     if (v <= 1) return 1;
     --v;

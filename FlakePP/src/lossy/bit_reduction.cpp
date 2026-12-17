@@ -112,18 +112,7 @@ double local_perceptual_complexity(std::span<const i32> samples,
 
 namespace {
 
-// FLAKEPP_PATCH:bit_reduction_use
-// Bonk-style round-half-away-from-zero division.
-// Replaces (x + round_off) / (1 << k) which has UB-adjacent
-// behaviour on negative values in some compilers.
-[[maybe_unused]] inline int round_div(int a, int b) noexcept {
-    return a < 0 ? -((-a + b / 2) / b) : (a + b / 2) / b;
-}
-
-// Floor-shift with sign correction (bonk.cc shift_down).
-[[maybe_unused]] inline int shift_down(int a, int b) noexcept {
-    return (a >> b) + (a < 0 ? 1 : 0);
-}
+// round_div / shift_down live in bonk.cpp (the only caller); unused copies removed.
 
 // Round-to-nearest and zero the low k bits. Single source
 // of truth for the masking logic that was previously
@@ -131,21 +120,27 @@ namespace {
 // run_shaping(). The dither adds an LSB alternating by
 // sample index to spread the quantization error.
 inline i32 round_mask_dither(i32 x, int k,
-                                               std::size_t idx) noexcept {
+                           std::size_t idx) noexcept {
     if (k <= 0) return x;
-    const i32 round_off = static_cast<i32>((1u << (k - 1)) - 1u);
-    const i32 mask = ~static_cast<i32>((1u << k) - 1u);
-    const i32 dither = static_cast<i32>(idx & 1u);
-    return static_cast<i32>((x + round_off + dither) & mask);
+    const i64 round_off = (i64{1} << (k - 1)) - 1;
+    const i64 mask = ~((i64{1} << k) - 1);
+    const i64 dither = static_cast<i64>(idx & 1u);
+    const i64 r = std::clamp<i64>(static_cast<i64>(x) + round_off + dither,
+                                  static_cast<i64>(INT32_MIN),
+                                  static_cast<i64>(INT32_MAX));
+    return static_cast<i32>(r & mask);
 }
 
 // Non-dithered variant (used where the caller owns the
 // dither pattern explicitly).
 inline i32 round_mask(i32 x, int k) noexcept {
     if (k <= 0) return x;
-    const i32 round_off = static_cast<i32>((1u << (k - 1)) - 1u);
-    const i32 mask = ~static_cast<i32>((1u << k) - 1u);
-    return static_cast<i32>((x + round_off) & mask);
+    const i64 round_off = (i64{1} << (k - 1)) - 1;
+    const i64 mask = ~((i64{1} << k) - 1);
+    const i64 r = std::clamp<i64>(static_cast<i64>(x) + round_off,
+                                  static_cast<i64>(INT32_MIN),
+                                  static_cast<i64>(INT32_MAX));
+    return static_cast<i32>(r & mask);
 }
 
 double noise_power_after(int k) {
@@ -176,18 +171,29 @@ ShapingState run_shaping(std::span<i32> samples, int k, bool shaping,
     i32 e1 = state.e1;
     i32 e2 = state.e2;
     if (k > 0) {
-        const i32 round_off = static_cast<i32>((1u << (k - 1)) - 1u);
-        const i32 mask = ~static_cast<i32>((1u << k) - 1u);
+        // at 32-bit full scale `x + round_off + dither` and
+        // `x + 2*e1 - e2` overflow i32 (signed overflow is UB). Compute in
+        // i64 and clamp; for in-range values the result is bit-identical
+        // to the previous i32 arithmetic.
+        const i64 round_off = (i64{1} << (k - 1)) - 1;
+        const i64 mask = ~((i64{1} << k) - 1);
+        const i64 qmin = static_cast<i64>(INT32_MIN);
+        const i64 qmax = static_cast<i64>(INT32_MAX);
         for (std::size_t i = 0; i < samples.size(); ++i) {
-            const i32 dither = static_cast<i32>(i & 1u);
-            const i32 x = shaping ? (samples[i] + 2 * e1 - e2)
-                                  : samples[i];
-            const i32 r = x + round_off + dither;
+            const i64 dither = static_cast<i64>(i & 1u);
+            const i64 base = static_cast<i64>(samples[i]);
+            const i64 shaped = shaping
+                ? std::clamp<i64>(base + 2 * static_cast<i64>(e1)
+                                       - static_cast<i64>(e2), qmin, qmax)
+                : base;
+            const i64 r = std::clamp<i64>(shaped + round_off + dither,
+                                          qmin, qmax);
             const i32 q = static_cast<i32>((r & mask) >> k);
             samples[i] = q;
             if (shaping) {
                 e2 = e1;
-                e1 = x - (q << k);
+                e1 = static_cast<i32>(std::clamp<i64>(
+                    shaped - (static_cast<i64>(q) << k), qmin, qmax));
             }
         }
     }
@@ -239,7 +245,7 @@ int refine_k_exhaustive(std::span<const i32> /*samples*/,
                         const Config& /*cfg*/) {
     if (base_k <= 0 || bits_per_sample <= 1) return base_k;
     const int k_lo = std::max(0, base_k - 1);
-    // exhaustive_k contract: only REDUCE k (make lossy
+    // only REDUCE k (make lossy
     // less aggressive). Never increase LSB zeroing.
     const int k_hi = base_k;
     if (k_lo == k_hi) return base_k;
@@ -528,7 +534,32 @@ int decide_wasted_bits_banded(std::span<const i32> samples,
                                    scalar_cfg);
     }
 
-    std::vector<i32> d1(samples.size());
+    if (cfg.use_haar_bands) {
+    // S-transform band split (integer, reversible front end).
+    const std::size_t m = samples.size() / 2;
+    std::vector<i32> ha(m), hd(m);
+    for (std::size_t i = 0; i < m; ++i) {
+        const i64 x = samples[2 * i];
+        const i64 y = samples[2 * i + 1];
+        ha[i] = static_cast<i32>((x + y) >> 1);
+        hd[i] = static_cast<i32>(x - y);
+    }
+    Config sub = cfg;
+    sub.use_banded_lsb = false;      // recursion guard
+    sub.use_haar_bands = false;
+    sub.use_psychoacoustic_cap = false;
+    sub.use_multiscale_psycho = false;
+    sub.use_vad_gate = false;
+    sub.use_a_weighting = false;
+    sub.use_spectral_weighting = false;
+    sub.use_gradient_lsb = false;
+    sub.use_parcor_noise_floor = false;
+    sub.exhaustive_k = false;
+    const int ka = decide_wasted_bits(ha, lpc, bits_per_sample, sub);
+    const int kd = decide_wasted_bits(hd, lpc, bits_per_sample, sub);
+    return std::min(ka, kd);
+}
+std::vector<i32> d1(samples.size());
     std::vector<i32> d2(samples.size());
     d1[0] = samples[0];
     for (std::size_t i = 1; i < samples.size(); ++i) {

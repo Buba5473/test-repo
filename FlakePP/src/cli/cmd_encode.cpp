@@ -1,63 +1,8 @@
-// Flake++ — main.cpp
+// Flake++ — cmd_encode.cpp
 // Единый CLI с подкомандами: encode, recompress, split, info, verify,
 // cpu, version. SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "flakepp/core.hpp"
-#include "flakepp/region_decoder.hpp"
-#include "flakepp/encode.hpp"
-#include "flakepp/encode/lossy_config.hpp"
-#include "flakepp/recompress.hpp"
-#include "flakepp/simd.hpp"
-#include "flakepp/decode.hpp"
-#include "flakepp/stereo.hpp"
-#include <iterator>
-#if defined(_WIN32)
-#  include <io.h>
-#else
-#  include <unistd.h>
-#endif
-#include "flakepp/metadata.hpp"
-#include "flakepp/split.hpp"
-#include "flakepp/config.hpp"
-#include "flakepp/glob.hpp"
-#include "flakepp/signal.hpp"
-#include "flakepp/i18n.hpp"
-#include "flakepp/presets.hpp"
-#include "flakepp/replaygain.hpp"
-#include "self_test.hpp"
-#include "flakepp/wav_writer.hpp"
-#include "flakepp/ogg.hpp"
-#include "flakepp/cue.hpp"
-#include "flakepp/lossy/hybrid.hpp"
-#include "flakepp/io.hpp"
-#include "flakepp/aiff.hpp"
-#include "flakepp/caf.hpp"
-#include "flakepp/intermediate/decoder.hpp"
-#include "flakepp/intermediate/ape.hpp"
-#include "flakepp/intermediate/tak.hpp"
-#include "flakepp/metadata/wave_metadata.hpp"
-
-#include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <cctype>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <filesystem>
-#include <fstream>
-#include <iostream>
-#include <map>
-#include <set>
-#include <optional>
-#include <string>
-#include <string_view>
-#include <vector>
-
-#include "options.hpp"
-#include "output.hpp"
-#include "batch.hpp"
-#include "commands.hpp"
+#include "cli_common.hpp"
 
 namespace flakepp::cli {
 namespace fs = std::filesystem;
@@ -251,6 +196,7 @@ int cmd_encode(const Options& opt) {
         else if (opt.rice_estimator == "histogram") mode = RE::Histogram;
         else if (opt.rice_estimator == "adaptive") mode = RE::Adaptive;
         else if (opt.rice_estimator == "recursive") mode = RE::Recursive;
+else if (opt.rice_estimator == "variance") mode = RE::Variance;
         cfg.lpc.rice_estimator = mode;
     }
     if (opt.stochastic_lpc || opt.profile.empty())
@@ -264,6 +210,7 @@ int cmd_encode(const Options& opt) {
         else if (opt.vbs_strategy == "gasc")    vs = VS::Gasc;
         else if (opt.vbs_strategy == "gset")    vs = VS::Gset;
         else if (opt.vbs_strategy == "chunk")   vs = VS::Chunk;
+else if (opt.vbs_strategy == "extreme") vs = VS::Extreme;
         else fail("--vbs-strategy: unknown strategy: " +
                   opt.vbs_strategy);
         if (opt.profile.empty() || opt.explicit_flags.count("--vbs-strategy"))
@@ -297,6 +244,15 @@ int cmd_encode(const Options& opt) {
     if (opt.profile.empty() || opt.explicit_flags.count("--variable-block"))
             cfg.partition.allow_variable = opt.variable_block; // preset-guard:allow_variable
     cfg.partition.use_multiscale = opt.multiscale;
+if (opt.haar_changepoints) cfg.partition.use_haar_changepoints = true;
+if (opt.model_changepoints) {
+cfg.partition.use_model_changepoints = true;
+cfg.partition.use_multiscale = true;
+}
+cfg.dp_prefilter = opt.dp_prefilter;
+cfg.partition.dp_prefilter = opt.dp_prefilter;
+cfg.vbs_cheap_prefilter = opt.vbs_cheap_prefilter;
+cfg.partition.vbs_cheap_prefilter = opt.vbs_cheap_prefilter;
     if (opt.profile.empty() || opt.explicit_flags.count("--lookahead"))
             cfg.partition.lookahead_blocks = opt.lookahead; // preset-guard:lookahead
     if (!opt.hybrid_correction_path.empty()) {
@@ -405,8 +361,22 @@ int cmd_encode(const Options& opt) {
         }
     }
 
-        return cfg;
-    };
+        if (opt.haar_bands) {
+cfg.lossy = true;
+cfg.lossy_banded_lsb = true;
+cfg.lossy_haar_bands = true;
+}
+// v9-extreme-override: belt-and-braces. Even if explicit_flags
+// were filtered upstream, an explicit extreme request must win
+// over the preset's vbs_strategy / variable_block.
+if (opt.vbs_strategy == "extreme") {
+cfg.variable_block = true;
+cfg.partition.allow_variable = true;
+cfg.partition.vbs_strategy =
+flakepp::partition::VbsStrategy::Extreme;
+}
+return cfg;
+};
 
     auto cfg = make_cfg();
     // ReplayGain analysis (Flacon-inspired).
@@ -434,7 +404,23 @@ int cmd_encode(const Options& opt) {
         return 0;
     }
 
-    if (!use_stdin) ensure_input_exists(opt.input);
+    // v9-extreme-preflight: partition_extreme() would otherwise throw
+// only inside encode_buffer(), i.e. AFTER read_pcm() has loaded
+// the whole input. Reject before touching the file.
+if (cfg.partition.vbs_strategy ==
+        flakepp::partition::VbsStrategy::Extreme &&
+    !flakepp::capabilities().extreme_blocksize) {
+    fail("--extreme-blocksize: extreme block-size search is "
+         "disabled in this build; rebuild with "
+         "-DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON");
+}
+if (opt.stream &&
+    cfg.partition.vbs_strategy ==
+        flakepp::partition::VbsStrategy::Extreme) {
+    std::cerr << "flakepp: --stream ignores --extreme-blocksize "
+                 "(fixed block size only)\n";
+}
+if (!use_stdin) ensure_input_exists(opt.input);
     if (!use_stdout) {
         if (opt.output.empty()) fail("encode: missing output file");
         ensure_output_writable(opt.output, opt.force);
