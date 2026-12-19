@@ -259,6 +259,7 @@ int find_rice_param_recursive_stateful(std::span<const i32> residual,
         return std::clamp(state.current_k, min_param, max_param);
     }
     int k = std::clamp(state.current_k, min_param, max_param);
+const int entry_k = k;
     u64 total = 0;
     int count = 0;
     for (i32 r : residual) {
@@ -287,7 +288,12 @@ int find_rice_param_recursive_stateful(std::span<const i32> residual,
             : min_param;
         k = std::clamp(nk, min_param, max_param);
     }
-    state.current_k = k;
+    // Per-block slew limiter: carrying state across blocks must not let k
+// jump more than 2 levels on a sudden character change (quiet -> drum
+// break), mirroring the lossy path's "step down at most two levels".
+k = std::clamp(k, entry_k - 2, entry_k + 2);
+k = std::clamp(k, min_param, max_param);
+state.current_k = k;
     return k;
 }
 

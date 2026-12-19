@@ -121,6 +121,30 @@ void test_caf_rejects_float() {
     fs::remove(tmp);
 }
 
+void test_caf_real_spec_little_endian() {
+// Crafted per Apple CAF spec: mFormatFlags bit1 = little-endian.
+const flakepp::u8 raw[] = {
+'c','a','f','f', 0,1, 0,0,
+'d','e','s','c', 0,0,0,0,0,0,0,32,
+0x40,0xE5,0x88,0,0,0,0,0,
+'l','p','c','m',
+0,0,0,2,
+0,0,0,2, 0,0,0,1, 0,0,0,1, 0,0,0,16,
+'d','a','t','a', 0,0,0,0,0,0,0,8,
+0,0,0,0,
+0xE8,0x03, 0x18,0xFC};
+const auto tmp = fs::temp_directory_path() / "flakepp_caf_le.caf";
+{ std::ofstream o(tmp, std::ios::binary);
+o.write(reinterpret_cast<const char*>(raw), sizeof(raw)); }
+const auto a = flakepp::caf::read_caf(tmp);
+CHECK(a.bits_per_sample == 16);
+CHECK(a.total_frames == 2);
+if (a.samples.size() == 2) {
+CHECK(a.samples[0] == 1000);
+CHECK(a.samples[1] == -1000);
+}
+fs::remove(tmp);
+}
 } // namespace
 
 int main() {
@@ -131,6 +155,7 @@ int main() {
     test_pcm_open_caf();
     test_read_pcm_caf();
     test_caf_rejects_float();
+test_caf_real_spec_little_endian();
     if (test_util::failures() == 0) {
         std::printf("test_caf: OK\n");
         return 0;

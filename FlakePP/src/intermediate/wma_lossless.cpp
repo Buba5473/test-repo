@@ -44,6 +44,7 @@ constexpr u8 kFilePropsGuid[16] = {
 };
 
 using flakepp::bytes::rd_le32;
+using flakepp::bytes::rd_le16;
 using flakepp::bytes::rd_le64;
 
 struct AsfAudio {
@@ -51,6 +52,8 @@ struct AsfAudio {
     std::size_t payload_size = 0;
     int channels = 0, bits_per_sample = 0, sample_rate = 0;
     u32 format_tag = 0;
+u32 packet_size = 0;
+u8 stream_number = 1;
 };
 
 // ASF Stream Properties Object GUID: B7DC0791-A9B7-11CF-8EE6-00C00C205365
@@ -103,7 +106,11 @@ AsfAudio walk_asf(std::span<const u8> data) {
             static_cast<std::size_t>(obj_size) - 24;
         const u8* body = data.data() + body_off;
 
-        if (std::memcmp(guid, kStreamPropsGuid, 16) == 0 && body_size >= 54) {
+        if (std::memcmp(guid, kFilePropsGuid, 16) == 0 && body_size >= 76) {
+const u32 mn = rd_le32(body + 68), mx = rd_le32(body + 72);
+if (mn > 0 && mn == mx) out.packet_size = mn;
+}
+if (std::memcmp(guid, kStreamPropsGuid, 16) == 0 && body_size >= 54) {
             // Stream Type GUID at body+0; Audio Media = F8699E40-...
             if (std::memcmp(body, kAudioMediaGuid, 16) == 0) {
                 const u32 ts_len = rd_le32(body + 40);
@@ -115,6 +122,7 @@ AsfAudio walk_asf(std::span<const u8> data) {
                         static_cast<int>(rd_le32(wfx + 4));
                     out.bits_per_sample =
                         u16(wfx[14]) | (u16(wfx[15]) << 8);
+out.stream_number = static_cast<u8>(bytes::rd_le16(body + 48) & 0x7F);
                 }
             }
         }
@@ -149,6 +157,46 @@ AsfAudio walk_asf(std::span<const u8> data) {
     return out;
 }
 
+// Reassemble ASF Data Object packets into a continuous payload stream.
+// Handles single- and multiple-payload packets (uncompressed payloads);
+// replicated data (stream 0) is skipped.
+static std::vector<u8> reassemble_payloads(std::span<const u8> data,
+const AsfAudio& asf) {
+std::vector<u8> out;
+if (asf.packet_size == 0) {
+out.assign(asf.payload, asf.payload + asf.payload_size);
+return out;
+}
+std::size_t pos = 0;
+while (pos + asf.packet_size <= asf.payload_size) {
+const u8* pkt = asf.payload + pos;
+pos += asf.packet_size;
+std::size_t p = 1; // error-correction flags byte
+if (p >= asf.packet_size) break;
+const u8 info = pkt[p++];
+const bool multiple = (info & 0x80u) != 0;
+const int len_type = (info >> 5) & 0x03;
+auto read_len = [&](std::size_t& q) -> u32 {
+u32 v = 0;
+if (len_type == 1) { v = pkt[q]; q += 1; }
+else if (len_type == 2) { v = bytes::rd_le16(pkt + q); q += 2; }
+else { v = rd_le32(pkt + q); q += 4; }
+return v;
+};
+const int count = multiple ? (info & 0x3Fu) : 1;
+for (int i = 0; i < count && p < asf.packet_size; ++i) {
+const u8 stream = pkt[p++] & 0x7F;
+read_len(p);                    // media object number
+if (multiple) read_len(p);      // payload offset
+const u32 plen = read_len(p);   // payload length
+if (stream == 0) { p += plen; continue; }
+if (stream == asf.stream_number && p + plen <= asf.packet_size)
+out.insert(out.end(), pkt + p, pkt + p + plen);
+p += plen;
+}
+}
+return out;
+}
 i32 decode_residue(BitReader& br, int& k, int bps, int& history) {
     u32 unary = 0;
     while (unary < 15 && br.read(1) == 0) ++unary;
@@ -177,11 +225,7 @@ i32 decode_residue(BitReader& br, int& k, int bps, int& history) {
 // MCLMS: cross-channel multi-channel LMS predictor.
 // ---------------------------------------------------------------------------
 
-static int ceil_log2(int v) {
-    int n = 0;
-    while ((1 << n) < v) ++n;
-    return n;
-}
+// ceil_log2 lives in core.hpp as log2_ceil(); use it instead of a copy.
 
 void decode_mclms(BitReader& br, DecodeCtx& s) {
     s.mclms_order   = (static_cast<int>(br.read(4)) + 1) * 2;
@@ -189,7 +233,8 @@ void decode_mclms(BitReader& br, DecodeCtx& s) {
     if (br.read(1) == 0) {
         return;
     }
-    const int cbits = ceil_log2(s.mclms_scaling + 1);
+    const int cbits = flakepp::log2_ceil(
+    static_cast<u32>(s.mclms_scaling + 1));
     const int send_coef_bits = static_cast<int>(br.read(cbits)) + 2;
     const int order = s.mclms_order;
     const int nc    = s.channels;
@@ -375,8 +420,15 @@ void decode_frame(BitReader& br, DecodeCtx& s,
         auto& dst = out_planes[static_cast<std::size_t>(c)];
         dst.reserve(dst.size() + n);
         for (std::size_t i = 0; i < n; ++i) {
-            dst.push_back(
-                s.ch[static_cast<std::size_t>(c)].residues[i]);
+            const i64 v = s.ch[static_cast<std::size_t>(c)].residues[i];
+const i64 lim = i64{1} << (bps - 1);
+if (v < -lim || v > lim - 1) {
+    s.diverged = true;
+    throw FlakeError("wma_lossless: reconstructed sample out of "
+                     "range (predictor divergence)",
+                     ErrorCode::Verification);
+}
+dst.push_back(static_cast<i32>(v));
         }
     }
 }
@@ -389,8 +441,30 @@ void parse_frame_header(BitReader& br, DecodeCtx& s) {
     for (int c = 0; c < s.channels; ++c) {
         ChannelState& cs = s.ch[c];
         cs.is_channel_coded = br.read(1) != 0;
-        cs.cdlms_ttl = static_cast<int>(br.read(4));
-        cs.cdlms.resize(static_cast<std::size_t>(cs.cdlms_ttl));
+        cs.cdlms_ttl = static_cast<int>(br.read(4)) + 1;
+if (cs.cdlms_ttl > 16) {
+    s.diverged = true;
+    throw FlakeError("wma: implausible CDLMS filter count",
+                     ErrorCode::Verification);
+}
+cs.cdlms.resize(static_cast<std::size_t>(cs.cdlms_ttl));
+// Per-filter header: order = 1 << 4 bits, scaling = 4 bits,
+// coefficient width = 4 bits + 1, then `order` signed coefficients.
+// STUB(corpus): field widths follow the public FFmpeg layout but
+// have not been validated against a reference WMA Lossless corpus.
+for (auto& f : cs.cdlms) {
+    f.order   = 1 << static_cast<int>(br.read(4));
+    f.scaling = static_cast<int>(br.read(4));
+    const int cbits = static_cast<int>(br.read(4)) + 1;
+    if (f.order < 1 || f.order > LmsFilter::kMaxOrder ||
+        f.scaling > 15 || cbits > 16) {
+        s.diverged = true;
+    throw FlakeError("wma: implausible CDLMS filter header",
+                     ErrorCode::Verification);
+    }
+    for (int i = 0; i < f.order; ++i)
+        f.coefs[i] = static_cast<i16>(br.read_signed(cbits));
+}
         cs.acfilter_order = static_cast<int>(br.read(4)) + 1;
         cs.acfilter_scaling = static_cast<int>(br.read(4));
         for (int i = 0; i < cs.acfilter_order; ++i) {
@@ -419,28 +493,27 @@ encode::AudioBuffer decode(std::span<const u8> data) {
     std::memset(s.mclms_updates, 0, sizeof(s.mclms_updates));
     s.mclms_recent = 0;
 
-    BitReader br(asf.payload, asf.payload_size);
+    const auto payload = reassemble_payloads(data, asf);
+BitReader br(payload.data(), payload.size());
     std::vector<std::vector<i32>> out_planes(
         static_cast<std::size_t>(asf.channels));
     while (!br.eof()) {
         try {
             parse_frame_header(br, s);
-for (const auto& cs : s.ch) {
-if (cs.cdlms_ttl > 0) {
-throw FormatError(
-"wma_lossless: CDLMS coefficient parsing and ASF packetization are "
-"not implemented; refusing to emit incorrect audio "
-"(experimental decoder)");
-}
-}
+// CDLMS headers are now parsed (see parse_frame_header); the
+// cascade runs in decode_frame(). Range validation below is the
+// fail-safe against predictor divergence.
             constexpr std::size_t kSubframe = 2048;
             for (int c = 0; c < s.channels; ++c) {
                 s.ch[c].residues.assign(kSubframe, 0);
             }
             decode_frame(br, s, out_planes);
         } catch (const FormatError&) {
-            break;
-        }
+    // A clean frame boundary ends the stream; a divergence must
+    // surface, not silently truncate the output.
+    if (s.diverged) throw;
+    break;
+}
     }
     if (out_planes.empty() || out_planes[0].empty()) {
         throw FormatError(

@@ -106,8 +106,8 @@ int decide_wasted_bits(std::span<const i32> samples,
 // Round-to-nearest then clear the low k bits of every sample.
 // Elementary primitive. The encoder uses
 // quantize_with_shaping() for the full pipeline.
-// API-EXTENSION: implemented, not called by the codec/CLI today;
-// retained as a stable public extension point (zero_lsb).
+// FUTURE-API: implemented, not called by the codec/CLI today;
+// stable public extension point (zero_lsb).
 void zero_lsb(std::span<i32> samples, int k);
 
 // Stateful [2, -1] error-feedback state. Thread across

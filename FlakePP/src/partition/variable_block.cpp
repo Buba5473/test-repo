@@ -31,7 +31,7 @@ u64 merged_cost(std::span<const i32> samples,
 return std::numeric_limits<u64>::max() / 4;
 }
 if (cfg.vbs_cheap_prefilter) {
-// zhao-A4: Method-2 pre-filter. All three costs use the SAME
+// Method-2 pre-filter. All three costs use the SAME
 // cheap model so the comparison is internally consistent; a
 // 12.5% margin absorbs the ~4% model error (thesis fig. 5.6).
 const int ord = lpc_cfg.max_order > 0 ? lpc_cfg.max_order : 12;

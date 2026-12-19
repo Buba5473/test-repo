@@ -256,11 +256,10 @@ src/core/process.cpp
     src/intermediate/tak_decode.cpp
     src/metadata/wave_metadata.cpp)
 
-# Zhao-2007 B1: extreme block-size search. Exactly one of the two
-# TUs defines partition_extreme(); the other compiles to nothing.
+# Zhao-2007 B1: extreme block-size search. One TU; the #else branch
+# provides the throwing fallback when the option is OFF.
 list(APPEND FLAKEPP_SOURCES
-     src/partition/extreme_blocksize.cpp
-     src/partition/extreme_blocksize_stub.cpp)
+src/partition/extreme_blocksize.cpp)
 
 if(FLAKEPP_BUILD_SHARED)
     add_library(flakepp_lib SHARED ${FLAKEPP_SOURCES})
@@ -282,9 +281,10 @@ endif()
 # and let downstream builds link only the formats they need.
 if(FLAKEPP_INTERMEDIATE_ALAC)
     add_library(flakepp_intermediate_alac OBJECT
-        src/intermediate/alac.cpp)
-    target_include_directories(flakepp_intermediate_alac PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+            src/intermediate/alac.cpp)
+        target_include_directories(flakepp_intermediate_alac PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    flakepp_set_warnings(flakepp_intermediate_alac)
     target_sources(flakepp_lib PRIVATE
         $<TARGET_OBJECTS:flakepp_intermediate_alac>)
     target_compile_definitions(flakepp_lib PUBLIC
@@ -295,9 +295,10 @@ else()
 endif()
 if(FLAKEPP_INTERMEDIATE_WAVPACK)
     add_library(flakepp_intermediate_wavpack OBJECT
-        src/intermediate/wavpack.cpp)
-    target_include_directories(flakepp_intermediate_wavpack PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+            src/intermediate/wavpack.cpp)
+        target_include_directories(flakepp_intermediate_wavpack PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    flakepp_set_warnings(flakepp_intermediate_wavpack)
     target_sources(flakepp_lib PRIVATE
         $<TARGET_OBJECTS:flakepp_intermediate_wavpack>)
     target_compile_definitions(flakepp_lib PUBLIC
@@ -308,10 +309,11 @@ else()
 endif()
 if(FLAKEPP_INTERMEDIATE_MONKEY)
     add_library(flakepp_intermediate_ape OBJECT
-        src/intermediate/ape.cpp
-        src/intermediate/ape_tag.cpp)
-    target_include_directories(flakepp_intermediate_ape PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+            src/intermediate/ape.cpp
+            src/intermediate/ape_tag.cpp)
+        target_include_directories(flakepp_intermediate_ape PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    flakepp_set_warnings(flakepp_intermediate_ape)
     target_sources(flakepp_lib PRIVATE
         $<TARGET_OBJECTS:flakepp_intermediate_ape>)
     target_compile_definitions(flakepp_lib PUBLIC
@@ -323,9 +325,10 @@ endif()
 
 if(FLAKEPP_INTERMEDIATE_WMA)
     add_library(flakepp_intermediate_wma OBJECT
-        src/intermediate/wma_lossless.cpp)
-    target_include_directories(flakepp_intermediate_wma PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+            src/intermediate/wma_lossless.cpp)
+        target_include_directories(flakepp_intermediate_wma PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    flakepp_set_warnings(flakepp_intermediate_wma)
     target_sources(flakepp_lib PRIVATE
         $<TARGET_OBJECTS:flakepp_intermediate_wma>)
     target_compile_definitions(flakepp_lib PUBLIC
@@ -336,9 +339,10 @@ else()
 endif()
 if(FLAKEPP_INTERMEDIATE_TTA)
     add_library(flakepp_intermediate_tta OBJECT
-        src/intermediate/tta.cpp)
-    target_include_directories(flakepp_intermediate_tta PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+            src/intermediate/tta.cpp)
+        target_include_directories(flakepp_intermediate_tta PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    flakepp_set_warnings(flakepp_intermediate_tta)
     target_sources(flakepp_lib PRIVATE
         $<TARGET_OBJECTS:flakepp_intermediate_tta>)
     target_compile_definitions(flakepp_lib PUBLIC
@@ -349,9 +353,10 @@ else()
 endif()
 if(FLAKEPP_INTERMEDIATE_DSD)
     add_library(flakepp_intermediate_dsd OBJECT
-        src/intermediate/dsd.cpp)
-    target_include_directories(flakepp_intermediate_dsd PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/include)
+            src/intermediate/dsd.cpp)
+        target_include_directories(flakepp_intermediate_dsd PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    flakepp_set_warnings(flakepp_intermediate_dsd)
     target_sources(flakepp_lib PRIVATE
         $<TARGET_OBJECTS:flakepp_intermediate_dsd>)
     target_compile_definitions(flakepp_lib PUBLIC
@@ -364,6 +369,7 @@ add_library(flakepp_intermediate_multichannel OBJECT
     src/intermediate/multichannel.cpp)
 target_include_directories(flakepp_intermediate_multichannel PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
+flakepp_set_warnings(flakepp_intermediate_multichannel)
 target_sources(flakepp_lib PRIVATE
     $<TARGET_OBJECTS:flakepp_intermediate_multichannel>)
 
@@ -371,6 +377,7 @@ add_library(flakepp_intermediate_shorten OBJECT
     src/intermediate/shorten.cpp)
 target_include_directories(flakepp_intermediate_shorten PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
+flakepp_set_warnings(flakepp_intermediate_shorten)
 target_sources(flakepp_lib PRIVATE
     $<TARGET_OBJECTS:flakepp_intermediate_shorten>)
 target_compile_definitions(flakepp_lib PUBLIC
@@ -381,6 +388,7 @@ add_library(flakepp_intermediate_tak OBJECT
     src/intermediate/tak.cpp)
 target_include_directories(flakepp_intermediate_tak PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
+flakepp_set_warnings(flakepp_intermediate_tak)
 target_sources(flakepp_lib PRIVATE
     $<TARGET_OBJECTS:flakepp_intermediate_tak>)
 target_compile_definitions(flakepp_lib PUBLIC
@@ -391,6 +399,7 @@ add_library(flakepp_intermediate_bonk OBJECT
     src/intermediate/bonk.cpp)
 target_include_directories(flakepp_intermediate_bonk PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include)
+flakepp_set_warnings(flakepp_intermediate_bonk)
 target_sources(flakepp_lib PRIVATE
     $<TARGET_OBJECTS:flakepp_intermediate_bonk>)
 target_compile_definitions(flakepp_lib PUBLIC

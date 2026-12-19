@@ -87,6 +87,7 @@ void test_glob() {
     CHECK(!matches("**/skip/**", "x/other/y.flac"));
     CHECK(matches("a?c", "abc"));
     CHECK(!matches("a?c", "ac"));
+CHECK(!matches("a?c", "a/c")); // ? must not cross /
 }
 
 void test_config_parser() {

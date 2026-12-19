@@ -24,10 +24,10 @@ int pick_container_bits(int bits) {
     return 32;
 }
 
-WavHeader compute_header(std::size_t n_samples, int channels, int bits) {
+WavHeader compute_header(std::size_t n_samples, int channels, int bits, u32 mask) {
     WavHeader h;
     h.container_bits = pick_container_bits(bits);
-    h.extensible = (bits != h.container_bits);
+    h.extensible = (bits != h.container_bits) || (mask != 0);
 
     const std::size_t bytes_per_sample =
         static_cast<std::size_t>(h.container_bits / 8);
@@ -109,9 +109,8 @@ std::vector<u8> build_bytes(std::span<const i32> samples,
         throw FormatError("wav_writer: unsupported bits_per_sample");
     }
 
-    const WavHeader h = compute_header(samples.size(),
-                                        opts.channels,
-                                        opts.bits_per_sample);
+    const WavHeader h = compute_header(samples.size(), opts.channels,
+opts.bits_per_sample, opts.channel_mask);
     const u16 block_align = static_cast<u16>(
         (h.container_bits / 8) * opts.channels);
     const u32 byte_rate = static_cast<u32>(opts.sample_rate) *
@@ -154,7 +153,7 @@ std::vector<u8> build_bytes(std::span<const i32> samples,
         bytes::append_le16(out, 22);  // cbSize
         bytes::append_le16(out,
             static_cast<u16>(opts.bits_per_sample));
-        bytes::append_le32(out, 0);   // channelMask
+        bytes::append_le32(out, opts.channel_mask);
         // PCM subformat GUID.
         static constexpr u8 kPcmGuid[16] = {
             0x01, 0x00, 0x00, 0x00,

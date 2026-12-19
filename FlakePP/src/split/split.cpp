@@ -229,27 +229,29 @@ Stats split_image(const Config& cfg) {
         if (bounds[i].end > total_frames) bounds[i].end = total_frames;
         if (bounds[i].start > bounds[i].end) bounds[i].start = bounds[i].end;
     }// HTOA (Hidden Track One Audio): gap at image start.
-    if (!album.tracks.empty()
-        && album.tracks[0].has_pregap
-        && album.tracks[0].pregap_start_sample == 0
-        && bounds[0].start == 0) {
-        const u64 htoa_len = album.tracks[0].start_sample();
-        bool discard = false;
-        switch (cfg.htoa) {
-            case Config::HtoaPolicy::Keep:    break;
-            case Config::HtoaPolicy::Discard: discard = true; break;
-            case Config::HtoaPolicy::Threshold: {
-            const u64 threshold =
-                (cfg.htoa_threshold_ms > 0)
-                    ? static_cast<u64>(cfg.htoa_threshold_ms) *
-                          static_cast<u64>(si.sample_rate) / 1000
-                    : cfg.htoa_threshold_samples;
-            discard = htoa_len <= threshold;
-            break;
-        }
-        }
-        if (discard) bounds[0].start = album.tracks[0].start_sample();
-    }
+    bool htoa_keep = false;
+u64 htoa_len = 0;
+if (!album.tracks.empty()
+&& album.tracks[0].has_pregap
+&& album.tracks[0].pregap_start_sample == 0
+&& album.tracks[0].start_sample() > 0) {
+htoa_len = album.tracks[0].start_sample();
+switch (cfg.htoa) {
+case Config::HtoaPolicy::Keep: htoa_keep = true; break;
+case Config::HtoaPolicy::Discard: break;
+case Config::HtoaPolicy::Threshold: {
+const u64 threshold = (cfg.htoa_threshold_ms > 0)
+? static_cast<u64>(cfg.htoa_threshold_ms) *
+static_cast<u64>(si.sample_rate) / 1000
+: cfg.htoa_threshold_samples;
+htoa_keep = htoa_len > threshold;
+break;
+}
+}
+// Prepend mode starts track 1 at sample 0; skip the HTOA region unless
+// it is kept as a separate track. Append mode already starts at INDEX 01.
+if (!htoa_keep && bounds[0].start == 0) bounds[0].start = htoa_len;
+}
 
 
     if (!cfg.dry_run) {
@@ -293,7 +295,48 @@ Stats split_image(const Config& cfg) {
             cfg.output_dir / ".flakepp.journal");
     }
 
-    for (std::size_t i = 0; i < album.tracks.size(); ++i) {
+    if (htoa_keep && !cfg.dry_run) {
+const auto hpath = cfg.output_dir / "00 - HTOA.flac";
+bool write_it = true;
+if (std::filesystem::exists(hpath)) {
+if (cfg.overwrite == Config::Overwrite::Fail)
+throw IoError("split_image: output exists: " + hpath.string());
+if (cfg.overwrite == Config::Overwrite::Skip) write_it = false;
+}
+if (write_it) {
+decoder->seek(0);
+std::vector<flakepp::i32> hs;
+hs.reserve(static_cast<std::size_t>(htoa_len) * ch);
+u64 got = 0;
+while (got < htoa_len && !decoder->eof()) {
+auto fr = decoder->nextFrame();
+if (fr.channels == 0) break;
+const u64 take = std::min<u64>(
+static_cast<u64>(fr.block_size), htoa_len - got);
+hs.insert(hs.end(), fr.samples.begin(),
+fr.samples.begin() + static_cast<std::ptrdiff_t>(take * ch));
+got += take;
+}
+encode::AudioBuffer hb;
+hb.channels = si.channels; hb.bits_per_sample = si.bits_per_sample;
+hb.sample_rate = si.sample_rate; hb.total_frames = got;
+hb.samples = std::move(hs);
+auto hcfg = cfg.encoder;
+if (hcfg.block_size <= 0) hcfg.block_size = 4096;
+metadata::MetadataChain hc; metadata::VorbisComment hv;
+hv.set("TITLE", "HTOA"); hc.add_vorbis(std::move(hv));
+hcfg.metadata = std::move(hc);
+auto hf = encode::encode_buffer(hb, hcfg);
+if (jr) jr->record_created(hpath);
+io::atomic_write(hpath, hf);
+TrackResult ht;
+ht.number = 0; ht.title = "HTOA"; ht.output_path = hpath;
+ht.start_sample = 0; ht.length_samples = got; ht.output_bytes = hf.size();
+stats.tracks.push_back(std::move(ht));
+stats.total_output_bytes += hf.size();
+}
+}
+for (std::size_t i = 0; i < album.tracks.size(); ++i) {
         signal::check_cancelled();
         const auto& track = album.tracks[i];
         TrackResult tr;

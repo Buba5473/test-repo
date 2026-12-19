@@ -85,7 +85,17 @@ Album parse_text(std::string_view text, int sample_rate) {
     while (std::getline(stream, line)) {
         std::string_view sv = trim(line);
         if (sv.empty()) continue;
-        if (sv.size() >= 3 && sv.substr(0, 3) == "REM") continue;
+        if (sv.size() >= 3 && sv.substr(0, 3) == "REM") {
+// Standard CUE stores GENRE/DATE inside REM comments.
+const auto rest = trim(sv.substr(3));
+const auto sp2 = rest.find(' ');
+const auto key = sp2 == std::string_view::npos ? rest : rest.substr(0, sp2);
+const auto val = sp2 == std::string_view::npos
+? std::string_view{} : trim(rest.substr(sp2 + 1));
+if (key == "GENRE") album.genre = unquote(val);
+else if (key == "DATE") album.date = unquote(val);
+continue;
+}
         // FILE line: increment counter, image path itself is
         // ignored (we use --input-flac to select the source).
         if (sv.size() >= 4 && sv.substr(0, 4) == "FILE") {

@@ -294,6 +294,22 @@ struct ResidualEncodingOptions {
     bool allow_escape        = true; // A1: RFC 9639 §9.2.7
 };
 thread_local ResidualEncodingOptions g_res_opts;
+// Largest legal partition order for a block: partition_samples >= 16,
+// the partition count must divide the block, and the first partition
+// must still hold samples after the predictor warm-up (RFC 9639).
+// Uses core's log2_floor() for the upper bound instead of a shift loop.
+int max_partition_order_for(int block_size, int max_pred_order) {
+if (block_size < 16) return 0;
+int mo = std::min(15, flakepp::log2_floor(
+static_cast<u32>(block_size / 16)));
+while (mo > 0 && (block_size % (1 << mo) != 0 ||
+(block_size >> mo) < 16)) {
+--mo;
+}
+while (mo > 0 && (block_size >> mo) <= max_pred_order) --mo;
+return mo;
+}
+
 void write_residual(BitWriter& bw,
                     std::span<const i32> residual,
                     int block_size,
@@ -306,18 +322,12 @@ void write_residual(BitWriter& bw,
         throw FlakeError("write_residual: invalid block/order arity",
                          ErrorCode::Internal);
     }
-    int max_order = 0;
-    while (max_order < 15 &&
-           (block_size % (1 << (max_order + 1)) == 0) &&
-           ((block_size >> (max_order + 1)) >= 16)) {
-        ++max_order;
-    }
-    while (max_order > 0 && ((block_size >> max_order) <= order)) --max_order;
+    int max_order = max_partition_order_for(block_size, order);
     if (max_order > g_res_opts.max_partition_order) {
         max_order = g_res_opts.max_partition_order;
     }
-    entropy::PrefixRiceCostTable cost_table(
-        residual.subspan(static_cast<std::size_t>(order)));
+    thread_local entropy::PrefixRiceCostTable cost_table(std::span<const i32>{});
+cost_table.rebind(residual.subspan(static_cast<std::size_t>(order)));
     const auto plan = cost_table.best_residual_plan(
         static_cast<std::size_t>(block_size - order),
         static_cast<std::size_t>(order), max_order,
@@ -397,7 +407,7 @@ void write_subframe_lpc(BitWriter& bw,
 // ---------------------------------------------------------------------------
 
 int trailing_zero_bits(std::span<const i32> samples) {
-return flakepp::shared_trailing_zero_bits(samples); // dedup
+return flakepp::shared_trailing_zero_bits(samples);
 }
 
 void encode_channel(BitWriter& bw,
@@ -538,11 +548,8 @@ std::vector<u8> strip_streaminfo_and_seektable(std::span<const u8> serialized) {
 
     std::vector<u8> out;
     for (std::size_t i = 0; i < blocks.size(); ++i) {
-        out.push_back(static_cast<u8>(blocks[i].first & 0x7F));
-        const u32 len = static_cast<u32>(blocks[i].second.size());
-        out.push_back(static_cast<u8>((len >> 16) & 0xFFu));
-        out.push_back(static_cast<u8>((len >>  8) & 0xFFu));
-        out.push_back(static_cast<u8>( len        & 0xFFu));
+        metadata::append_block_header(out, blocks[i].first,
+        blocks[i].second.size());
         out.insert(out.end(), blocks[i].second.begin(), blocks[i].second.end());
     }
     return out;
@@ -668,7 +675,6 @@ std::vector<u8> build_extra_metadata(const EncoderConfig& cfg) {
         // that already carries one. A duplicate block would
         // waste ~8 KiB and confuse some tag readers.
         {
-            // dedup:enc-padding
 bool has_padding = false;
 std::size_t _pp = 0;
 while (auto _h = metadata::read_block_header(extra_meta, _pp)) {
@@ -684,11 +690,7 @@ if (_h->is_last) break;
         std::vector<u8> pad_blk;
         pad_blk.reserve(4 + pad);
         const bool pad_last = extra_meta.empty();
-        pad_blk.push_back(static_cast<u8>((pad_last ? 0x80u : 0x00u)
-                                          | 0x01u));
-        pad_blk.push_back(static_cast<u8>((pad >> 16) & 0xFFu));
-        pad_blk.push_back(static_cast<u8>((pad >>  8) & 0xFFu));
-        pad_blk.push_back(static_cast<u8>( pad        & 0xFFu));
+        metadata::append_block_header(pad_blk, 0x01, pad, pad_last);
         pad_blk.resize(4 + pad, 0);
         extra_meta.insert(extra_meta.end(),
                           pad_blk.begin(), pad_blk.end());
@@ -816,16 +818,8 @@ void write_stereo_lpc_pair(BitWriter& bw, const BlockPlan& pl,
     lpc::compute_residual(pl.sp.b, pl.ch_lpc[1].coeffs,
                           pl.ch_lpc[1].shift, res_b);
 
-    int max_po = 0;
-    while (max_po < 15 &&
-           (pl.bs % (1 << (max_po + 1)) == 0) &&
-           ((pl.bs >> (max_po + 1)) >= 16)) {
-        ++max_po;
-    }
-    const int max_order = std::max(order_a, order_b);
-    while (max_po > 0 && ((pl.bs >> max_po) <= max_order)) {
-        --max_po;
-    }
+    const int max_po =
+    max_partition_order_for(pl.bs, std::max(order_a, order_b));
 
     const auto shared =
         flakepp::entropy::best_shared_partition(
@@ -955,7 +949,6 @@ void emit_seektable(std::vector<u8>& output,
                     const AudioBuffer& audio,
                     const EncoderConfig& cfg) {
     if (cfg.write_seektable && cfg.seektable_points > 0) {
-        // dedup:enc-seek-walk1
 std::size_t mp = 4;
 while (auto h = metadata::read_block_header(output, mp)) {
 if (h->is_last) break;
@@ -993,7 +986,6 @@ if (h->is_last) break;
                 audio.total_frames);
             const auto body = metadata::seektable::serialize_body(picks);
 
-            // dedup:enc-seek-walk2
 std::size_t p2 = 4;
 while (auto h = metadata::read_block_header(output, p2)) {
 if (h->is_last) { output[h->header_offset] &= 0x7Fu; break; }
@@ -1001,11 +993,7 @@ if (h->is_last) { output[h->header_offset] &= 0x7Fu; break; }
 
             std::vector<u8> block;
             block.reserve(4 + body.size());
-            block.push_back(static_cast<u8>(0x80u | 0x03u));
-            const u32 blen = static_cast<u32>(body.size());
-            block.push_back(static_cast<u8>((blen >> 16) & 0xFF));
-            block.push_back(static_cast<u8>((blen >>  8) & 0xFF));
-            block.push_back(static_cast<u8>( blen        & 0xFF));
+            metadata::append_block_header(block, 0x03, body.size(), /*last=*/true);
             block.insert(block.end(), body.begin(), body.end());
 
             output.insert(output.begin()
@@ -1068,7 +1056,7 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
         audio.total_frames * static_cast<std::size_t>(audio.channels)) {
         throw FormatError("encode_buffer: sample count mismatch");
     }
-    // streaminfo-range-guard (RFC 9639 §8.2).
+    // (RFC 9639 §8.2).
     if (audio.sample_rate < 1 || audio.sample_rate > 1048575) {
         throw FormatError(
             "encode_buffer: sample_rate out of range (1..1048575)");
@@ -1090,7 +1078,7 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
     output.push_back('C');
     lpc::SearchConfig lpc_cfg = cfg.lpc;
     lpc_cfg.bits_per_sample = audio.bits_per_sample;
-    // precision-clamp: QLP field is 4 bits, usable 5..15.
+    // QLP field is 4 bits, usable 5..15.
     lpc_cfg.precision_bits = std::clamp(lpc_cfg.precision_bits, 5, 15);
     lpc_cfg.use_parcor_quant = cfg.use_parcor_quant;
     lpc_cfg.use_tap_quant = cfg.use_tap_quant;
@@ -1122,7 +1110,7 @@ std::vector<u8> encode_buffer(const AudioBuffer& audio,
         // to re-enable LPC on 32-bit data and break the
         // verbatim round-trip invariant on >24-bit files.
         if (audio.bits_per_sample > 24) {
-            lpc_cfg.max_order = 0; // 32-bit-verbatim: residuals may exceed i32
+            lpc_cfg.max_order = 0; // residuals may exceed i32
         }
         if (lpc_cfg.max_order < 1 &&
             audio.bits_per_sample <= 24) {
@@ -1243,7 +1231,22 @@ break;
     // in sequential mode to avoid seams in the noise envelope at
     // block boundaries. In parallel mode each block starts fresh.
     std::vector<lossy::ShapingState> shaping_state(
-        cfg.lossy ? ch : 0);
+    cfg.lossy ? ch : 0);
+    // Streaming carryover: when the caller owns a persistent state
+    // (StreamingEncoder), read/write it instead of the local vector so
+    // the [2,-1] envelope stays continuous across blocks. In parallel
+    // mode each worker gets a private scratch slot (no cross-thread race).
+    auto shape_at = [&](std::size_t c) -> lossy::ShapingState& {
+    if (sequential_planning && cfg.external_shaping_state &&
+    c < cfg.external_shaping_state->size()) {
+    return (*cfg.external_shaping_state)[c];
+    }
+    if (sequential_planning && c < shaping_state.size()) {
+    return shaping_state[c];
+    }
+    static thread_local lossy::ShapingState par_scratch;
+    return par_scratch;
+    };
 
     auto plan_block = [&](std::size_t idx) {
         const auto& blk = part.blocks[idx];
@@ -1256,10 +1259,7 @@ break;
             -> std::tuple<int, lpc::LpcResult,
                           lossy::ShapingState> {
             lossy::ShapingState state_out;
-            if (sequential_planning &&
-                channel_idx < shaping_state.size()) {
-                state_out = shaping_state[channel_idx];
-            }
+            state_out = shape_at(channel_idx);
 
             int w_total = trailing_zero_bits(buf);
             if (w_total > 0) {
@@ -1415,20 +1415,14 @@ pre_quant, rec, acfg);
                     pl.sp.a, pl.ch_bits[0], hint_a, 0);
                 pl.ch_wasted[0] = w0;
                 pl.ch_lpc[0]    = std::move(lr0);
-                if (sequential_planning &&
-                    !shaping_state.empty()) {
-                    shaping_state[0] = s0;
-                }
+                shape_at(0) = s0;
             }
             {
                 auto [w1, lr1, s1] = plan_channel(
                     pl.sp.b, pl.ch_bits[1], hint_b, 1);
                 pl.ch_wasted[1] = w1;
                 pl.ch_lpc[1]    = std::move(lr1);
-                if (sequential_planning &&
-                    shaping_state.size() > 1) {
-                    shaping_state[1] = s1;
-                }
+                shape_at(1) = s1;
             }
 
             // Lossy quantisation may use different wasted-bit counts
@@ -1463,10 +1457,7 @@ pre_quant, rec, acfg);
                     buf, audio.bits_per_sample, hint, c);
                 pl.ch_wasted[c] = w;
                 pl.ch_lpc[c]    = std::move(lr);
-                if (sequential_planning &&
-                    c < shaping_state.size()) {
-                    shaping_state[c] = s;
-                }
+                shape_at(c) = s;
             }
         }
     };
@@ -1609,11 +1600,7 @@ pre_quant, rec, acfg);
         chunks.head = audio.wave_head;
         chunks.tail = audio.wave_tail;
         const auto payload = metadata::wave_preserve::serialize(chunks);
-        const u32 plen = static_cast<u32>(payload.size());
-        extra_meta.push_back(0x02u);
-        extra_meta.push_back(static_cast<u8>((plen >> 16) & 0xFFu));
-        extra_meta.push_back(static_cast<u8>((plen >>  8) & 0xFFu));
-        extra_meta.push_back(static_cast<u8>( plen        & 0xFFu));
+        metadata::append_block_header(extra_meta, 0x02, payload.size());
         extra_meta.insert(extra_meta.end(),
                           payload.begin(), payload.end());
         metadata::finalize_last_flag(extra_meta);
@@ -1627,7 +1614,6 @@ pre_quant, rec, acfg);
         std::snprintf(mask_buf, sizeof(mask_buf), "0x%04X",
                       static_cast<unsigned>(audio.channel_mask));
         metadata::VorbisComment vc_mask;
-        // dedup:enc-vc-walk
 std::size_t hp = 0;
 while (auto h = metadata::read_block_header(extra_meta, hp)) {
 if (h->type == 4) {
@@ -1639,17 +1625,13 @@ if (h->is_last) break;
 }
         vc_mask.set("WAVEFORMATEXTENSIBLE_CHANNEL_MASK", mask_buf);
         std::vector<u8> new_meta;
-        // dedup:enc-vc-rebuild
 std::size_t rp = 0;
 bool vc_written = false;
 while (auto h = metadata::read_block_header(extra_meta, rp)) {
 if (h->type == 4) {
 if (!vc_written) {
 const auto vc_bytes = vc_mask.serialize();
-new_meta.push_back(0x04u);
-new_meta.push_back(static_cast<u8>((vc_bytes.size() >> 16) & 0xFFu));
-new_meta.push_back(static_cast<u8>((vc_bytes.size() >>  8) & 0xFFu));
-new_meta.push_back(static_cast<u8>( vc_bytes.size()        & 0xFFu));
+metadata::append_block_header(new_meta, 0x04, vc_bytes.size());
 new_meta.insert(new_meta.end(), vc_bytes.begin(), vc_bytes.end());
 vc_written = true;
 }
@@ -1662,10 +1644,7 @@ if (h->is_last) break;
 }
         if (!vc_written) {
             const auto vc_bytes = vc_mask.serialize();
-            new_meta.push_back(0x04u);
-            new_meta.push_back(static_cast<u8>((vc_bytes.size() >> 16) & 0xFFu));
-            new_meta.push_back(static_cast<u8>((vc_bytes.size() >>  8) & 0xFFu));
-            new_meta.push_back(static_cast<u8>( vc_bytes.size()        & 0xFFu));
+            metadata::append_block_header(new_meta, 0x04, vc_bytes.size());
             new_meta.insert(new_meta.end(), vc_bytes.begin(), vc_bytes.end());
         }
         extra_meta = std::move(new_meta);
@@ -1768,12 +1747,10 @@ bool verify_hybrid(const std::filesystem::path& flac_path,
                     std::span<const i32> original);
 } // namespace
 
-EncodeStats encode_file(const std::filesystem::path& input,
-                        const std::filesystem::path& output,
-                        const EncoderConfig& cfg) {
-    const auto t0 = std::chrono::steady_clock::now();
-
-    AudioBuffer audio = read_pcm(input);
+EncodeStats encode_buffer_to_file(const AudioBuffer& audio,
+const std::filesystem::path& output,
+const EncoderConfig& cfg) {
+const auto t0 = std::chrono::steady_clock::now();
 
     std::vector<u8> flac = encode_buffer(audio, cfg);
 
@@ -1841,6 +1818,12 @@ EncodeStats encode_file(const std::filesystem::path& input,
     }
 
     return stats;
+}
+
+EncodeStats encode_file(const std::filesystem::path& input,
+const std::filesystem::path& output,
+const EncoderConfig& cfg) {
+return encode_buffer_to_file(read_pcm(input), output, cfg);
 }
 
 // ---------------------------------------------------------------------------
@@ -2038,6 +2021,9 @@ struct StreamingEncoder::Impl {
     u64 frame_number = 0;
     u64 total_samples_written = 0;
     u64 total_frames_expected = 0;
+    // Lossy only: carried across encode_block() calls so the noise
+    // envelope has no seam at block boundaries.
+    std::vector<lossy::ShapingState> shaping_state;
     u32 min_block_size = 0xFFFFu;
     u32 max_block_size = 0;
     u32 min_frame_size = 0xFFFFFFu;
@@ -2159,6 +2145,9 @@ struct StreamingEncoder::Impl {
         block_cfg.metadata = std::nullopt;
         block_cfg.frame_number_offset = frame_number;
         block_cfg.threads = 1;
+        if (cfg.lossy && !shaping_state.empty()) {
+        block_cfg.external_shaping_state = &shaping_state;
+        }
 
         const auto mini_flac = encode_buffer(mini, block_cfg);
         const std::size_t audio_start = metadata::find_audio_start(mini_flac);
@@ -2185,7 +2174,7 @@ struct StreamingEncoder::Impl {
         if (cfg.lossy) {
 update_md5_decoded(mini_flac, audio_start);
 } else {
-// lossless-md5-fastpath: hash input directly, skip per-block re-decode
+// hash input directly, skip per-block re-decode
 const int bp = (bits + 7) / 8;
 std::vector<u8> raw(block.size() * static_cast<std::size_t>(bp));
 u8* dst = raw.data();
@@ -2308,6 +2297,10 @@ void StreamingEncoder::begin(int channels, int bits_per_sample,
     impl_->block_size = impl_->cfg.block_size > 0 ? impl_->cfg.block_size : 4096;
     impl_->cfg.block_size = impl_->block_size;
     impl_->total_frames_expected = total_frames_expected;
+    if (impl_->cfg.lossy) {
+    impl_->shaping_state.assign(static_cast<std::size_t>(channels),
+    lossy::ShapingState{});
+    }
     impl_->begun = true;
     impl_->write_header();
 }

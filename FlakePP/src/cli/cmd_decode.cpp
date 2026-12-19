@@ -3,6 +3,7 @@
 // cpu, version. SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "cli_common.hpp"
+#include "flakepp/intermediate/wavpack.hpp"
 
 namespace flakepp::cli {
 namespace fs = std::filesystem;
@@ -20,7 +21,25 @@ using flakepp::u64;
 // cmd_decode — FLAC (native or Ogg) -> WAV
 // ===========================================================================
 namespace {
+// Extract WAVEFORMATEXTENSIBLE_CHANNEL_MASK from the first VorbisComment.
+flakepp::u32 mask_from_flac(std::span<const flakepp::u8> blob) {
+try {
+const auto wk = flakepp::metadata::walk_metadata(blob);
+for (const auto& b : wk.blocks) {
+if (b.type != 4 || b.length < 4) continue;
+const auto vc = flakepp::metadata::VorbisComment::parse(
+std::span<const flakepp::u8>(blob.data() + b.offset + 4, b.length - 4));
+const auto m = vc.get("WAVEFORMATEXTENSIBLE_CHANNEL_MASK");
+if (m) return static_cast<flakepp::u32>(
+std::strtoul(m->c_str(), nullptr, 0));
+break;
+}
+} catch (...) {}
+return 0;
+}
+} // namespace
 
+namespace {
 flakepp::decode::DecodedStream decode_flac_bytes(
     std::vector<flakepp::u8> data, bool verify_md5) {
     // Skip ID3v2 prefix: taggers sometimes
@@ -74,7 +93,7 @@ flakepp::decode::DecodedStream decode_flac_bytes(
     if (verify_md5) {
         static constexpr flakepp::u8 kZeroMd5[16] = {};
         if (std::memcmp(si.md5.data(), kZeroMd5, 16) != 0) {
-            const auto raw = ds.raw_bytes(); // revive DecodedStream::raw_bytes()
+            const auto raw = ds.raw_bytes();
 flakepp::Md5 raw_md5;
 raw_md5.update(raw.data(), raw.size());
 const auto actual = raw_md5.finalize();
@@ -90,12 +109,38 @@ const auto actual = raw_md5.finalize();
 
 
 int cmd_decode(const Options& opt) {
-if (opt.max_decode_mem > 0) { // revive set_max_decode_allocation_bytes
+if (opt.max_decode_mem > 0) {
 flakepp::decode::set_max_decode_allocation_bytes(
 static_cast<std::size_t>(opt.max_decode_mem));
 }
     const bool use_stdin  = (opt.input == "-");
     const bool use_stdout = (opt.output == "-");
+// WavPack input: native decode, optionally lossless via .wvc correction.
+{
+bool is_wv = false;
+if (!use_stdin) {
+std::ifstream probe(opt.input, std::ios::binary);
+char m[4] = {};
+is_wv = probe.read(m, 4) && std::memcmp(m, "wvpk", 4) == 0;
+}
+if (is_wv) {
+std::vector<flakepp::u8> corr;
+if (!opt.hybrid_correction_path.empty())
+corr = flakepp::io::read_all(opt.hybrid_correction_path);
+auto src = flakepp::io::make_file_source(opt.input);
+const auto buf = flakepp::intermediate::wavpack::decode_stream(
+*src, std::span<const flakepp::u8>(corr.data(), corr.size()));
+flakepp::decode::WavWriteOptions ww;
+ww.channels = buf.channels; ww.bits_per_sample = buf.bits_per_sample;
+ww.sample_rate = buf.sample_rate; ww.channel_mask = buf.channel_mask;
+if (use_stdout) flakepp::decode::write_wav(std::cout, buf.samples, ww);
+else flakepp::decode::write_wav(opt.output, buf.samples, ww);
+if (!opt.quiet)
+std::printf("  decoded (WavPack) : %llu frames\n",
+static_cast<unsigned long long>(buf.total_frames));
+return 0;
+}
+}
     if (!use_stdin) ensure_input_exists(opt.input);
     if (!use_stdout) {
         if (opt.output.empty()) fail("decode: missing output file");
@@ -128,7 +173,20 @@ static_cast<std::size_t>(opt.max_decode_mem));
             blob.erase(blob.begin(),
                        blob.begin() + static_cast<std::ptrdiff_t>(id3));
         }
-        if (blob.size() < 4 || blob[0] != 'f' || blob[1] != 'L' ||
+        if (blob.size() >= 4 && std::memcmp(blob.data(), "MAC ", 4) == 0) {
+const auto ab = flakepp::intermediate::ape::decode_range(
+std::span<const flakepp::u8>(blob.data(), blob.size()), rs, re - rs);
+flakepp::decode::WavWriteOptions aw;
+aw.channels = ab.channels; aw.bits_per_sample = ab.bits_per_sample;
+aw.sample_rate = ab.sample_rate; aw.channel_mask = ab.channel_mask;
+if (use_stdout) flakepp::decode::write_wav(std::cout, ab.samples, aw);
+else flakepp::decode::write_wav(opt.output, ab.samples, aw);
+if (!opt.quiet)
+std::printf("  range decoded (APE): %llu frames\n",
+static_cast<unsigned long long>(ab.total_frames));
+return 0;
+}
+if (blob.size() < 4 || blob[0] != 'f' || blob[1] != 'L' ||
             blob[2] != 'a' || blob[3] != 'C') {
             fail("--decode-range: native FLAC only "
                  "(use 'flakepp ogg --action unwrap' first)");
@@ -152,6 +210,8 @@ static_cast<std::size_t>(opt.max_decode_mem));
         wopts.channels = ch;
         wopts.bits_per_sample = bps;
         wopts.sample_rate = sr;
+wopts.channel_mask = mask_from_flac(std::span<const flakepp::u8>(
+blob.data(), blob.size()));
         if (use_stdout) {
             flakepp::decode::write_wav(std::cout, out_samples, wopts);
         } else {
@@ -205,12 +265,16 @@ flakepp::decode::DecodedStream ds;
         wopts.sample_rate     = ds.sample_rate;
         // Restore original WAV non-PCM chunks if present.
         flakepp::metadata::wave_preserve::Chunks preserved;
+std::vector<flakepp::u8> src_blob;
+if (!use_stdin && (opt.preserve_wave || ds.channels > 2))
+src_blob = flakepp::io::read_all(opt.input);
+if (!src_blob.empty())
+wopts.channel_mask = mask_from_flac(std::span<const flakepp::u8>(
+src_blob.data(), src_blob.size()));
         if (opt.preserve_wave && !use_stdin) {
-            const auto flac_bytes = flakepp::io::read_all(opt.input);
             (void)flakepp::metadata::wave_preserve::extract_from_flac(
-                std::span<const flakepp::u8>(flac_bytes.data(),
-                                             flac_bytes.size()),
-                preserved);
+std::span<const flakepp::u8>(src_blob.data(), src_blob.size()),
+preserved);
         }
         if (use_stdout) {
             flakepp::decode::write_wav(std::cout, ds.samples, wopts);

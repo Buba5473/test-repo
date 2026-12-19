@@ -42,7 +42,6 @@ encode::AudioBuffer read_caf(std::span<const u8> data) {
 
     const int container_bits = hdr.container_bits;
     const int container_bytes = container_bits / 8;
-    const int shift = container_bits - hdr.valid_bits;
     const std::size_t frame_bytes = static_cast<std::size_t>(container_bytes)
                                   * static_cast<std::size_t>(hdr.channels);
     const std::size_t total_frames = pcm_size / frame_bytes;

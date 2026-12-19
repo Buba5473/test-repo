@@ -30,10 +30,8 @@ namespace flakepp::intermediate::alac {
 [[nodiscard]] encode::AudioBuffer probe_file(
     const std::filesystem::path& path);
 
-// Header-only probe: fills channels / bits_per_sample /
-// sample_rate / total_frames; leaves samples empty.
-// Falls back to full decode for formats whose header requires
-// walking complex containers (ALAC, WMA, DSD).
+// Span probe: decodes then drops samples (O(file)).
+// Use probe_file() for the header-only O(moov) path.
 [[nodiscard]] encode::AudioBuffer probe(std::span<const u8> data);
 
 } // namespace flakepp::intermediate::alac

@@ -24,10 +24,7 @@ void compute_residual(std::span<const i32> samples,
                       std::span<i32> residual) {
     const int order = static_cast<int>(coeffs.size());
     const std::size_t n = std::min(samples.size(), residual.size());
-    const std::size_t warmup = std::min<std::size_t>(
-        static_cast<std::size_t>(std::max(order, 0)), n);
-
-    for (std::size_t i = 0; i < warmup; ++i) residual[i] = 0;
+    const std::size_t warmup = detail::zero_warmup(residual, order, n);
 
     // Single source of truth for the 64-bit accumulation loop; also
     // called directly by the SIMD kernels to finish their tails.

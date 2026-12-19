@@ -31,9 +31,7 @@ void compute_residual_wide_avx2(std::span<const i32> samples,
     }
     const int order = static_cast<int>(coeffs.size());
     const std::size_t n = std::min(samples.size(), residual.size());
-    const std::size_t warmup = std::min<std::size_t>(
-        static_cast<std::size_t>(std::max(order, 0)), n);
-    for (std::size_t i = 0; i < warmup; ++i) residual[i] = 0;
+    const std::size_t warmup = detail::zero_warmup(residual, order, n);
     std::size_t i = warmup;
     for (; i + 4 <= n; i += 4) {
         __m256i acc = _mm256_setzero_si256();
@@ -76,34 +74,56 @@ if (shift < 0) {
         compute_residual_wide_avx2(samples, coeffs, shift, residual);
         return;
     }
-    const std::size_t warmup = std::min<std::size_t>(
-        static_cast<std::size_t>(std::max(order, 0)), n);
-
-    for (std::size_t i = 0; i < warmup; ++i) residual[i] = 0;
+    const std::size_t warmup = detail::zero_warmup(residual, order, n);
 
     const __m128i shift_v = _mm_cvtsi32_si128(shift);
 
     std::size_t i = warmup;
-    for (; i + 8 <= n; i += 8) {
-        __m256i acc = _mm256_setzero_si256();
-
-        for (int j = 0; j < order; ++j) {
-            const __m256i c = _mm256_set1_epi32(coeffs[static_cast<std::size_t>(j)]);
-            const __m256i s = _mm256_loadu_si256(
-                reinterpret_cast<const __m256i*>(
-                    samples.data() + i - static_cast<std::size_t>(j) - 1));
-            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(c, s));
-        }
-
-        if (shift > 0) {
-            acc = _mm256_sra_epi32(acc, shift_v);
-        }
-
-        const __m256i orig = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(samples.data() + i));
-        const __m256i res = _mm256_sub_epi32(orig, acc);
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(residual.data() + i), res);
-    }
+    // Two independent 8-wide output blocks per iteration. Each output
+            // keeps its own j-ordered sum, so results are bit-identical to the
+            // single-block loop; the two chains interleave to hide add latency.
+            for (; i + 16 <= n; i += 16) {
+                __m256i acc0 = _mm256_setzero_si256();
+                __m256i acc1 = _mm256_setzero_si256();
+                for (int j = 0; j < order; ++j) {
+                    const __m256i c = _mm256_set1_epi32(coeffs[static_cast<std::size_t>(j)]);
+                    const __m256i s0 = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(
+                            samples.data() + i - static_cast<std::size_t>(j) - 1));
+                    const __m256i s1 = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(
+                            samples.data() + i + 8 - static_cast<std::size_t>(j) - 1));
+                    acc0 = _mm256_add_epi32(acc0, _mm256_mullo_epi32(c, s0));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_mullo_epi32(c, s1));
+                }
+                if (shift > 0) {
+                    acc0 = _mm256_sra_epi32(acc0, shift_v);
+                    acc1 = _mm256_sra_epi32(acc1, shift_v);
+                }
+                const __m256i orig0 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(samples.data() + i));
+                const __m256i orig1 = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(samples.data() + i + 8));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(residual.data() + i),
+                                    _mm256_sub_epi32(orig0, acc0));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(residual.data() + i + 8),
+                                    _mm256_sub_epi32(orig1, acc1));
+            }
+            for (; i + 8 <= n; i += 8) {
+                __m256i acc = _mm256_setzero_si256();
+                for (int j = 0; j < order; ++j) {
+                    const __m256i c = _mm256_set1_epi32(coeffs[static_cast<std::size_t>(j)]);
+                    const __m256i s = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(
+                            samples.data() + i - static_cast<std::size_t>(j) - 1));
+                    acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(c, s));
+                }
+                if (shift > 0) acc = _mm256_sra_epi32(acc, shift_v);
+                const __m256i orig = _mm256_loadu_si256(
+                    reinterpret_cast<const __m256i*>(samples.data() + i));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(residual.data() + i),
+                                    _mm256_sub_epi32(orig, acc));
+            }
 
     ::flakepp::simd::detail::compute_residual_tail(
         samples, coeffs, shift, residual, i);

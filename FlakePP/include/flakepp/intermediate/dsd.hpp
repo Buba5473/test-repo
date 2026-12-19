@@ -10,6 +10,12 @@
 namespace flakepp::intermediate::dsd {
 enum class Container { Unknown, Dsf, Dff };
 [[nodiscard]] Container detect_container(std::span<const u8> head);
+
+// Decimation ratio and FIR length of the DSD->PCM projection. Exposed
+// so demuxers can compute exact per-block frame counts instead of
+// guessing (DsfDemuxer used to report pts == 0 for every packet).
+[[nodiscard]] int decimation_for_rate(u32 dsd_rate_hz) noexcept;
+[[nodiscard]] int fir_taps_for_decimation(int decim) noexcept;
 [[nodiscard]] encode::AudioBuffer decode(std::span<const u8> data);
 
 // Header-only probe: reads DSF/DFF chunk headers, returns

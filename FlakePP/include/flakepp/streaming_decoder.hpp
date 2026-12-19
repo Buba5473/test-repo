@@ -75,10 +75,10 @@ public:
         flakepp::u64 first_error_offset = 0;
     };
 
-    // API-EXTENSION: implemented, not called by the codec/CLI today;
-// retained as a stable public extension point (set_damage_policy).
+    // Damage policy for corrupt frames. `verify --details` selects Skip;
+// the default is Silence (zero-fill and continue).
 void set_damage_policy(DamagePolicy p);
-    // API-EXTENSION: damage notification hook for external players/tools.
+    // Damage notification hook; used by `verify --details` to report offsets.
 void set_damage_callback(DamageCallback cb);
     void enable_md5_check(bool on = true);
     DecodeStats stats() const;

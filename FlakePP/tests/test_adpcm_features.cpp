@@ -171,22 +171,38 @@ void test_spectral_weighting_changes_depth() {
 
 
 void test_rice_estimator_modes() {
-    std::vector<i32> r(2048);
-    std::mt19937 rng(123);
-    for (auto& v : r) v = static_cast<i32>(rng() % 4000) - 2000;
-    const int p_hist = flakepp::entropy::find_rice_param_histogram(r);
-    const int p_fast = flakepp::entropy::find_rice_param_fast(r);
-    const int p_adapt = flakepp::entropy::find_rice_param_adaptive(r);
-    CHECK(p_hist >= 0 && p_hist <= 14);
-    CHECK(p_fast >= 0 && p_fast <= 14);
-    CHECK(p_adapt >= 0 && p_adapt <= 14);
-    const auto c_hist = flakepp::entropy::rice_cost_exact(r, p_hist);
-    const auto c_fast = flakepp::entropy::rice_cost_exact(r, p_fast);
-    const auto c_adapt = flakepp::entropy::rice_cost_exact(r, p_adapt);
-    const auto c_min = std::min({c_hist, c_fast, c_adapt});
-    const auto c_max = std::max({c_hist, c_fast, c_adapt});
-    // All estimators should land within 10% of the cheapest.
-    CHECK(c_max <= c_min + c_min / 10);
+// Sparse + transient residual: mean-based (fast) and histogram genuinely
+// disagree here, unlike uniform noise where all estimators coincide.
+std::vector<i32> r(4096, 0);
+std::mt19937 rng(123);
+for (std::size_t i = 0; i < r.size(); i += 97)
+r[i] = static_cast<i32>(rng() % 2000000) - 1000000;
+const int p_hist = flakepp::entropy::find_rice_param_histogram(r);
+const int p_fast = flakepp::entropy::find_rice_param_fast(r);
+const int p_adapt = flakepp::entropy::find_rice_param_adaptive(r);
+CHECK(p_hist >= 0 && p_hist <= 14);
+CHECK(p_fast >= 0 && p_fast <= 14);
+CHECK(p_adapt >= 0 && p_adapt <= 14);
+const auto c_hist = flakepp::entropy::rice_cost_exact(r, p_hist);
+const auto c_fast = flakepp::entropy::rice_cost_exact(r, p_fast);
+const auto c_adapt = flakepp::entropy::rice_cost_exact(r, p_adapt);
+// Histogram must not be worse than the mean-based estimate on heavy tails.
+CHECK(c_hist <= c_fast);
+CHECK(c_hist <= c_adapt + c_adapt / 10);
+// On this heavy-tailed signal the estimators must actually differ.
+CHECK(p_hist != p_fast);
+// AR(1)-like stationary residual: all estimators stay near-optimal.
+std::vector<i32> ar(4096);
+double x = 0.0;
+for (auto& v : ar) { x = 0.95 * x + 0.05 * (static_cast<double>(rng() % 2000) - 1000.0); v = static_cast<i32>(x); }
+std::vector<i32> res(ar.size() - 1);
+for (std::size_t i = 1; i < ar.size(); ++i) res[i - 1] = ar[i] - ar[i - 1];
+const int q_hist = flakepp::entropy::find_rice_param_histogram(res);
+const int q_fast = flakepp::entropy::find_rice_param_fast(res);
+const auto cq_h = flakepp::entropy::rice_cost_exact(res, q_hist);
+const auto cq_f = flakepp::entropy::rice_cost_exact(res, q_fast);
+const auto cq_min = std::min(cq_h, cq_f);
+CHECK(std::max(cq_h, cq_f) <= cq_min + cq_min / 10);
 }
 
 

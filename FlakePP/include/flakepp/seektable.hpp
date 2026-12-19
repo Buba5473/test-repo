@@ -28,4 +28,7 @@ std::vector<SeekPoint> pick_evenly(const std::vector<SeekPoint>& candidates,
                                    std::size_t n_points,
                                    u64 total_samples);
 
+// Rebuild SEEKTABLE stream offsets after metadata edits / frame reuse.
+// `flac` is a complete native FLAC stream; no-op without SEEKTABLE.
+void remap_stream(std::vector<u8>& flac, int bits_per_sample);
 } // namespace flakepp::metadata::seektable

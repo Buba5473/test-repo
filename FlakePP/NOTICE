@@ -21,19 +21,26 @@ https://www.gnu.org/licenses/gpl-faq.html#AllCompatibility).
    Derived from FFmpeg wmalosslessdec.c (LGPL-2.1-or-later).
    File license: GPL-3.0-or-later.
 
-4. src/intermediate/alac.cpp
-   Algorithmically derived from Apple ALACMagic and FFmpeg alac.c
-   (LGPL-2.1-or-later). No code copied; see the file header.
-   File license: GPL-3.0-or-later.
+4. src/intermediate/alac_codec.cpp, src/intermediate/alac.cpp,
+include/flakepp/intermediate/alac_codec.hpp
+The per-frame ALAC core (alac_codec.cpp) is a port of FFmpeg
+libavcodec/alac.c (LGPL-2.1-or-later), rewritten for C++23.
+alac.cpp is the MP4 composition layer; the container walk also draws
+on Apple's ALACMagic reference. See the file headers.
+File license: GPL-3.0-or-later.
 
 5. src/core/detmath.cpp
    Adapted from FAK codec (inteliboy/FAK-Codec, MIT OR Apache-2.0).
    File license: GPL-3.0-or-later.
 
-6. src/lossy/*, src/lpc/residual_analysis.cpp
-   Independent implementations inspired by public descriptions of
-   libldac (Apache-2.0), LHDC V5, libhca, dcaenc, EnCodec, LayaCodec,
-   X-Codec, IEEE 1857.2, and SSDPCM. No code copied.
+6. src/lossy/*, src/lpc/residual_analysis.cpp, src/core/fixp.cpp,
+include/flakepp/fixp.hpp
+Independent implementations inspired by public descriptions of
+libldac (Apache-2.0), LHDC V5, libhca, dcaenc, EnCodec, LayaCodec,
+X-Codec, IEEE 1857.2, and SSDPCM. No code copied: fixp re-creates the
+Q-format conventions (documented arithmetic), not libldac sources.
+If any Apache-2.0 code is ever copied verbatim, add the Apache-2.0
+text here before shipping.
 
 7. src/intermediate/ape_tag.cpp,
    include/flakepp/intermediate/ape_tag.hpp
@@ -45,8 +52,11 @@ https://www.gnu.org/licenses/gpl-faq.html#AllCompatibility).
    Monkey's Audio project.
    File license: GPL-3.0-or-later.
 
-8. src/intermediate/wavpack.cpp (DSD + float reconstruction helpers)
-   Ported from dbry/WavPack unpack_dsd.c / unpack_floats.c (BSD-3-Clause).
+8. src/intermediate/wavpack.cpp
+DSD + float reconstruction helpers, the wp_exp2 inverse-log table and
+the median-based entropy model constants.
+Ported from dbry/WavPack unpack_dsd.c / unpack_floats.c / wv_unpack.c
+(BSD-3-Clause).
    Copyright (c) 1998 - 2024 David Bryant. All rights reserved.
    Redistribution and use in source and binary forms, with or without
    modification, are permitted provided that the following conditions

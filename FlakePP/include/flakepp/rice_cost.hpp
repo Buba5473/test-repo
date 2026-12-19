@@ -29,6 +29,8 @@ struct ResidualPlan {
 class PrefixRiceCostTable {
 public:
     explicit PrefixRiceCostTable(std::span<const i32> residual);
+// Reuse capacity for a new residual (thread_local hot path).
+void rebind(std::span<const i32> residual);
 
     [[nodiscard]] u64 range_bits(std::size_t start, std::size_t end,
                                  int k) const noexcept;
@@ -36,7 +38,9 @@ public:
     [[nodiscard]] std::pair<int, u64> best_k(std::size_t start,
                                              std::size_t end) const noexcept;
 
-    [[nodiscard]] std::pair<std::vector<int>, u64>
+    // FUTURE-API: legacy 1/2/4/8/16 partition sweep; superseded by
+    // best_residual_plan(), kept for external callers.
+[[nodiscard]] std::pair<std::vector<int>, u64>
     best_partitioned_ks_and_bits(std::size_t len,
                                  std::size_t first_short) const;
 

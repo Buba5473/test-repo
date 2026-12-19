@@ -1,9 +1,9 @@
 // Flake++ — extreme_blocksize.cpp
 // Zhao-2007 §7.1.2: globally-optimal breakpoint set via interval DP.
 // Compiled only with FLAKEPP_ENABLE_EXTREME_BLOCKSIZE (CMake, default OFF).
-// The stub in extreme_blocksize_stub.cpp provides the throwing fallback.
+// The #else branch below provides the throwing fallback.
 //
-// zhao-b1-includes-outside-guard: the includes stay OUTSIDE the #ifdef so
+// the includes stay OUTSIDE the #ifdef so
 // this translation unit is never empty (-Wpedantic forbids empty TUs, and
 // CI builds with -Werror). Same layout as src/simd/neon.cpp.
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -91,6 +91,18 @@ PartitionResult partition_extreme(std::span<const i32> samples,
     for (const auto& b : result.blocks) result.total_bits += b.estimated_bits;
     postprocess_tail(samples, result, cfg, lpc_cfg);
     return result;
+}
+} // namespace flakepp::partition
+#else
+namespace flakepp::partition {
+PartitionResult partition_extreme(std::span<const i32>,
+const PartitionConfig&,
+const lpc::SearchConfig&) {
+throw FlakeError(
+"partition_extreme: extreme block-size search is disabled in this "
+"build; rebuild with -DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON "
+"(Zhao-2007 interval DP; hours of CPU per minute of audio)",
+ErrorCode::Unsupported);
 }
 } // namespace flakepp::partition
 #endif

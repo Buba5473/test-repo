@@ -247,40 +247,44 @@ SubframeHint predict_subframe_type(std::span<const i32> samples,
 // 3. Skew-aware Rice parameter.
 // ---------------------------------------------------------------------------
 int find_rice_param_skewed(std::span<const i32> residual, int max_param) {
-    if (residual.empty()) return 0;
+if (residual.empty()) return 0;
+return find_rice_param_skewed(
+residual, max_param,
+entropy::find_rice_param_fast(residual, max_param));
+}
 
-    // Base parameter from the fast mean-based search.
-    int p = entropy::find_rice_param_fast(residual, max_param);
-
-    // Third-moment correction: for right-skewed zigzag distributions
-    // the mean over-estimates the optimal parameter. Compute skewness
-    // and adjust p by -1 when skewness exceeds 1.
-    double s1 = 0.0, s2 = 0.0, s3 = 0.0;
-    std::size_t n = 0;
-    for (i32 r : residual) {
-        const double z = static_cast<double>(zigzag_encode(r));
-        s1 += z;
-        s2 += z * z;
-        s3 += z * z * z;
-        ++n;
-    }
-    const double inv = 1.0 / static_cast<double>(n);
-    const double m = s1 * inv;
-    const double v = s2 * inv - m * m;
-    if (v > 1e-9) {
-        const double sd = std::sqrt(v);
-        const double sk = (s3 * inv - 3.0 * m * v - m * m * m) /
-                          (sd * sd * sd);
-        if (sk > 1.0 && p > 0) p -= 1;
-        else if (sk < -1.0 && p < max_param) p += 1;
-    }
-
-    // Adaptive-gain cross-check: if the fit suggests a much smaller
-    // parameter, trust it (guards against mean pull from outliers).
-    const int k = fit_adaptive_gain(residual, 6);
-    if (k > 0 && p > k + 2) p = k + 2;
-
-    return std::clamp(p, 0, max_param);
+int find_rice_param_skewed(std::span<const i32> residual, int max_param,
+int base_param) {
+if (residual.empty()) return 0;
+int p = base_param;
+// Single fused moment pass; also counts negatives so the adaptive-gain
+// cross-check below is exact without a second scan.
+double s1 = 0.0, s2 = 0.0, s3 = 0.0;
+std::size_t n = 0, neg = 0;
+for (i32 r : residual) {
+const double z = static_cast<double>(zigzag_encode(r));
+s1 += z; s2 += z * z; s3 += z * z * z;
+++n; if (r < 0) ++neg;
+}
+const double inv = 1.0 / static_cast<double>(n);
+const double m = s1 * inv;
+const double v = s2 * inv - m * m;
+if (v > 1e-9) {
+const double sd = std::sqrt(v);
+const double sk = (s3 * inv - 3.0 * m * v - m * m * m) / (sd * sd * sd);
+if (sk > 1.0 && p > 0) p -= 1;
+else if (sk < -1.0 && p < max_param) p += 1;
+}
+// Adaptive-gain cross-check from the fused pass (mean|r| = (s1+neg)/(2n)),
+// replacing the previous separate fit_adaptive_gain() scan.
+const double mean_abs = (s1 + static_cast<double>(neg)) * 0.5 * inv;
+int k = 0;
+if (mean_abs > 1.0) {
+k = static_cast<int>(std::floor(flakepp::detmath::log2(mean_abs)));
+k = std::clamp(k, 0, 6);
+}
+if (k > 0 && p > k + 2) p = k + 2;
+return std::clamp(p, 0, max_param);
 }
 
 

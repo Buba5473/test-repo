@@ -75,8 +75,7 @@ struct Block {
     u64 estimated_bits = 0; // оценка стоимости
     lpc::LpcResult lpc;     // выбранные параметры LPC
     int rice_param = 0;     // параметр Райса
-    bool reused = false;    // устанавливается recompressor'ом при
-                            // переиспользовании кадра.
+    bool reused = false;    // reserved for the frame-reuse planner
 };
 
 // ---------- Результат ----------
@@ -168,7 +167,8 @@ void postprocess_tail(std::span<const i32> samples,
                       const lpc::SearchConfig& lpc_cfg);
 
 // ---------- Эвристики раннего выхода ----------
-// API-EXTENSION: early-exit heuristic; not used by built-in strategies.
+// Early-exit heuristic. Used by partition_gset's candidate loop;
+// disabled at effort >= 10 and by patience/exhaustive.
 bool early_exit_allowed(const PartitionConfig& cfg, std::size_t tested);
 
 } // namespace flakepp::partition

@@ -13,7 +13,6 @@ namespace flakepp::intermediate::wma_lossless::detail {
 inline constexpr int kMaxChannels   = 8;
 inline constexpr int kMaxMclmsOrder = 32;  // (4-bit + 1) * 2 <= 32
 
-// FLAKEPP_REFACTOR:wma_bitreader
 class BitReader : public flakepp::bitstream::LsbReaderBase {
 public:
     BitReader(const u8* d, std::size_t n)
@@ -34,17 +33,30 @@ struct LmsFilter {
 
     i32 predict() const {
         i64 s = 0;
+        const int sh = (scaling >= 0 && scaling <= 15) ? scaling : 0;
         for (int i = 0; i < order; ++i)
-            s += i64(coefs[i]) * i64(prevvalues[recent + i]);
-        return static_cast<i32>((s + (1 << scaling) / 2) >> scaling);
+            s += i64(coefs[i]) * i64(prevvalues[i]);
+        return static_cast<i32>((s + (i64{1} << sh) / 2) >> sh);
     }
+
+    // The previous update() only flipped the sign of lms_updates[] and
+    // never touched coefs[], so the predictor was permanently zero.
+    // Reference behaviour: adapt each coefficient by sign(error) times
+    // sign(history), and refresh the update vector from the same product.
     void update(i32 input) {
-        const int sign = (input > 0) - (input < 0);
-        for (int i = 0; i < order; ++i)
-            lms_updates[i] = static_cast<i16>(sign * lms_updates[i]);
-        std::memmove(prevvalues + 1, prevvalues,
-                     sizeof(prevvalues[0]) * (order - 1));
+        const int s = (input > 0) - (input < 0);
+        for (int i = 0; i < order; ++i) {
+            const int hs = (prevvalues[i] > 0) - (prevvalues[i] < 0);
+            const int d  = s * hs;
+            coefs[i]       = static_cast<i16>(coefs[i] + d);
+            lms_updates[i] = static_cast<i16>(d);
+        }
+        if (order > 1) {
+            std::memmove(prevvalues + 1, prevvalues,
+                         sizeof(prevvalues[0]) * (order - 1));
+        }
         prevvalues[0] = static_cast<i16>(input);
+        recent = 0;
     }
 };
 
@@ -80,7 +92,10 @@ struct DecodeCtx {
     i32 mclms_updates[kMaxChannels * 2 * kMaxMclmsOrder] = {};
     int mclms_recent = 0;
 
-    std::vector<ChannelState> ch;
+    // Set by the fail-safe guards when the predictor diverges from
+// the reference. decode() must rethrow instead of truncating.
+bool diverged = false;
+std::vector<ChannelState> ch;
 };
 
 } // namespace flakepp::intermediate::wma_lossless::detail

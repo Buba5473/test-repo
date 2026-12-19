@@ -69,7 +69,7 @@ u64 read_utf8_number(BitReader& br) {
     else if ((first & 0xF8u) == 0xF0u) { value = first & 0x07u; extra = 3; }
     else if ((first & 0xFCu) == 0xF8u) { value = first & 0x03u; extra = 4; }
     else if ((first & 0xFEu) == 0xFCu) { value = first & 0x01u; extra = 5; }
-    // utf8-36bit-read: RFC 9639 7-byte form carries a 36-bit sample
+    // RFC 9639 7-byte form carries a 36-bit sample
     // number (variable-block streams longer than 2^31 samples).
     else if (first == 0xFEu) { value = 0; extra = 6; }
     else throw FormatError("frame: bad UTF-8 number");

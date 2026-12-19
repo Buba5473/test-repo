@@ -131,7 +131,7 @@ struct StreamingDecoder::Impl {
                                 * static_cast<std::size_t>(bp));
             u8* dst = raw.data();
             for (flakepp::i32 s : fr.samples) {
-pcm_common::pack_i32_le(dst, s, bp); // dedup: canonical packer
+pcm_common::pack_i32_le(dst, s, bp);
 dst += bp;
 }
             md5_state.update(raw.data(), raw.size());
@@ -255,16 +255,31 @@ void StreamingDecoder::seek(u64 target_sample) {
         if (st_byte > 0) {
             impl_->random_mode = true;
             impl_->ensure_index();
+            // Phase 1: find the frame whose byte_offset matches the
+            // SEEKTABLE entry — this is our lower bound.
             std::size_t lo = 0, hi = impl_->index.size();
             while (lo + 1 < hi) {
                 const std::size_t mid = (lo + hi) / 2;
                 if (impl_->index[mid].byte_offset <= st_byte) lo = mid;
                 else hi = mid;
             }
+            // Phase 2: from that lower bound, binary-search forward by
+            // sample_start to land on floor(target). The SEEKTABLE point
+            // is <= target but may be far behind it on sparse tables;
+            // stopping at the SEEKTABLE frame would make Fast-seek land
+            // well before floor(target), and Accurate-seek would falsely
+            // report seek_failed on every target inside the next frame.
             if (!impl_->index.empty() && lo < impl_->index.size()) {
-impl_->next_idx = lo;
-current_sample_ = impl_->index[lo].sample_start;
-impl_->seek_failed = false; // seektable-seek: clear stale failure
+                std::size_t lo2 = lo, hi2 = impl_->index.size();
+                while (lo2 + 1 < hi2) {
+                    const std::size_t mid2 = (lo2 + hi2) / 2;
+                    if (impl_->index[mid2].sample_start <= target_sample)
+                        lo2 = mid2;
+                    else hi2 = mid2;
+                }
+                impl_->next_idx = lo2;
+                current_sample_ = impl_->index[lo2].sample_start;
+                impl_->seek_failed = false; // seektable-seek: clear stale failure
 eof_ = false;
 return;
 }
@@ -316,10 +331,6 @@ auto finish = [&](Frame&& fr, std::size_t bytes) -> Frame {
         if (eof_) impl_->finalize_md5();
         return std::move(fr);
     };
-    // Reference the helper so the compiler does not warn
-    // about the capture; it is called below.
-    (void)finish;
-
     if (impl_->random_mode) {
         if (impl_->next_idx >= impl_->index.size()) {
             eof_ = true;
@@ -395,7 +406,8 @@ auto finish = [&](Frame&& fr, std::size_t bytes) -> Frame {
     if (impl_->sequential_pos + 2 > impl_->data.size()) {
         eof_ = true;
         return {};
-    }        const std::size_t start_of_frame =
+    }
+const std::size_t start_of_frame =
             impl_->sequential_pos;
 
     const std::size_t end = frame::find_frame_end(

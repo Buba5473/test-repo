@@ -9,6 +9,7 @@
 //   Padding: произвольные байты (обычно нули)
 
 #include "flakepp/metadata.hpp"
+#include "flakepp/seektable.hpp"
 #include "flakepp/core.hpp"
 #include "flakepp/unicode.hpp"
 #include "flakepp/bytes.hpp"
@@ -333,18 +334,7 @@ std::vector<u8> MetadataChain::serialize() const {
         const bool last = (i + 1 == blocks_.size());
         const auto& [type, payload] = blocks_[i];
 
-        const u8 type_byte =
-            static_cast<u8>((last ? 0x80u : 0x00u) |
-                            (static_cast<u8>(type) & 0x7Fu));
-        out.push_back(type_byte);
-
-        const u32 len = static_cast<u32>(payload.size());
-        if (len > 0x00FFFFFFu) {
-            throw FlakeError("MetadataChain::serialize: block too large");
-        }
-        out.push_back(static_cast<u8>((len >> 16) & 0xFFu));
-        out.push_back(static_cast<u8>((len >>  8) & 0xFFu));
-        out.push_back(static_cast<u8>( len        & 0xFFu));
+        append_block_header(out, static_cast<int>(type), payload.size(), last);
 
         out.insert(out.end(), payload.begin(), payload.end());
     }
@@ -518,7 +508,12 @@ u64 MetadataChain::write_new_file(const std::filesystem::path& input,
     out.insert(out.end(),
                data.begin() + static_cast<std::ptrdiff_t>(pos), data.end());
 
-    std::ofstream fout(output, std::ios::binary | std::ios::trunc);
+    {
+const auto si = StreamInfo::parse(std::span<const u8>(
+streaminfo.data() + 4, streaminfo.size() - 4));
+seektable::remap_stream(out, si.bits_per_sample);
+}
+std::ofstream fout(output, std::ios::binary | std::ios::trunc);
     if (!fout) throw IoError("write_new_file: cannot open " + output.string());
     fout.write(reinterpret_cast<const char*>(out.data()),
                static_cast<std::streamsize>(out.size()));
@@ -529,8 +524,21 @@ u64 MetadataChain::write_new_file(const std::filesystem::path& input,
 // ===========================================================================
 // read_block_header
 // ===========================================================================
+void append_block_header(std::vector<u8>& out, int type,
+std::size_t payload_len, bool last) {
+if (payload_len > 0x00FFFFFFu) {
+throw FlakeError("append_block_header: block too large");
+}
+const u32 len = static_cast<u32>(payload_len);
+out.push_back(static_cast<u8>((last ? 0x80u : 0x00u) |
+(static_cast<u8>(type) & 0x7Fu)));
+out.push_back(static_cast<u8>((len >> 16) & 0xFFu));
+out.push_back(static_cast<u8>((len >>  8) & 0xFFu));
+out.push_back(static_cast<u8>( len        & 0xFFu));
+}
+
 std::optional<RawBlockHeader> read_block_header(
-    std::span<const u8> data, std::size_t& pos) {
+std::span<const u8> data, std::size_t& pos) {
     if (pos + 4 > data.size()) return std::nullopt;
     const u8 first = data[pos];
     const u32 len = (static_cast<u32>(data[pos + 1]) << 16)
@@ -657,6 +665,9 @@ StreamInfo StreamInfo::parse(std::span<const u8> body) {
 // go-flac-inspired incremental metadata parser.
 bool MetadataStreamParser::feed(std::span<const u8> data) {
     buf_.insert(buf_.end(), data.begin(), data.end());
+if (buf_.size() > 64u * 1024u * 1024u) {
+throw FormatError("MetadataStreamParser: metadata chain exceeds 64 MiB");
+}
     while (!done_ && pos_ + 4 <= buf_.size()) {
         const u8   first = buf_[pos_];
         const bool last  = (first & 0x80u) != 0;

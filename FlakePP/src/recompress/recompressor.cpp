@@ -55,51 +55,6 @@ bool input_is_ogg(const std::filesystem::path& path) {
     return false;
 }
 
-// rebuild SEEKTABLE offsets after frame reuse changed sizes.
-void remap_seektable(std::vector<u8>& flac, int bps) {
-    // dedup:rc-seek-remap
-std::size_t mp = 4, st_hdr = static_cast<std::size_t>(-1);
-u32 st_len = 0;
-while (auto h = metadata::read_block_header(flac, mp)) {
-if (h->type == 3) { st_hdr = h->header_offset; st_len = h->length; }
-if (h->is_last) break;
-}
-    if (st_hdr == static_cast<std::size_t>(-1) || st_len == 0 || st_len % 18)
-        return;
-    const std::size_t ao = mp;
-    struct FE { u64 sample; u64 off; u32 n; };
-    std::vector<FE> fes;
-    std::size_t fp = ao; u64 so = 0;
-    while (fp + 2 <= flac.size()) {
-        const std::size_t end =
-            frame::find_frame_end(flac.data(), flac.size(), fp, bps);
-        if (end == frame::npos) break;
-        try {
-            BitReader br(flac.data() + fp, end - fp);
-            const auto h = frame::parse_header(br, bps);
-            fes.push_back({so, static_cast<u64>(fp - ao),
-                           static_cast<u32>(h.block_size)});
-            so += h.block_size;
-        } catch (...) { break; }
-        fp = end;
-    }
-    if (fes.empty()) return;
-    auto pts = metadata::seektable::parse_body(
-        std::span<const u8>(flac.data() + st_hdr + 4, st_len));
-    for (auto& pt : pts) {
-        if (pt.sample_number == std::numeric_limits<u64>::max()) continue;
-        const FE* best = &fes.front();
-        for (const auto& fe : fes) {
-            if (fe.sample <= pt.sample_number) best = &fe; else break;
-        }
-        pt.sample_number = best->sample;
-        pt.stream_offset = best->off;
-        pt.frame_samples = static_cast<u16>(best->n);
-    }
-    const auto body = metadata::seektable::serialize_body(pts);
-    if (body.size() == st_len)
-        std::memcpy(flac.data() + st_hdr + 4, body.data(), body.size());
-}
 } // namespace
 
 // ===========================================================================
@@ -161,6 +116,15 @@ RecompressStats recompress_file(const std::filesystem::path& input,
         all_samples.insert(all_samples.end(), d.samples.begin(), d.samples.end());
     }
 
+
+// Mirror decode_stream(): drop spurious trailing blocks beyond
+// STREAMINFO.total_samples before the input MD5 check.
+if (parsed.total_samples > 0 && parsed.channels > 0) {
+const std::size_t expected =
+static_cast<std::size_t>(parsed.total_samples) *
+static_cast<std::size_t>(parsed.channels);
+if (all_samples.size() > expected) all_samples.resize(expected);
+}
     // MD5-сверка входа: выполняется всегда, если входной FLAC
     // содержит ненулевой MD5 (libFLAC 1.5.0 делает это
     // безусловно при re-encode из FLAC). cfg.verify дополнительно
@@ -355,7 +319,7 @@ RecompressStats recompress_file(const std::filesystem::path& input,
     }
 
     // Запись результата.
-    remap_seektable(new_flac, parsed.bits_per_sample);
+    metadata::seektable::remap_stream(new_flac, parsed.bits_per_sample);
 // Container preservation: recompressing an .oga must not silently
     // rewrite it as native FLAC (library --recursive relies on this).
     if (input_is_ogg(input)) {

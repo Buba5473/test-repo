@@ -42,8 +42,14 @@ void write_aiff(const std::filesystem::path& path,
     const std::size_t data_size = total_samples
                                 * static_cast<std::size_t>(bps);
 
+    // FORM size is a 32-bit field; without this guard huge streams wrap
+    // silently (wav_writer already refuses them).
+    if (data_size > 0xFFFFFFFFu - 128u) {
+    throw FormatError(
+    "write_aiff: output exceeds 4 GiB; use CAF/W64 or split input");
+    }
     std::vector<u8> out;
-    out.reserve(12 + 8 + 18 + 8 + 8 + data_size + 1);
+        out.reserve(12 + 8 + 18 + 8 + 8 + data_size + 1);
 
     out.insert(out.end(), {'F', 'O', 'R', 'M'});
     const u32 form_size = 4u + (8u + 18u) + (8u + 8u)

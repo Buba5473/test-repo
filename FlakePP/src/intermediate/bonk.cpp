@@ -27,10 +27,6 @@ constexpr int kSampleFactor  = 1 << kSampleShift;
 constexpr int kMaxTap        = 2048;
 constexpr int kAdaptLevel    = 8;
 
-inline int round_div(int a, int b) {
-    return a < 0 ? -((-a + b / 2) / b) : (a + b / 2) / b;
-}
-
 inline int shift_down(int a, int b) {
     return (a >> b) + (a < 0 ? 1 : 0);
 }
@@ -315,7 +311,7 @@ encode::AudioBuffer decode(std::span<const u8> data) {
     std::vector<i32> samples;
     samples.reserve(std::min<std::size_t>(
         static_cast<std::size_t>(h.length) * channels,
-        data.size() * 64)); // reserve-guard
+        data.size() * 64));
     u64 produced = 0;
     u64 remaining = h.length;
 

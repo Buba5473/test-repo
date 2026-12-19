@@ -185,17 +185,19 @@ int cmd_info(const Options& opt) {
                     std::printf("  seek              : %s\n",
                                 fcaps.supports_seek ? "yes" : "no");
                 }
+                if (!opt.info_properties) {
                 std::printf("incremental metadata for %s (%s):\n",
-                            opt.input.c_str(),
-                            flakepp::intermediate::name(fmt));
-                std::printf("  channels          : %d\n",
-                            info.channels);
-                std::printf("  bits_per_sample   : %d\n",
-                            info.bits_per_sample);
-                std::printf("  sample_rate       : %d Hz\n",
-                            info.sample_rate);
-                std::printf("  total_frames      : %llu\n",
-                    static_cast<unsigned long long>(info.total_frames));
+                                            opt.input.c_str(),
+                                            flakepp::intermediate::name(fmt));
+                                std::printf("  channels          : %d\n",
+                                            info.channels);
+                                std::printf("  bits_per_sample   : %d\n",
+                                            info.bits_per_sample);
+                                std::printf("  sample_rate       : %d Hz\n",
+                                            info.sample_rate);
+                                std::printf("  total_frames      : %llu\n",
+                                    static_cast<unsigned long long>(info.total_frames));
+                }
                 std::printf("  samples           : (not decoded)\n");
                 return 0;
             } catch (const flakepp::FlakeError& e) {
@@ -312,7 +314,29 @@ int cmd_info(const Options& opt) {
                 parsed.block_count, parsed.metadata_blocks.size());
     std::printf("  MD5               : %s\n", parsed.md5.c_str());
 
-// Revive the unified metadata reader registry.
+if (opt.info_properties) {
+// Previously a no-op for native FLAC: the flag only worked on the
+// intermediate/incremental path.
+try {
+const auto blob = flakepp::io::read_all(opt.input);
+const std::size_t id3 = flakepp::metadata::skip_id3v2(
+std::span<const flakepp::u8>(blob.data(), blob.size()));
+const auto body = std::span<const flakepp::u8>(
+blob.data() + id3, blob.size() - id3);
+const auto wk = flakepp::metadata::walk_metadata(body);
+if (wk.found_streaminfo) {
+const auto si = flakepp::metadata::StreamInfo::parse(
+body.subspan(wk.streaminfo_body_pos, wk.streaminfo_body_len));
+std::printf("  min_block_size    : %d\n", si.min_block_size);
+std::printf("  max_block_size    : %d\n", si.max_block_size);
+std::printf("  min_frame_size    : %d\n", si.min_frame_size);
+std::printf("  max_frame_size    : %d\n", si.max_frame_size);
+std::printf("  audio_start       : %zu\n", wk.audio_start + id3);
+}
+} catch (const std::exception& e) {
+std::fprintf(stderr, "flakepp: info: properties: %s\n", e.what());
+}
+}
 const auto tags = flakepp::metadata::read_tags(opt.input);
 if (!tags.empty()) {
 std::printf("  tags:\n");
@@ -323,7 +347,7 @@ return 0;
 }
 
 int cmd_verify(const Options& opt) {
-if (opt.max_decode_mem > 0) { // revive set_max_decode_allocation_bytes
+if (opt.max_decode_mem > 0) {
 struct DecodeMemGuard {
 ~DecodeMemGuard() { decode::set_max_decode_allocation_bytes(0); }
 } decode_mem_guard;
@@ -337,27 +361,26 @@ static_cast<std::size_t>(opt.max_decode_mem));
     }
 
     const bool ok = flakepp::encode::verify_flac(opt.input);
-if (opt.verify_detailed && ok) { // revive StreamingDecoder stats API
+if (opt.verify_detailed && ok) {
 try {
 const auto blob = flakepp::io::read_all(opt.input);
 flakepp::decode::StreamingDecoder sd(
 std::span<const flakepp::u8>(blob.data(), blob.size()));
 sd.enable_md5_check(true);
-sd.set_damage_callback([](const auto& d) { // revive damage callback API
+sd.set_damage_policy(
+flakepp::decode::StreamingDecoder::DamagePolicy::Skip);
+sd.set_damage_callback([](const auto& d) {
 std::fprintf(stderr, "  damaged frame at sample %llu (%llu samples)\n",
 static_cast<unsigned long long>(d.sample_position),
 static_cast<unsigned long long>(d.sample_size));
 });
 while (!sd.eof()) (void)sd.nextFrame();
 const auto st = sd.stats();
-std::printf("  frames            : %u
-", st.total_frames);
-std::printf("  damaged frames    : %zu
-", st.damaged_frames);
-std::printf("  md5 verified      : %s
-", st.md5_verified ? "yes" : "no");
-std::printf("  md5 matches       : %s
-", st.md5_matches ? "yes" : "no");
+std::printf("  frames            : %u\n", st.total_frames);
+std::printf("  damaged frames    : %zu\n", st.damaged_frames);
+std::printf("  md5 verified      : %s\n", st.md5_verified ? "yes" : "no");
+std::printf("  md5 matches       : %s\n", st.md5_matches ? "yes" : "no");
+std::printf("  last frame bitrate: %u bit/s\n", sd.last_frame_bits());
 } catch (...) {}
 }
     if (!ok) {
@@ -484,12 +507,14 @@ int cmd_cue(const Options& opt) {
 }
 
 int cmd_simd(const Options& opt) {
-    (void)opt;
     const auto& f = flakepp::cpu_features();
     const auto cur = flakepp::simd::current_level();
     std::printf("SIMD dispatch:\n");
     std::printf("  current level : %s\n",
-                flakepp::simd::level_name(cur));
+                    flakepp::simd::level_name(cur));
+    if (!opt.simd_level.empty()) {
+    std::printf("  forced via CLI: %s\n", opt.simd_level.c_str());
+    }
     std::printf("\nAvailable levels:\n");
     std::printf("  %-8s : always\n", "scalar");
     if (f.sse41) std::printf("  %-8s : yes\n", "sse41");

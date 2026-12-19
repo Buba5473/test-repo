@@ -7,6 +7,7 @@
 #include "core.hpp"
 #include "lpc.hpp"
 #include "partition.hpp"
+#include "lossy.hpp"
 #include "flakepp/abr.hpp"
 #include "flakepp/metadata.hpp"
 #include "flakepp/io/source.hpp"
@@ -179,6 +180,12 @@ bool   lossy_haar_bands = false;
     // not the total size of the output frame buffer, which stays
     // O(block_count).
     std::size_t planning_queue_size = 0;
+    
+    // Persistent lossy noise-shaping state carried across encode_buffer()
+    // calls (StreamingEncoder). One entry per channel; empty = fresh state.
+    // Lossless path ignores it. Lets the streaming encoder keep the
+    // [2,-1] error-feedback envelope continuous across block boundaries.
+    std::vector<::flakepp::lossy::ShapingState>* external_shaping_state = nullptr;
 // Zhao-2007 A2: two-stage DP (0 = off, K = full LPC on best K).
 int  dp_prefilter = 0;
 // Zhao-2007 A4: cheap pre-filter for the VBS merge search.
@@ -317,6 +324,14 @@ EncodeStats encode_file(const std::filesystem::path& input,
 std::vector<u8> encode_buffer(const AudioBuffer& audio,
                               const EncoderConfig& cfg);
 
+// Encode an already-decoded buffer straight to a file (atomic write,
+// optional verification, stats). encode_file() is a thin wrapper over
+// this; callers that already hold the PCM (e.g. after ReplayGain
+// analysis) avoid a second full decode of the input.
+EncodeStats encode_buffer_to_file(const AudioBuffer& audio,
+const std::filesystem::path& output,
+const EncoderConfig& cfg);
+
 // Streaming entry point: encodes to any std::ostream.
 // The implementation currently buffers the whole FLAC in memory
 // before writing (encode_buffer() is not incremental yet), so the
@@ -333,7 +348,7 @@ void encode_stream(const AudioBuffer& audio,
 // sequentially. Not called by the codec; retained for API
 // symmetry and for future incremental encoders that emit
 // placeholder STREAMINFO fields and patch them in place.
-// API-EXTENSION: seekable-stream entry; not called by the CLI today.
+// FUTURE-API: seekable-stream entry; not called by the CLI today.
 void encode_stream_seekable(const AudioBuffer& audio,
                             const EncoderConfig& cfg,
                             std::ostream& out);
@@ -360,7 +375,9 @@ void encode_stream_seekable(const AudioBuffer& audio,
 //   * MD5 / total_samples / min-max frame size are patched into
 //     STREAMINFO at finish() only if the ostream is seekable;
 //     otherwise these fields remain 0 ("unknown", RFC 9639 §8.2).
-//   * No lossy shaping-state carryover across blocks.
+//   * Lossy shaping state IS carried across blocks: the Impl owns a
+//     per-channel state vector threaded through
+//     EncoderConfig::external_shaping_state.
 class StreamingEncoder {
 public:
     StreamingEncoder(std::ostream& out, const EncoderConfig& cfg);

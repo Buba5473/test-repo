@@ -77,7 +77,6 @@ struct SearchConfig {
     //               robust on non-stationary content
     //   Skewed    — Histogram refined by third-moment correction
     //               (default)
-    enum class RiceEstimator { Fast, Histogram, Adaptive, Skewed, Recursive };
 // Zhao-2007 A1: Variance derives the Rice parameter from the
 // Levinson-Durbin error E (sigma2 = E/N) in O(1), skipping both the
 // residual computation and the histogram scan during ranking.
@@ -272,8 +271,8 @@ struct LpcOrderCap {
 // LPC subframe. Used by both the encoder and stereo mode selection.
 // Thin wrapper over estimate_channel_bits_with_lpc().
 // Prefer the _with_lpc overload to avoid a redundant search.
-// API-EXTENSION: implemented, not called by the codec/CLI today;
-// retained as a stable public extension point (estimate_channel_bits).
+// FUTURE-API: implemented, not called by the codec/CLI today;
+// stable public extension point (estimate_channel_bits).
 u64 estimate_channel_bits(std::span<const i32> channel, int bits,
                           const SearchConfig& cfg);
 

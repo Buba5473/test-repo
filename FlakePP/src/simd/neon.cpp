@@ -25,9 +25,7 @@ void compute_residual_neon(std::span<const i32> samples,
     }
     const int order = static_cast<int>(coeffs.size());
     const std::size_t n = std::min(samples.size(), residual.size());
-    const std::size_t warmup = std::min<std::size_t>(
-        static_cast<std::size_t>(std::max(order, 0)), n);
-    for (std::size_t i = 0; i < warmup; ++i) residual[i] = 0;
+    const std::size_t warmup = detail::zero_warmup(residual, order, n);
 
     const int64x2_t sh = vdupq_n_s64(-static_cast<int64_t>(shift));
     std::size_t i = warmup;

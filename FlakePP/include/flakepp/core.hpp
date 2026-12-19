@@ -276,7 +276,7 @@ struct Capabilities {
     bool avx2_compiled   = false;
     bool sse41_compiled  = false;
     bool mimalloc        = false;
-    // v9: build-gated encoder features. Mirrors
+    // build-gated encoder features. Mirrors
     // FLAKEPP_ENABLE_EXTREME_BLOCKSIZE so CLI/tools can validate
     // a flag before the expensive encode phase starts.
     bool extreme_blocksize = false;
@@ -431,7 +431,7 @@ inline constexpr auto kBitWidthTable = make_bit_width_table();
 }
 
 // Количество бит для знакового значения в дополнительном коде.
-// Used by BitWriter::write_signed's debug assert.
+// Used by write_signed's assert and the Rice escape-width check.
 [[nodiscard]] inline int bit_width_signed(i32 v) noexcept {
     if (v >= 0) return bit_width(static_cast<u32>(v)) + 1;
     return bit_width(static_cast<u32>(~v)) + 1;
@@ -484,6 +484,7 @@ return k;
 
 // ceil(log2(v)) for v > 0; 0 for v <= 1. Used to turn a partition
 // count (always a power of two here) into its partition-order field.
+// API-EXTENSION: deterministic integer helper for external callers.
 [[nodiscard]] inline int log2_ceil(u32 v) noexcept {
     return (v <= 1) ? 0 : bit_width(v - 1);
 }

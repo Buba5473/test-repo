@@ -15,6 +15,7 @@ struct WavWriteOptions {
     int channels        = 2;
     int bits_per_sample = 16;
     int sample_rate     = 44100;
+u32 channel_mask    = 0; // WAVEFORMATEXTENSIBLE
 };
 
 // Write an interleaved stream to a RIFF/WAVE file.

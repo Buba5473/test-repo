@@ -4,6 +4,9 @@
 
 #include "cli_common.hpp"
 #include "flakepp/process.hpp"
+#include "flakepp/lock.hpp"
+#include "flakepp/journal.hpp"
+#include "flakepp/disk.hpp"
 
 namespace flakepp::cli {
 namespace fs = std::filesystem;
@@ -44,8 +47,19 @@ if (opt.aucdtect) { // probe PATH once, not per file
 const auto probe = flakepp::process::run("aucdtect", {});
 aucdtect_ok = probe.started;
 if (!aucdtect_ok)
-std::fprintf(stderr, "flakepp: library: aucdtect not found in PATH; skipping
-");
+std::fprintf(stderr, "flakepp: library: aucdtect not found in PATH; skipping\n");
+}
+
+std::unique_ptr<DirectoryLock> lock;
+if (!opt.dry_run && !opt.no_lock)
+lock = std::make_unique<DirectoryLock>(opt.input);
+std::unique_ptr<journal::Journal> jr;
+if (!opt.dry_run && opt.enable_journal)
+jr = std::make_unique<journal::Journal>(fs::path(opt.input) / ".flakepp.journal");
+if (!opt.dry_run && opt.recompress_library && !opt.no_quota_check) {
+u64 need = 0;
+for (const auto& f : files) { std::error_code ec; need += fs::file_size(f, ec); }
+disk::check_space(opt.input, need);
 }
 for (const auto& f : files) {
         if (flakepp::signal::is_cancelled()) break;
@@ -76,7 +90,6 @@ if (opt.prune && native_container) {
                         auto parsed = flakepp::recompress::parse_flac(f);
                         const auto& mb = parsed.metadata_blocks;
                         std::vector<flakepp::u8> kept;
-                        // dedup:lib-prune
 std::size_t pos = 0;
 while (auto h = flakepp::metadata::read_block_header(mb, pos)) {
 if (h->type == 0 || h->type == 3) {
@@ -90,7 +103,8 @@ if (h->is_last) break;
                         flakepp::metadata::finalize_last_flag(kept);
                         auto new_chain = flakepp::metadata::MetadataChain::parse(kept);
                         const auto tmp = std::filesystem::path(f.string() + ".flakepp.prune.tmp");
-                        new_chain.write_new_file(f, tmp);
+                        if (jr) jr->record_modified(f);
+new_chain.write_new_file(f, tmp);
                         std::error_code ec2;
                         std::filesystem::rename(tmp, f, ec2);
                         if (ec2) {
@@ -104,17 +118,18 @@ if (h->is_last) break;
                     }
                 }
                 flakepp::recompress::RecompressConfig rcfg;
-                rcfg.effort = (opt.effort < 0) ? 8 : opt.effort;
-                // Derive LPC/partition settings from effort so
-                // `library --effort N` matches `recompress -e N`.
-                rcfg.max_candidates =
-                    (rcfg.effort >= 10) ? 16
-                  : (rcfg.effort >= 6)  ? 8 : 4;
-                rcfg.patience   = (rcfg.effort >= 10);
-                rcfg.exhaustive = (rcfg.effort >= 12);
-                rcfg.verify = opt.verify;
-                flakepp::recompress::recompress_in_place(f, rcfg);
-                ++stats.recompressed;
+rcfg.effort = (opt.effort < 0) ? 8 : opt.effort;
+rcfg.max_candidates =
+(rcfg.effort >= 10) ? 16 : (rcfg.effort >= 6) ? 8 : 4;
+rcfg.patience   = (rcfg.effort >= 10);
+rcfg.exhaustive = (rcfg.effort >= 12);
+rcfg.verify = opt.verify;
+// canonical-recompress-block
+if (opt.recompress_library) {
+if (jr) jr->record_modified(f);
+flakepp::recompress::recompress_in_place(f, rcfg);
+++stats.recompressed;
+}
 
 if (opt.tag_compression && native_container) {
                     try {
@@ -129,7 +144,8 @@ chain.merge_or_add_vorbis(
 std::to_string(rcfg.effort));
                         const auto tag_tmp = std::filesystem::path(
                             f.string() + ".flakepp.tagtmp");
-                        chain.write_new_file(f, tag_tmp);
+                        if (jr) jr->record_modified(f);
+chain.write_new_file(f, tag_tmp);
                         std::error_code tag_ec;
                         std::filesystem::rename(tag_tmp, f, tag_ec);
                         if (tag_ec) {
@@ -222,7 +238,8 @@ const std::string pext = fs::path(path).extension().string();
                     chain.merge_or_add_vorbis(tag.first, tag.second);
                 }
                 const auto tmp = fs::path(path + ".flakepp.rg.tmp");
-                chain.write_new_file(path, tmp);
+                if (jr) jr->record_modified(path);
+chain.write_new_file(path, tmp);
                 std::error_code ec2;
                 fs::rename(tmp, path, ec2);
                 if (ec2) {
@@ -238,7 +255,8 @@ const std::string pext = fs::path(path).extension().string();
         }
     }
 
-    stats.elapsed_seconds =
+    if (jr) jr->commit();
+stats.elapsed_seconds =
         std::chrono::duration<double>(t1 - t0).count();
     return stats;
 }

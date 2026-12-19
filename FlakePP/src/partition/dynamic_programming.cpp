@@ -12,12 +12,90 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include <unordered_map>
+#include <bit>
+#include <cstdint>
 
 namespace flakepp::partition {
 
 namespace {
 
 constexpr u64 kInfinity = std::numeric_limits<u64>::max() / 4;
+// Memoized block cost. DP / tweak / change-point passes re-evaluate the
+// same (span, config) repeatedly; the LPC search dominates. Keyed by the
+// span base pointer + length + a config fingerprint so different signals
+// or configs never alias. thread_local: planning is parallel.
+struct BlockCostKey {
+    u64 content; std::size_t len; u64 cfg; int rice;
+    bool operator==(const BlockCostKey& o) const {
+        return content == o.content && len == o.len &&
+               cfg == o.cfg && rice == o.rice;
+    }
+};
+
+struct BlockCostKeyHash {
+    std::size_t operator()(const BlockCostKey& k) const noexcept {
+        u64 h = k.content;
+        h ^= k.len + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= k.cfg + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        h ^= static_cast<u64>(k.rice) + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+        return static_cast<std::size_t>(h);
+    }
+};
+
+// Keying on (pointer, length) aliased whenever the allocator reused a
+// buffer for a different signal — a real hazard in batch/library mode,
+// where worker threads outlive a single encode. Hash the content instead:
+// one multiply per sample against an O(N*order) LPC search.
+u64 span_content_hash(std::span<const i32> s) {
+    u64 h = 1469598103934665603ull;
+    for (i32 v : s) { h ^= static_cast<u32>(v); h *= 1099511628211ull; }
+    return h;
+}
+
+struct BlockCostEntry { u64 bits; lpc::LpcResult lpc; };
+
+thread_local std::unordered_map<BlockCostKey, BlockCostEntry, BlockCostKeyHash>
+    g_block_cost_cache;
+
+u64 block_cfg_fingerprint(const lpc::SearchConfig& c, int bps) {
+    u64 h = 1469598103934665603ull;
+    auto mix = [&](u64 v) { h ^= v; h *= 1099511628211ull; };
+    mix(static_cast<u64>(c.max_order));
+    mix(static_cast<u64>(c.min_order));
+    mix(static_cast<u64>(c.max_candidates));
+    mix(static_cast<u64>(c.precision_bits));
+    mix(static_cast<u64>(bps));
+    mix(c.patience ? 1 : 0);
+    mix(c.exhaustive ? 1 : 0);
+    mix(c.use_dds ? 1 : 0);
+    mix(static_cast<u64>(c.dds.max_iterations));
+    mix(static_cast<u64>(c.dds.seed));
+    mix(c.use_windows ? 1 : 0);
+    mix(static_cast<u64>(static_cast<int>(c.window)));
+    mix(static_cast<u64>(static_cast<int>(c.rice_estimator)));
+    mix(c.use_parcor_quant ? 1 : 0);
+    mix(c.use_tap_quant ? 1 : 0);
+    mix(c.use_stochastic_coeff_quant ? 1 : 0);
+    mix(static_cast<u64>(c.stochastic_seed));
+    mix(std::bit_cast<u64>(c.stochastic_base_noise));
+    mix(c.adaptive_order ? 1 : 0);
+    mix(c.allow_high_lpc_order ? 1 : 0);
+    mix(static_cast<u64>(c.max_residual_bits));
+    mix(std::bit_cast<u64>(c.ridge));
+    return h;
+}
+// Re-run the full LPC config (incl. DDS) once per chosen block so the
+// expensive search happens at reconstruction, not per DP candidate.
+void refine_blocks_full(std::span<const i32> samples,
+PartitionResult& result,
+const lpc::SearchConfig& lpc_cfg) {
+if (!lpc_cfg.use_dds) return;
+for (auto& b : result.blocks) {
+b.lpc = lpc::find_best_lpc(
+samples.subspan(b.offset, b.length), lpc_cfg);
+}
+}
 
 
 // Оценка стоимости одного блока в битах.
@@ -29,11 +107,11 @@ constexpr u64 kInfinity = std::numeric_limits<u64>::max() / 4;
 //
 // Параметр bits_per_sample берётся из samples_per_frame через конфиг;
 // для простоты используем 16 по умолчанию — точное значение нужно прокинуть из encode-модуля через PartitionConfig.
-u64 estimate_block_bits(std::span<const i32> samples,
-                        const lpc::SearchConfig& lpc_cfg,
-                        int bits_per_sample,
-                        int rice_param_hint,
-                        lpc::LpcResult* out_lpc) {
+u64 estimate_block_bits_impl(std::span<const i32> samples,
+const lpc::SearchConfig& lpc_cfg,
+int bits_per_sample,
+int rice_param_hint,
+lpc::LpcResult* out_lpc) {
     // MP5-L silence fast path: a long all-zero run costs only
     // a constant subframe and never needs LPC analysis.
     constexpr std::size_t kMinSilenceRun = 64;
@@ -82,6 +160,26 @@ u64 estimate_block_bits(std::span<const i32> samples,
     lpc::LpcResult final = lpc_res;
     final.residual_bits = residual_bits;
     return block_cost_lpc(final, bits_per_sample);
+}
+u64 estimate_block_bits(std::span<const i32> samples,
+const lpc::SearchConfig& lpc_cfg,
+int bits_per_sample,
+int rice_param_hint,
+lpc::LpcResult* out_lpc) {
+const BlockCostKey key{span_content_hash(samples), samples.size(),
+block_cfg_fingerprint(lpc_cfg, bits_per_sample), rice_param_hint};
+auto it = g_block_cost_cache.find(key);
+if (it != g_block_cost_cache.end()) {
+if (out_lpc) *out_lpc = it->second.lpc;
+return it->second.bits;
+}
+lpc::LpcResult local;
+const u64 bits = estimate_block_bits_impl(
+samples, lpc_cfg, bits_per_sample, rice_param_hint, &local);
+if (g_block_cost_cache.size() > 8192) g_block_cost_cache.clear();
+g_block_cost_cache.emplace(key, BlockCostEntry{bits, local});
+if (out_lpc) *out_lpc = std::move(local);
+return bits;
 }
 
 } // namespace
@@ -370,6 +468,20 @@ PartitionResult partition_dp(std::span<const i32> samples,
     }
     std::sort(steps.begin(), steps.end());
     steps.erase(std::unique(steps.begin(), steps.end()), steps.end());
+// Widen each log-grid length by one grid node either side so preferred
+// block sizes that fall between grid points (e.g. 30000) are reachable.
+{
+std::vector<std::size_t> wide;
+wide.reserve(steps.size() * 3);
+for (std::size_t s : steps) {
+if (s > 1) wide.push_back(s - 1);
+wide.push_back(s);
+wide.push_back(s + 1);
+}
+std::sort(wide.begin(), wide.end());
+wide.erase(std::unique(wide.begin(), wide.end()), wide.end());
+steps.swap(wide);
+}
 
     constexpr u64 kInf = std::numeric_limits<u64>::max() / 4;
     std::vector<u64> dp(K, kInf);
@@ -387,7 +499,7 @@ PartitionResult partition_dp(std::span<const i32> samples,
 
     for (std::size_t j = 1; j < K; ++j) {
         const std::size_t end_off = nodes[j];
-        // zhao-A2: two-stage DP. Stage 1 ranks every candidate with the
+        // two-stage DP. Stage 1 ranks every candidate with the
 // cheap variance estimate; stage 2 runs full LPC on the best K.
 struct Cand { std::size_t i; std::size_t len; u64 cheap; };
 std::vector<Cand> cands;
@@ -538,7 +650,8 @@ PartitionResult partition_greedy(std::span<const i32> samples,
         merge_blocks_variable(samples, result, cfg);
     }
 
-    split_at_change_points(samples, result, cfg, lpc_cfg);
+    refine_blocks_full(samples, result, lpc_cfg);
+split_at_change_points(samples, result, cfg, lpc_cfg);
     postprocess_tail(samples, result, cfg, lpc_cfg);
     return result;
 }
@@ -554,7 +667,9 @@ std::vector<std::size_t> block_size_grid(const PartitionConfig& cfg) {
     const std::size_t hi = static_cast<std::size_t>(cfg.max_block_size);
     for (std::size_t L = lo; L <= hi; ) {
         out.push_back(L);
-        if (L > hi / 2) break;
+        const std::size_t mid = L + L / 2;
+if (mid <= hi && mid > L) out.push_back(mid);
+if (L > hi / 2) break;
         L *= 2;
     }
     if (out.empty() || out.back() != hi) out.push_back(hi);
@@ -565,8 +680,12 @@ u64 cost_of_block(std::span<const i32> samples,
                   const PartitionConfig& cfg,
                   const lpc::SearchConfig& lpc_cfg,
                   lpc::LpcResult* out_lpc) {
-    return estimate_block_bits(samples, lpc_cfg, cfg.bits_per_sample,
-                               -1, out_lpc);
+    // Candidate scoring must not run DDS per candidate (multiplicative cost);
+// DDS is applied once per chosen block in refine_blocks_full().
+lpc::SearchConfig cheap = lpc_cfg;
+cheap.use_dds = false;
+return estimate_block_bits(samples, cheap, cfg.bits_per_sample,
+-1, out_lpc);
 }
 
 } // namespace
@@ -577,6 +696,33 @@ PartitionResult partition_peakset(std::span<const i32> samples,
     PartitionResult result;
     const std::size_t n = samples.size();
     if (n == 0) return result;
+// --peakset-window: the energy/smoothing arrays are O(N) doubles. Bound
+// them by processing the stream in windows of at most M million samples,
+// aligned to min_block_size so no window edge can emit a short block.
+{
+const std::size_t min_sz0 =
+std::max<std::size_t>(16, static_cast<std::size_t>(cfg.min_block_size));
+const std::size_t cap = cfg.peakset_window_millions > 0
+? static_cast<std::size_t>(cfg.peakset_window_millions) * 1000000u
+: 0;
+if (cap > min_sz0 && n > cap) {
+const std::size_t step = std::max(min_sz0, (cap / min_sz0) * min_sz0);
+PartitionConfig sub = cfg;
+sub.peakset_window_millions = 0;   // no further subdivision
+for (std::size_t off = 0; off < n; off += step) {
+const std::size_t len = std::min(step, n - off);
+auto part = partition_peakset(samples.subspan(off, len), sub, lpc_cfg_in);
+for (auto& b : part.blocks) {
+b.offset += off;
+result.total_bits += b.estimated_bits;
+result.blocks.push_back(std::move(b));
+}
+}
+result.variable_block_used = true;
+postprocess_tail(samples, result, cfg, lpc_cfg_in);
+return result;
+}
+}
 
     // Same overlay as partition_dp/greedy: honor the DP flags.
     lpc::SearchConfig lpc_cfg = lpc_cfg_in;
@@ -702,7 +848,8 @@ PartitionResult partition_peakset(std::span<const i32> samples,
     if (cfg.allow_variable) {
         merge_blocks_variable(samples, result, cfg);
     }
-    split_at_change_points(samples, result, cfg, lpc_cfg);
+    refine_blocks_full(samples, result, lpc_cfg);
+split_at_change_points(samples, result, cfg, lpc_cfg);
     postprocess_tail(samples, result, cfg, lpc_cfg);
     return result;
 }
@@ -773,7 +920,8 @@ PartitionResult partition_gasc(std::span<const i32> samples,
         result.total_bits += best_bits;
         pos += best_len;
     }
-    split_at_change_points(samples, result, cfg, lpc_cfg);
+    refine_blocks_full(samples, result, lpc_cfg);
+split_at_change_points(samples, result, cfg, lpc_cfg);
     postprocess_tail(samples, result, cfg, lpc_cfg);
     return result;
 }
@@ -790,7 +938,8 @@ PartitionResult partition_gset(std::span<const i32> samples,
         std::size_t best_len = 0;
         u64 best_bits = std::numeric_limits<u64>::max();
         lpc::LpcResult best_lpc;
-        for (std::size_t L : grid) {
+        std::size_t tested = 0;
+for (std::size_t L : grid) {
             if (L > remaining) break;
             lpc::LpcResult trial;
             const u64 bits = cost_of_block(
@@ -801,11 +950,12 @@ PartitionResult partition_gset(std::span<const i32> samples,
                 static_cast<double>(best_bits) /
                 static_cast<double>(best_len)) {
                 best_len = L;
-                best_bits = bits;
-                best_lpc = std::move(trial);
-            }
-        }
-        if (best_len == 0) best_len = remaining;
+best_bits = bits;
+best_lpc = std::move(trial);
+}
+if (best_len != 0 && early_exit_allowed(cfg, ++tested)) break;
+}
+if (best_len == 0) best_len = remaining;
         Block b;
         b.offset = pos;
         b.length = best_len;
@@ -815,7 +965,8 @@ PartitionResult partition_gset(std::span<const i32> samples,
         result.total_bits += best_bits;
         pos += best_len;
     }
-    split_at_change_points(samples, result, cfg, lpc_cfg);
+    refine_blocks_full(samples, result, lpc_cfg);
+split_at_change_points(samples, result, cfg, lpc_cfg);
     postprocess_tail(samples, result, cfg, lpc_cfg);
     return result;
 }
@@ -885,7 +1036,8 @@ PartitionResult partition_chunk(std::span<const i32> samples,
               [](const Block& a, const Block& b) {
                   return a.offset < b.offset;
               });
-    split_at_change_points(samples, result, cfg, lpc_cfg);
+    refine_blocks_full(samples, result, lpc_cfg);
+split_at_change_points(samples, result, cfg, lpc_cfg);
     postprocess_tail(samples, result, cfg, lpc_cfg);
     return result;
 }

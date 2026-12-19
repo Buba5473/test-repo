@@ -86,10 +86,10 @@ public:
 
     bool consumed_all() const noexcept { return pos_ >= buf_.size(); }
     std::size_t buffered() const noexcept { return buf_.size() - pos_; }
-    // API-EXTENSION: scanner introspection (stream_bps / bytes_discarded);
-// not consumed by the codec itself.
+    // FUTURE-API: scanner introspection (stream_bps / bytes_discarded);
+    // stable public surface, not consumed by the codec itself.
 int stream_bps() const noexcept { return stream_bps_; }
-    // API-EXTENSION: scanner diagnostics for external tools.
+    // FUTURE-API: scanner diagnostics for external tools.
 std::size_t frames_emitted() const noexcept { return frames_emitted_; }
     std::size_t bytes_discarded() const noexcept { return bytes_discarded_; }
 

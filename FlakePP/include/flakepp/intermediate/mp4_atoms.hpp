@@ -18,7 +18,8 @@ namespace flakepp::intermediate::mp4 {
 // of the atom's body within the source buffer; body = body length.
 struct Atom {
     u32         type    = 0;
-    u32         size    = 0;
+    // 64-bit atoms (size==1 escape) exist; a u32 field truncated them.
+    std::size_t         size    = 0;
     std::size_t header  = 0;    // offset of the atom header
     std::size_t payload = 0;    // offset of the body
     std::size_t body    = 0;    // body length

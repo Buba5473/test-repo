@@ -32,9 +32,6 @@ struct VorbisComment {
     std::vector<std::pair<std::string, std::string>> entries;
 
     void set(std::string key, std::string value);
-    // Case-insensitive getter. Not called by the codec
-    // itself (set() replaces in place); useful for external tools
-    // that inspect tags.
     [[nodiscard]] std::optional<std::string> get(std::string_view key) const;
     void remove(std::string_view key);
 
@@ -54,7 +51,6 @@ struct Picture {
     std::vector<u8> data;
 
     std::vector<u8> serialize() const;
-    // API-EXTENSION: PICTURE body parser; not called by the codec/CLI today.
 static Picture parse(std::span<const u8> data);
     static Picture from_file(const std::filesystem::path& path);
 };
@@ -117,8 +113,8 @@ private:
 //
 // The codec itself still builds MetadataChain directly.
 // ------------------------------------------------------------------
-// API-EXTENSION: implemented, not called by the codec/CLI today;
-// retained as a stable public extension point (class Tags).
+// Flat tag map. Used by `meta --action show`; the codec itself still
+// builds MetadataChain directly. Stable public surface.
 class Tags {
 public:
     void set(std::string key, std::string value);
@@ -133,7 +129,7 @@ public:
                                                std::string>>&
         entries() const noexcept { return entries_; }
 
-    // API-EXTENSION: Tags<->VorbisComment bridge for external tools.
+    // Tags<->VorbisComment bridge (from_vorbis_comment is used by meta show).
 static Tags from_vorbis_comment(const VorbisComment& vc);
     [[nodiscard]] VorbisComment to_vorbis_comment() const;
 
@@ -181,7 +177,15 @@ struct RawBlockHeader {
     std::size_t header_offset = 0;
 };
 std::optional<RawBlockHeader> read_block_header(
-    std::span<const u8> data, std::size_t& pos);
+std::span<const u8> data, std::size_t& pos);
+
+// Single source of truth for the 4-byte metadata-block header
+// (1 last-flag + 7 type + 24 big-endian length). Appends to `out`.
+// `last` sets bit 0x80; callers that append several blocks pass
+// last=false and run finalize_last_flag() at the end.
+// Throws FlakeError if payload exceeds the 24-bit length field.
+void append_block_header(std::vector<u8>& out, int type,
+std::size_t payload_len, bool last = false);
 
 // Convenience: offset of the first audio frame.
 inline std::size_t find_audio_start(std::span<const u8> data) {

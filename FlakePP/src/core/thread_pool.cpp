@@ -12,6 +12,7 @@
 #include <thread>
 
 namespace flakepp {
+namespace { thread_local bool t_in_worker = false; }
 
 // ===========================================================================
 // Impl
@@ -47,6 +48,7 @@ struct ThreadPool::Impl {
     }
 
     void worker_loop() {
+t_in_worker = true;
         for (;;) {
             std::function<void()> task;
             {
@@ -109,6 +111,12 @@ void ThreadPool::parallel_for(std::size_t n,
                               const std::function<void(std::size_t)>& fn,
                               unsigned max_workers) {
     if (n == 0 || !impl_) return;
+// Reentrancy guard: a pool worker calling parallel_for runs inline,
+// never submits-and-waits (that would deadlock the shared pool).
+if (t_in_worker) {
+for (std::size_t i = 0; i < n; ++i) fn(i);
+return;
+}
 
     // Если задача всего одна или пул пуст — выполняем в вызывающем потоке.
     const unsigned workers = impl_->worker_count();
@@ -127,52 +135,56 @@ void ThreadPool::parallel_for(std::size_t n,
         : std::min(workers, max_workers);
     const std::size_t num_tasks = std::min<std::size_t>(n, effective_workers);
 
-    auto next = std::make_shared<std::atomic<std::size_t>>(0);
-    auto stop_flag = std::make_shared<std::atomic<bool>>(false);
-
-    auto exc = std::make_shared<std::exception_ptr>();
-    auto exc_mtx = std::make_shared<std::mutex>();
-
-    auto done_count = std::make_shared<std::atomic<std::size_t>>(0);
-    auto done_mtx = std::make_shared<std::mutex>();
-    auto done_cv = std::make_shared<std::condition_variable>();
-
-    auto wrapped = [=]() {
-        for (;;) {
-            if (stop_flag->load(std::memory_order_relaxed)) break;
-            const std::size_t i = next->fetch_add(1, std::memory_order_relaxed);
-            if (i >= n) break;
-            try {
-                fn(i);
-            } catch (...) {
-                {
-                    std::lock_guard<std::mutex> lk(*exc_mtx);
-                    if (!*exc) *exc = std::current_exception();
+    // Single cache-line-aligned batch state: one allocation instead of
+            // six, and no false sharing between the hot counters.
+            struct alignas(64) BatchState {
+                std::atomic<std::size_t> next{0};
+                std::atomic<bool> stop_flag{false};
+                std::atomic<std::size_t> done_count{0};
+                std::exception_ptr exc;
+                std::mutex exc_mtx;
+                std::mutex done_mtx;
+                std::condition_variable done_cv;
+            };
+            auto state = std::make_shared<BatchState>();
+            auto wrapped = [state, n, num_tasks, &fn]() {
+                for (;;) {
+                    if (state->stop_flag.load(std::memory_order_relaxed)) break;
+                    const std::size_t i =
+                        state->next.fetch_add(1, std::memory_order_relaxed);
+                    if (i >= n) break;
+                    try {
+                        fn(i);
+                    } catch (...) {
+                        {
+                            std::lock_guard<std::mutex> lk(state->exc_mtx);
+                            if (!state->exc) state->exc = std::current_exception();
+                        }
+                        state->stop_flag.store(true, std::memory_order_relaxed);
+                        break;
+                    }
                 }
-                stop_flag->store(true, std::memory_order_relaxed);
-                break;
-            }
-        }
-        if (done_count->fetch_add(1, std::memory_order_acq_rel) + 1 == num_tasks) {
-            std::lock_guard<std::mutex> lk(*done_mtx);
-            done_cv->notify_all();
-        }
-    };
+                if (state->done_count.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+                    num_tasks) {
+                    std::lock_guard<std::mutex> lk(state->done_mtx);
+                    state->done_cv.notify_all();
+                }
+            };
 
     for (std::size_t t = 0; t < num_tasks; ++t) {
         impl_->submit(wrapped);
     }
 
     {
-        std::unique_lock<std::mutex> lk(*done_mtx);
-        done_cv->wait(lk, [&] {
-            return done_count->load(std::memory_order_acquire) == num_tasks;
-        });
-    }
-
-    if (*exc) {
-        std::rethrow_exception(*exc);
-    }
+                std::unique_lock<std::mutex> lk(state->done_mtx);
+                state->done_cv.wait(lk, [&] {
+                    return state->done_count.load(std::memory_order_acquire) ==
+                           num_tasks;
+                });
+            }
+            if (state->exc) {
+                std::rethrow_exception(state->exc);
+            }
 }
 
 // ---------------------------------------------------------------------------

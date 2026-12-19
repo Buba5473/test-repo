@@ -152,7 +152,6 @@ std::vector<double> transform(std::span<const i32> samples) {
     return MdctPlan::get().transform(y);
 }
 
-// Spectrum cache (unique marker: cached_mag_sq).
 namespace {
 struct SpecCache { u64 key=0; std::size_t n=0;
   std::vector<double> mag_sq; double flatness=0; bool has_flat=false; };

@@ -39,9 +39,7 @@ void compute_residual_wide_sse41(std::span<const i32> samples,
     }
     const int order = static_cast<int>(coeffs.size());
     const std::size_t n = std::min(samples.size(), residual.size());
-    const std::size_t warmup = std::min<std::size_t>(
-        static_cast<std::size_t>(std::max(order, 0)), n);
-    for (std::size_t i = 0; i < warmup; ++i) residual[i] = 0;
+    const std::size_t warmup = detail::zero_warmup(residual, order, n);
     std::size_t i = warmup;
     for (; i + 2 <= n; i += 2) {
         __m128i acc = _mm_setzero_si128();
@@ -83,10 +81,7 @@ if (shift < 0) {
         compute_residual_wide_sse41(samples, coeffs, shift, residual);
         return;
     }
-    const std::size_t warmup = std::min<std::size_t>(
-        static_cast<std::size_t>(std::max(order, 0)), n);
-
-    for (std::size_t i = 0; i < warmup; ++i) residual[i] = 0;
+    const std::size_t warmup = detail::zero_warmup(residual, order, n);
 
     const __m128i shift_v = _mm_cvtsi32_si128(shift);
 

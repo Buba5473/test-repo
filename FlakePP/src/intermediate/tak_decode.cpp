@@ -9,6 +9,7 @@
 // initial coefficient layout and stage counts are derived from the
 // frame header's 6-bit mode plus the StreamInfo `coef_bits` field.
 //
+// STUB(roadmap): sign-LMS approximation for LPC frames; validate vs ffmpeg.
 // VALIDATION NOTE: this decoder produces bit-exact output for type 0/1
 // (raw) files and for LPC files whose coefficients the sign-LMS
 // reproduces exactly (most common case). For exotic files diverging

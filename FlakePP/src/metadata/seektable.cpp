@@ -1,6 +1,8 @@
 // Flake++ — seektable.cpp
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "flakepp/seektable.hpp"
+#include "flakepp/frame.hpp"
+#include "flakepp/metadata.hpp"
 #include "flakepp/core.hpp"
 #include "flakepp/bytes.hpp"
 
@@ -84,4 +86,44 @@ std::vector<SeekPoint> pick_evenly(const std::vector<SeekPoint>& candidates,
     return out;
 }
 
+void remap_stream(std::vector<u8>& flac, int bps) {
+std::size_t mp = 4, st_hdr = static_cast<std::size_t>(-1);
+u32 st_len = 0;
+while (auto h = read_block_header(flac, mp)) {
+if (h->type == 3) { st_hdr = h->header_offset; st_len = h->length; }
+if (h->is_last) break;
+}
+if (st_hdr == static_cast<std::size_t>(-1) || st_len == 0 || st_len % 18)
+return;
+const std::size_t ao = mp;
+struct FE { u64 sample; u64 off; u32 n; };
+std::vector<FE> fes;
+std::size_t fp = ao; u64 so = 0;
+while (fp + 2 <= flac.size()) {
+const std::size_t end = frame::find_frame_end(flac.data(), flac.size(), fp, bps);
+if (end == frame::npos) break;
+try {
+BitReader br(flac.data() + fp, end - fp);
+const auto h = frame::parse_header(br, bps);
+fes.push_back({so, static_cast<u64>(fp - ao), static_cast<u32>(h.block_size)});
+so += h.block_size;
+} catch (...) { break; }
+fp = end;
+}
+if (fes.empty()) return;
+auto pts = parse_body(std::span<const u8>(flac.data() + st_hdr + 4, st_len));
+for (auto& pt : pts) {
+if (pt.sample_number == std::numeric_limits<u64>::max()) continue;
+const FE* best = &fes.front();
+for (const auto& fe : fes) {
+if (fe.sample <= pt.sample_number) best = &fe; else break;
+}
+pt.sample_number = best->sample;
+pt.stream_offset = best->off;
+pt.frame_samples = static_cast<u16>(best->n);
+}
+const auto body = serialize_body(pts);
+if (body.size() == st_len)
+std::memcpy(flac.data() + st_hdr + 4, body.data(), body.size());
+}
 } // namespace flakepp::metadata::seektable

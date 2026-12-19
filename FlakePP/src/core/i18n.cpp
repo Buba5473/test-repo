@@ -119,8 +119,8 @@ constexpr ArgDoc kArgs[] = {
      "Max analysis window, in millions of samples. Caps peakset DP memory.",
      "Максимальное окно анализа в миллионах сэмплов. Ограничивает память peakset DP."},
     {"--queue-size", "", "encode", "<N>",
-     "Bounded output-frame queue; 0 = unlimited. Lower = less peak memory, higher = fewer stalls.",
-     "Ограниченная очередь выходных кадров; 0 = без ограничения. Меньше — меньше пиковой памяти; больше — меньше пауз."},
+     "Cap on blocks planned per parallel window; 0 = plan all at once. Bounds planning working memory (the output frame buffer stays O(block_count)).",
+     "Ограничение числа блоков, планируемых за одно параллельное окно; 0 = все сразу. Ограничивает память планирования (буфер выходных кадров остаётся O(block_count))."},
     {"--ogg", "", "encode", "",
      "Write Ogg-FLAC instead of native FLAC. RFC 5334 mapping; each frame is one packet (may span pages).",
      "Писать Ogg-FLAC вместо native FLAC. Отображение по RFC 5334; каждый кадр — один пакет (может занимать несколько страниц)."},
@@ -167,7 +167,13 @@ constexpr ArgDoc kArgs[] = {
     {"--lossy-profile", "", "encode", "<name>",
      "Named lossy preset: voice, speech, music-low, music, music-high, transparent, near-lossless. Implies --lossy. See --list-presets.",
      "Именованный lossy-пресет: voice, speech, music-low, music, music-high, transparent, near-lossless. Подразумевает --lossy."},
-    {"--list-presets", "", "global", "",
+    {"--lossy-quality", "", "encode", "<0..10>",
+"Set lossy quality explicitly (implies --lossy). 0 = aggressive, 10 = near-transparent.",
+"Явно задать lossy-качество (включает --lossy). 0 — агрессивно, 10 — почти прозрачно."},
+{"--recompress", "", "library", "",
+"Re-encode each file in place (opt-in). Without it, library never rewrites audio.",
+"Перекодировать файлы на месте (opt-in). Без флага library не перезаписывает аудио."},
+{"--list-presets", "", "global", "",
      "List every lossless and lossy preset with a one-line description.\nAdd --verbose for full config dumps.",
      "Список всех lossless- и lossy-пресетов с кратким описанием.\nС --verbose — полный дамп конфигов."},
     {"--lossy-mode", "", "encode", "<auto|fixed|white>",
@@ -328,11 +334,11 @@ constexpr ArgDoc kArgs[] = {
      "Force a SIMD dispatch level.\nOverrides runtime detection; useful for testing and for working around\na suspected ISA-specific bug. The chosen level is still validated against\nthe CPU; unsupported levels fall back to scalar.",
      "Принудительно задать SIMD-уровень.\nПерекрывает runtime-детекцию; полезно для тестов. Уровень проверяется по CPU."},
     {"--details", "", "global|verify", "",
+"Verbose verify output.\nPrints the failing frame index, stored vs. computed MD5 and (on request)\nthe first mismatched sample.",
+"Подробный вывод verify.\nПечатает номер кадра, MD5 и первый несовпавший сэмпл."},
 {"--max-decode-mem", "", "decode|verify", "<N>",
 "Cap decoder allocation in bytes (0 = unlimited).",
 "Ограничить память декодера в байтах (0 = без ограничения)."},
-     "Verbose verify output.\nPrints the failing frame index, stored vs. computed MD5 and (on request)\nthe first mismatched sample.",
-     "Подробный вывод verify.\nПечатает номер кадра, MD5 и первый несовпавший сэмпл."},
     {"--action", "", "global|meta|ogg|cue",
      "<show|set|remove|copy|padding|wrap|unwrap|validate>",
      "Subcommand action.\nmeta: show|set|remove|copy|padding; ogg: wrap|unwrap; cue: show|validate.",
@@ -757,7 +763,7 @@ std::string help_argument(std::string_view arg) {
     const ArgDoc* a = find_arg(arg);
     if (!a) return {};
     std::string out = arg_detail(active_lang(), *a);
-    // v9: annotate build-gated flags with their real availability
+    // annotate build-gated flags with their real availability
     // so --help never advertises a feature this binary cannot run.
     // The flag itself stays registered unconditionally: the
     // test_cli_spec cross-check is textual (no preprocessor), so

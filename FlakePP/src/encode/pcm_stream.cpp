@@ -70,8 +70,29 @@ protected:
     explicit ContainerReader(std::istream& in) : in_(in) {}
 
     void seek_to_pcm() {
-        in_.clear();
-        in_.seekg(static_cast<std::streamoff>(pcm_offset_));
+            in_.clear();
+            in_.seekg(static_cast<std::streamoff>(pcm_offset_));
+        }
+    // Containers may declare size unknown (CAF mChunkSize == -1,
+    // AU data_size == 0xFFFFFFFF). Measure once from the stream.
+    void measure_unknown_pcm_size() {
+    if (pcm_size_ != 0) return;
+    const auto saved = in_.tellg();
+    in_.clear();
+    in_.seekg(0, std::ios::end);
+    const auto end_pos = in_.tellg();
+    if (end_pos != std::streampos(-1) &&
+    end_pos > static_cast<std::streampos>(pcm_offset_)) {
+    pcm_size_ = static_cast<std::size_t>(end_pos) - pcm_offset_;
+    const std::size_t fb =
+    static_cast<std::size_t>(container_bits_ / 8) *
+    static_cast<std::size_t>(info_.channels);
+    if (fb > 0) info_.total_frames = pcm_size_ / fb;
+    }
+    if (saved != std::streampos(-1)) {
+    in_.clear();
+    in_.seekg(saved);
+    }
     }
 
     std::istream& in_;
@@ -145,35 +166,54 @@ public:
         shift_          = hdr.container_bits - hdr.valid_bits;
         big_endian_     = hdr.big_endian;
         signed_8bit_    = hdr.signed_8bit;
-        if (pcm_size_ == 0) {
-            // mChunkSize == -1: data chunk size unknown. Measure
-            // by seeking to end and back; this works for any
-            // seekable stream (file- or memory-backed), removing
-            // the previous dependency on a filesystem path.
-            const auto saved = in_.tellg();
-            in_.clear();
-            in_.seekg(0, std::ios::end);
-            const auto end_pos = in_.tellg();
-            if (end_pos != std::streampos(-1) &&
-                end_pos > static_cast<std::streampos>(pcm_offset_)) {
-                pcm_size_ = static_cast<std::size_t>(end_pos) -
-                            pcm_offset_;
-                const std::size_t fb =
-                    static_cast<std::size_t>(container_bits_ / 8)
-                  * static_cast<std::size_t>(info_.channels);
-                if (fb > 0) {
-                    info_.total_frames = pcm_size_ / fb;
-                }
-            }
-            if (saved != std::streampos(-1)) {
-                in_.clear();
-                in_.seekg(saved);
-            }
-        }
+        measure_unknown_pcm_size();
         seek_to_pcm();
     }
 };
 
+// AU (Sun/NeXT) and Wave64 were handled by read_pcm()/probe_pcm()
+// but not by pcm::open(), so `encode --stream` failed on files the
+// normal path accepted. Both reuse ContainerReader's buffering loop.
+class AuReader final : public ContainerReader {
+public:
+explicit AuReader(std::istream& in) : ContainerReader(in) {
+auto src = pcm_header::make_stream_source(in_);
+const auto hdr = pcm_header::parse_au(*src);
+info_.channels        = hdr.channels;
+info_.bits_per_sample = hdr.container_bits;
+info_.sample_rate     = hdr.sample_rate;
+info_.total_frames    = hdr.total_frames;
+info_.is_aiff         = false;
+pcm_offset_     = hdr.pcm_offset;
+pcm_size_       = hdr.pcm_size;
+container_bits_ = hdr.container_bits;
+shift_          = 0;
+big_endian_     = hdr.big_endian;
+signed_8bit_    = hdr.signed_8bit;
+measure_unknown_pcm_size();
+seek_to_pcm();
+}
+};
+
+class Wave64Reader final : public ContainerReader {
+public:
+explicit Wave64Reader(std::istream& in) : ContainerReader(in) {
+auto src = pcm_header::make_stream_source(in_);
+const auto hdr = pcm_header::parse_wave64(*src);
+info_.channels        = hdr.channels;
+info_.bits_per_sample = hdr.valid_bits;
+info_.sample_rate     = hdr.sample_rate;
+info_.total_frames    = hdr.total_frames;
+info_.is_aiff         = false;
+pcm_offset_     = hdr.pcm_offset;
+pcm_size_       = hdr.pcm_size;
+container_bits_ = hdr.container_bits;
+shift_          = hdr.container_bits - hdr.valid_bits;
+big_endian_     = false;
+signed_8bit_    = false;   // RIFF-family: unsigned 8-bit
+seek_to_pcm();
+}
+};
 } // namespace
 
 namespace {
@@ -340,7 +380,10 @@ std::unique_ptr<StreamReader> open_from_source(
         std::memcmp(head, "BW64", 4) == 0;
     const bool is_form = std::memcmp(head, "FORM", 4) == 0;
     const bool is_caff = std::memcmp(head, "caff", 4) == 0;
-    if (is_riff || is_form || is_caff) {
+        const bool is_au   = std::memcmp(head, ".snd", 4) == 0;
+    const bool is_w64  = got >= 16 && std::memcmp(head, "riff", 4) == 0 &&
+    head[8] == 0x2E && head[9] == 0x91;
+    if (is_riff || is_form || is_caff || is_au || is_w64) {
         if (!src.is_seekable()) {
             throw IoError(
                 "pcm: WAV/AIFF/CAF source is not seekable; "
@@ -350,16 +393,20 @@ std::unique_ptr<StreamReader> open_from_source(
         src.seek(0);
         auto sis = std::make_unique<io::SourceIstream>(src);
         std::unique_ptr<StreamReader> inner;
-        if (is_riff) inner = std::make_unique<WavReader>(*sis);
+        if (is_riff)      inner = std::make_unique<WavReader>(*sis);
         else if (is_form) inner = std::make_unique<AiffReader>(*sis);
-        else inner = std::make_unique<CafReader>(*sis);
+        else if (is_au)   inner = std::make_unique<AuReader>(*sis);
+        else if (is_w64)  inner = std::make_unique<Wave64Reader>(*sis);
+        else              inner = std::make_unique<CafReader>(*sis);
         return std::make_unique<SourceIstreamReader>(
             std::move(owned), std::move(sis), std::move(inner));
     }
     const auto fmt = intermediate::detect(
         std::span<const u8>(head, got), hint);
+    const bool is_flac = std::memcmp(head, "fLaC", 4) == 0;
     const bool streamable =
-        fmt == intermediate::Format::Alac ||
+            is_flac ||
+    fmt == intermediate::Format::Alac ||
         fmt == intermediate::Format::WavPack ||
         fmt == intermediate::Format::Monkey ||
         fmt == intermediate::Format::Tak ||
@@ -438,7 +485,16 @@ std::unique_ptr<StreamReader> open_aiff(const std::filesystem::path& path) {
     return std::make_unique<TypedFileOwnedReader<AiffReader>>(path);
 }
 std::unique_ptr<StreamReader> open(const std::filesystem::path& path) {
-    auto fsrc = flakepp::io::make_file_source(path);
+{
+std::ifstream probe(path, std::ios::binary);
+char m[4] = {};
+if (probe.read(m, 4)) {
+if (std::memcmp(m, "RIFF", 4) == 0 || std::memcmp(m, "RF64", 4) == 0 ||
+std::memcmp(m, "BW64", 4) == 0) return open_wav(path);
+if (std::memcmp(m, "FORM", 4) == 0) return open_aiff(path);
+}
+}
+auto fsrc = flakepp::io::make_file_source(path);
     io::Source& ref = *fsrc;
     return open_from_source(std::move(fsrc), ref,
                             path.extension().string());

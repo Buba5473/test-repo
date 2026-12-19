@@ -362,7 +362,7 @@ inline Result decode(std::span<const u8> flac) {
         } else if ((first_byte & 0xFEu) == 0xFCu) {
             for (int i = 0; i < 5; ++i) (void)br.read_bits(8);
         } else if (first_byte == 0xFEu) {
-            // ref-utf8-36: 7-byte form (36-bit sample number).
+            // 7-byte form (36-bit sample number).
             for (int i = 0; i < 6; ++i) (void)br.read_bits(8);
         } else {
             throw std::runtime_error("ref_flac: bad UTF-8 number");

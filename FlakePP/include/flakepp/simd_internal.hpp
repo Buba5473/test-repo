@@ -22,7 +22,7 @@ namespace flakepp::simd::detail {
     int order,
     int shift) noexcept {
     if (order <= 0) return false;
-    // fallback-shift: the SIMD kernels accumulate in 32-bit lanes and then
+    // the SIMD kernels accumulate in 32-bit lanes and then
     // subtract the prediction in 32-bit. BOTH the pre-shift accumulation
     // and the final residual must fit i32, otherwise the vector path wraps
     // where the scalar 64-bit path does not (breaking cross-ISA identity).
@@ -43,6 +43,18 @@ max_s > 0x7FFFFFFFll / abs_c_sum) return true; // i64 overflow guard
 const i64 prod = abs_c_sum * max_s;
     if (prod > kI32Max) return true;
     return ((prod >> shift) + max_s) > kI32Max;
+}
+
+// Shared warmup prologue for every compute_residual kernel (scalar +
+// four ISA copies). Zero-fills residual[0..warmup) and returns warmup.
+// Single source of truth; the vector loops themselves stay per-ISA.
+[[nodiscard]] inline std::size_t zero_warmup(std::span<i32> residual,
+                                             int order,
+                                             std::size_t n) noexcept {
+    const std::size_t warmup = std::min<std::size_t>(
+        static_cast<std::size_t>(std::max(order, 0)), n);
+    for (std::size_t i = 0; i < warmup; ++i) residual[i] = 0;
+    return warmup;
 }
 
 // Scalar 64-bit fallback for compute_residual when SIMD would overflow.
@@ -100,21 +112,28 @@ const std::size_t n = s.size();
 const int k_max = std::min(max_order, static_cast<int>(n) - 1);
 std::fill(autoc.begin(), autoc.end(), 0.0);
 if (n == 0 || max_order < 0) return;
+// Convert once to double (exact for |x| <= 2^31): the inner loops then
+// reuse the cached values instead of re-casting every access. Summation
+// order is unchanged, so results stay bit-identical.
+thread_local std::vector<double> xd_buf;
+if (xd_buf.size() < n) xd_buf.resize(n);
+double* xd = xd_buf.data();
+for (std::size_t i = 0; i < n; ++i) xd[i] = static_cast<double>(s[i]);
 constexpr int W = 8;
 for (int k0 = 0; k0 <= k_max; k0 += W) {
 const int w = std::min(W, k_max - k0 + 1);
 std::array<double, W> acc{};
 for (int i = k0; i < k0 + w - 1 && i < static_cast<int>(n); ++i) {
-const double x = static_cast<double>(s[static_cast<std::size_t>(i)]);
+const double x = xd[static_cast<std::size_t>(i)];
 for (int j = 0; j <= i - k0; ++j)
 acc[static_cast<std::size_t>(j)] +=
-x * static_cast<double>(s[static_cast<std::size_t>(i - (k0 + j))]);
+x * xd[static_cast<std::size_t>(i - (k0 + j))];
 }
 for (std::size_t i = static_cast<std::size_t>(k0 + w - 1); i < n; ++i) {
-const double x = static_cast<double>(s[i]);
+const double x = xd[i];
 for (int j = 0; j < w; ++j)
 acc[static_cast<std::size_t>(j)] +=
-x * static_cast<double>(s[i - static_cast<std::size_t>(k0 + j)]);
+x * xd[i - static_cast<std::size_t>(k0 + j)];
 }
 for (int j = 0; j < w; ++j)
 autoc[static_cast<std::size_t>(k0 + j)] = acc[static_cast<std::size_t>(j)];

@@ -7,6 +7,8 @@
 
 #include "flakepp/core.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <functional>
 #include <fstream>
@@ -22,10 +24,62 @@
 
 namespace flakepp::io {
 
+namespace detail {
+
+// Unique temp name: a fixed suffix collides when two writers target
+// the same file outside a DirectoryLock. Keeps *.flakepp.tmp so
+// existing ignore rules still match.
+inline std::filesystem::path tmp_for(const std::filesystem::path& path) {
+static std::atomic<unsigned> seq{0};
+const auto stamp = static_cast<unsigned long long>(
+std::chrono::steady_clock::now().time_since_epoch().count());
+return path.parent_path() /
+(path.filename().string() + "." + std::to_string(stamp) + "-"
+ + std::to_string(seq.fetch_add(1)) + ".flakepp.tmp");
+}
+
+inline void fsync_file(const std::filesystem::path& p) {
+#if defined(__unix__) || defined(__APPLE__)
+if (int fd = ::open(p.c_str(), O_RDONLY); fd >= 0) {
+(void)::fsync(fd);
+(void)::close(fd);
+}
+#else
+(void)p;
+#endif
+}
+
+// fsync of the parent directory makes the rename itself durable.
+inline void fsync_dir(const std::filesystem::path& d) {
+#if defined(__unix__) || defined(__APPLE__)
+const auto dir = d.empty() ? std::filesystem::path(".") : d;
+if (int fd = ::open(dir.c_str(), O_RDONLY); fd >= 0) {
+(void)::fsync(fd);
+(void)::close(fd);
+}
+#else
+(void)d;
+#endif
+}
+
+inline void install_tmp(const std::filesystem::path& tmp,
+const std::filesystem::path& path) {
+fsync_file(tmp);
+std::error_code ec;
+std::filesystem::rename(tmp, path, ec);
+if (ec) {
+std::error_code ec2;
+std::filesystem::remove(tmp, ec2);
+throw IoError("atomic_write: rename failed: " + ec.message());
+}
+fsync_dir(path.parent_path());
+}
+
+}  // namespace detail
+
 inline void atomic_write(const std::filesystem::path& path,
                          std::span<const u8> data) {
-    const auto tmp = path.parent_path() /
-        (path.filename().string() + ".flakepp.tmp");
+    const auto tmp = detail::tmp_for(path);
 
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
@@ -42,20 +96,7 @@ inline void atomic_write(const std::filesystem::path& path,
         }
     }
 
-#if defined(__unix__) || defined(__APPLE__)
-    if (int fd = ::open(tmp.c_str(), O_RDONLY); fd >= 0) {
-        (void)::fsync(fd);
-        (void)::close(fd);
-    }
-#endif
-
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {
-        std::error_code ec2;
-        std::filesystem::remove(tmp, ec2);
-        throw IoError("atomic_write: rename failed: " + ec.message());
-    }
+detail::install_tmp(tmp, path);
 }
 
 inline void atomic_write(const std::filesystem::path& path,
@@ -71,8 +112,7 @@ inline void atomic_write(const std::filesystem::path& path,
 inline void atomic_write_stream(
     const std::filesystem::path& path,
     const std::function<void(std::ostream&)>& writer) {
-    const auto tmp = path.parent_path() /
-        (path.filename().string() + ".flakepp.tmp");
+    const auto tmp = detail::tmp_for(path);
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         if (!out) {

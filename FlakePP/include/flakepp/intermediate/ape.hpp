@@ -36,6 +36,18 @@ namespace flakepp::intermediate::ape {
 // Falls back to full decode for formats whose header requires
 // walking complex containers (ALAC, WMA, DSD).
 [[nodiscard]] encode::AudioBuffer probe(std::span<const u8> data);
+// Frame layout from the modern header (shared by decode/probe/demuxer).
+struct FrameLayout {
+u32 audio_start = 0;
+u32 blocks_per_frame = 0;
+u32 final_frame_blocks = 0;
+// Number of APE frames (blocks) — NOT PCM samples.
+u32 total_frames = 0;
+// PCM sample count: (total_frames-1)*blocks_per_frame + final_frame_blocks.
+u32 total_pcm_frames = 0;
+u16 compression = 0;
+};
+[[nodiscard]] FrameLayout frame_layout(std::span<const u8> data);
 
 // APEv2 tag access (ported from MAC_SDK, BSD-3-Clause).
 // These wrappers keep the tag namespace private so callers
@@ -50,9 +62,9 @@ struct TagEntry {
 // Replace the APEv2 tag at the end of `data` with the given
 // key/value pairs. The old tag (if any) is stripped; a new
 // one is appended. Returns the resulting file bytes.
-[[nodiscard]] // API-EXTENSION: implemented, not called by the codec/CLI today;
-// retained as a stable public extension point (write_tags).
-std::vector<u8> write_tags(
+// Public APEv2 tag writer. Exercised by `meta --action set|remove` on
+// APE inputs; also a stable public API for external taggers.
+[[nodiscard]] std::vector<u8> write_tags(
     std::span<const u8> data,
     std::span<const TagEntry> tags);
 

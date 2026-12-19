@@ -210,8 +210,15 @@ DecodedStream decode_stream(std::span<const u8> flac) {
             auto fr = decode_frame(
                 std::span<const u8>(flac.data() + pos, end - pos),
                 si.bits_per_sample);
+            // STREAMINFO.total_samples == 0 (unknown) is legal, so the up-front
+            // check alone can be bypassed by a crafted stream. Enforce the cap
+            // on every append as well.
+            if (cap > 0 &&
+            (out.samples.size() + fr.samples.size()) * sizeof(i32) > cap) {
+            return DecodedStream{};
+            }
             out.samples.insert(out.samples.end(),
-                               fr.samples.begin(), fr.samples.end());
+                                           fr.samples.begin(), fr.samples.end());
             ++out.frames_seen;
         } catch (...) {
             ++out.damaged_frames;

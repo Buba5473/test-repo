@@ -6,7 +6,10 @@
 // Scope: text frames (TIT2, TPE1, TALB, TPE2, TDRC, TYER, TCON,
 // TRCK, TPOS, TCOM), comments (COMM), attached pictures (APIC).
 // Text encodings 0..3 (Latin-1, UTF-16 w/ BOM, UTF-16BE, UTF-8).
-// Unsynchronisation (v2.2/2.3 global, v2.4 per-frame) honoured.
+// Unsynchronisation honoured: v2.2/2.3 global flag and v2.4 per-frame
+// flag (0x0002). Frame flags are parsed: grouping identity and the
+// data length indicator are stripped; compressed and encrypted
+// frames are skipped (no zlib / crypto dependency).
 // Unknown text frames preserved as raw entries.
 //
 // No external dependencies. Best-effort: malformed frames are

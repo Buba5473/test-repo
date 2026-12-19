@@ -49,5 +49,10 @@ SubframeHint predict_subframe_type(std::span<const i32> samples,
 // from a slightly smaller parameter than the mean suggests.
 int find_rice_param_skewed(std::span<const i32> residual,
                            int max_param = 14);
+// Overload with a caller-supplied base parameter (e.g. the histogram
+// estimate). Skips the redundant internal mean-based search; the
+// moment pass and adaptive-gain cross-check still run.
+int find_rice_param_skewed(std::span<const i32> residual,
+int max_param, int base_param);
 
 } // namespace flakepp::analysis

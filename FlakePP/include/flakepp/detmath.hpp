@@ -25,7 +25,8 @@ namespace flakepp::detmath {
 // the IEEE-754 exponent. Returns INT32_MIN for x <= 0 or non-finite
 // x. Not currently used by the codec; retained as a
 // deterministic primitive for external callers.
-// API-HOOK: deterministic floor(log2) for external callers
+// FUTURE-API: deterministic floor(log2); stable public surface,
+// not called by the codec today.
 int floor_log2(double x);
 
 // Deterministic log2. Special cases match std::log2.

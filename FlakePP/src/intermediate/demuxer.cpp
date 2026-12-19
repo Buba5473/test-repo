@@ -106,7 +106,6 @@ public:
                     scanner_ = frame::FrameScanner(track_.bits_per_sample);
                     scanner_.feed(std::span<const u8>(
                             head.data() + scan_pos, head.size() - scan_pos));
-                        audio_started_ = true;
                         return;
                     }
                 }
@@ -225,7 +224,6 @@ private:
     TrackInfo track_;
     u64 current_samples_ = 0;
     std::size_t audio_start_ = 0;
-    bool audio_started_  = false;
     bool src_eof_        = false;
     bool eof_            = false;
 };
@@ -315,7 +313,9 @@ public:
             if (!win_->available(pos_, 32)) return std::nullopt;
             const auto h = win_->view(pos_, 32);
             if (std::memcmp(h.data(), "wvpk", 4) != 0) return std::nullopt;
-            const u32 bs = bytes::rd_le32(h.data() + 4) + 8;
+            const u32 raw = bytes::rd_le32(h.data() + 4);
+            if (raw < 24 || raw > 0x0FFFFFFFu) return std::nullopt;
+            const u32 bs = raw + 8;
             if (!win_->available(pos_, bs)) return std::nullopt;
             const u32 n = bytes::rd_le32(h.data() + 20);
             if (n == 0) { pos_ += bs; win_->advance(pos_); continue; }
@@ -373,9 +373,9 @@ private:
     TrackInfo info_;
 };
 // ===========================================================================
-// ApeDemuxer — first frame only (predictor history blocks continuation).
+// ApeDemuxer — iterates over all audio blocks; predictor history is
+// carried across blocks by ApeFrameDecoder.
 // ===========================================================================
-// ApeDemuxer: iterates over all audio blocks, not just the first.
 // Uses the same [size:4][crc:4][payload] layout the one-shot
 // decoder expects, so each Packet can be passed straight to
 // ApeFrameDecoder.
@@ -383,31 +383,20 @@ class ApeDemuxer final : public Demuxer {
 public:
     void open(io::Source& src) override {
         win_.emplace(src);
-        if (!win_->available(0, 48))
-            throw FormatError("ApeDemuxer: truncated header");
-        const auto h = win_->view(0, 48);
+        if (!win_->available(0, 76))
+throw FormatError("ApeDemuxer: truncated header");
+const auto h = win_->view(0, 76);
         if (std::memcmp(h.data(), "MAC ", 4) != 0)
             throw FormatError("ApeDemuxer: missing MAC magic");
-        const u16 ver = static_cast<u16>(h[4]) | (static_cast<u16>(h[5]) << 8);
-        if (ver < 3980 || ver > 3990)
-            throw FormatError("ApeDemuxer: unsupported APE version");
-        const u16 comp = static_cast<u16>(h[6]) | (static_cast<u16>(h[7]) << 8);
-        auto rd = [&](int o) { return bytes::rd_le32(h.data() + o); };
-        const u32 hb = rd(12), tf = rd(28), fb = rd(32), tb = rd(36);
-        const u16 bits = static_cast<u16>(h[40]) | (static_cast<u16>(h[41]) << 8);
-        const int ch = bits >> 13, bps = (bits >> 5) & 0xFF;
-        if (ch < 1 || ch > 2)
-            throw FormatError("ApeDemuxer: unsupported channel count");
-        if (bps != 8 && bps != 16 && bps != 24)
-            throw FormatError("ApeDemuxer: unsupported bit depth");
-        track_ = TrackInfo{};
-        track_.id = 0; track_.codec = Codec::Monkey;
-        track_.channels = ch; track_.bits_per_sample = bps;
-        track_.sample_rate = static_cast<int>(rd(44));
-        track_.total_frames = tf;
-        track_.preset = static_cast<int>(comp);
-        full_ = (ver >= 3990) ? 73728u * 4 : 73728u;
-        final_ = fb; total_ = tb; idx_ = 0; pos_ = hb; pts_ = 0;
+        const auto fl = ape::frame_layout(win_->view(0, win_->buffered()));
+const auto pr = ape::probe(win_->view(0, win_->buffered()));
+track_ = TrackInfo{};
+track_.id = 0; track_.codec = Codec::Monkey;
+track_.channels = pr.channels; track_.bits_per_sample = pr.bits_per_sample;
+track_.sample_rate = pr.sample_rate; track_.total_frames = pr.total_frames;
+track_.preset = static_cast<int>(fl.compression);
+full_ = fl.blocks_per_frame; final_ = fl.final_frame_blocks;
+total_ = fl.total_frames; idx_ = 0; pos_ = fl.audio_start; pts_ = 0;
     }
     std::span<const TrackInfo> tracks() const override {
         return std::span<const TrackInfo>(&track_, 1);
@@ -546,6 +535,9 @@ public:
   const u32 dsd_rate = bytes::rd_le32(f+8);
   track_.last_frame_size=block_size_;
   track_.extradata.resize(4); bytes::wr_le32(track_.extradata.data(), dsd_rate);
+  decim_ = dsd::decimation_for_rate(dsd_rate);
+  taps_  = dsd::fir_taps_for_decimation(decim_);
+  current_samples_ = 0;
   data_off_ = 28 + static_cast<std::size_t>(bytes::rd_le64(head.data()+32));
   block_index_=0;
  }
@@ -555,7 +547,18 @@ public:
   const std::size_t bpb = block_size_*static_cast<std::size_t>(channels_);
   const std::size_t off = data_off_ + block_index_*bpb;
   if (!win_->available(off,bpb)) return std::nullopt;
-  Packet pkt; pkt.track_id=0; pkt.pts=0; pkt.is_keyframe=true;
+  // Cumulative PCM frames after k blocks of B bits, matching the
+  // continuous decimator exactly (history trimming preserves phase).
+  const u64 bits_per_block = static_cast<u64>(block_size_) * 8u;
+  auto total_at = [&](u64 bits) -> u64 {
+  const u64 taps = static_cast<u64>(taps_);
+  return bits >= taps ? (bits - taps) / static_cast<u64>(decim_) + 1 : 0;
+  };
+  const u64 before = total_at(block_index_ * bits_per_block);
+  const u64 after  = total_at((block_index_ + 1) * bits_per_block);
+  Packet pkt; pkt.track_id=0; pkt.pts=before; pkt.is_keyframe=true;
+  pkt.duration = after - before;
+  current_samples_ = after;
   const auto v = win_->view(off,bpb); pkt.data.assign(v.begin(),v.end());
   ++block_index_;
   if (!win_->available(off+bpb,bpb)) pkt.is_last=true;
@@ -568,6 +571,7 @@ public:
 private:
  std::optional<SeqWindow> win_; std::size_t data_off_=0,block_size_=0,block_index_=0;
  int channels_=0; TrackInfo track_;
+ int decim_=64, taps_=512; u64 current_samples_=0;
 };
 class DsfPacketDecoder final : public PacketDecoder {
 public:

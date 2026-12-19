@@ -81,6 +81,8 @@ function(_flakepp_simd_flags level out_var)
         list(APPEND _flags "/fp:precise")
     else()
         # GCC / Clang
+        # Deterministic FP: never contract mul+add into FMA.
+        list(APPEND _flags "-ffp-contract=off")
         if(level STREQUAL "sse41")
             set(_flags "-msse4.1")
         elseif(level STREQUAL "avx2")

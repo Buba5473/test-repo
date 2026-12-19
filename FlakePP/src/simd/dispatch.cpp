@@ -209,7 +209,6 @@ void restore_signal(std::span<const i32> residual,
 void autocorrelation(std::span<const i32> samples,
  std::span<double> autoc,
  int max_order){
- // lagwise-dispatch
  switch(current_level()){
 #ifdef FLAKEPP_HAVE_neon
  case Level::Neon: detail::autocorrelation_neon(samples,autoc,max_order);return;

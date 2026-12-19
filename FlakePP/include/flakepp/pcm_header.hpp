@@ -41,7 +41,9 @@ struct AiffHeader {
     std::size_t pcm_offset     = 0;
     std::size_t pcm_size       = 0;
     bool        is_aifc        = false;
-    bool        little_endian  = false;
+bool        little_endian  = false;
+// AIFC 'raw ' stores UNSIGNED 8-bit; AIFF/'NONE'/'sowt' are signed.
+bool        signed_8bit    = true;
 };
 
 struct AuHeader {
@@ -104,6 +106,13 @@ public:
         for (int i = 0; i < 8; ++i) v = (v << 8) | b[i];
         return v;
     }
+[[nodiscard]] u64 read_u64_le() {
+u8 b[8];
+if (read_bytes(b, 8) < 8) throw FormatError("pcm_header: eof");
+u64 v = 0;
+for (int i = 7; i >= 0; --i) v = (v << 8) | b[i];
+return v;
+}
     [[nodiscard]] double read_f64_be() {
         const u64 v = read_u64_be();
         double d;
@@ -347,8 +356,12 @@ inline void safe_skip(Source& src, std::size_t delta) {
                         "pcm_header: AIFC compression type not PCM");
                 }
                 h.little_endian =
-                    (c0 == 's' && c1 == 'o' &&
-                     c2 == 'w' && c3 == 't');
+                                    (c0 == 's' && c1 == 'o' &&
+                                     c2 == 'w' && c3 == 't');
+                const bool is_raw =
+                (c0 == 'r' && c1 == 'a' &&
+                c2 == 'w' && c3 == ' ');
+                if (is_raw && h.valid_bits == 8) h.signed_8bit = false;
             }
             if (got < size) detail::safe_skip(src, size - got);
             have_comm = true;
@@ -458,8 +471,11 @@ inline void safe_skip(Source& src, std::size_t delta) {
                 h.valid_bits != 24 && h.valid_bits != 32) {
                 throw FormatError("pcm_header: CAF unsupported valid bits");
             }
-            h.big_endian  = (flags & 2u) != 0;
-            h.signed_8bit = (flags & 4u) != 0;
+            // CAF lpcm: bit0 float, bit1 little-endian, bit2 non-interleaved.
+// Integer lpcm is always signed (Apple CAF spec).
+if (flags & 4u) throw FormatError("pcm_header: CAF non-interleaved lpcm");
+h.big_endian  = (flags & 2u) == 0;
+h.signed_8bit = true;
             if (size > 32) detail::safe_skip(src, size - 32);
             have_desc = true;
         } else if (tag == 0x64617461u) {  // 'data'
@@ -514,7 +530,8 @@ inline void safe_skip(Source& src, std::size_t delta) {
         case 3:  h.container_bits = 16; h.signed_8bit = true;  break;
         case 4:  h.container_bits = 24; h.signed_8bit = true;  break;
         case 5:  h.container_bits = 32; h.signed_8bit = true;  break;
-        case 6:  h.container_bits = 32; h.signed_8bit = true;  break; // float
+        case 6:
+throw FormatError("pcm_header: AU float32 (encoding 6) is not integer PCM");
         default: throw FormatError("pcm_header: AU unsupported encoding");
     }
     h.pcm_offset = data_offset;
@@ -533,54 +550,64 @@ inline void safe_skip(Source& src, std::size_t delta) {
 //  Wave64 (Sony) parser — 16-byte GUIDs + 64-bit sizes, little-endian.
 // =========================================================================
 [[nodiscard]] inline WavHeader parse_wave64(Source& src) {
-    WavHeader h;
-    u8 guid[16];
-    if (src.read_bytes(guid, 16) < 16)
-        throw FormatError("pcm_header: truncated Wave64 header");
-    // RIFF GUID: 72 69 66 66 2E 91 CF 11 A5 D6 28 DB 04 C1 00 00
-    static const u8 kRiffGuid[16] = {
-        0x72, 0x69, 0x66, 0x66, 0x2E, 0x91, 0xCF, 0x11,
-        0xA5, 0xD6, 0x28, 0xDB, 0x04, 0xC1, 0x00, 0x00
-    };
-    if (std::memcmp(guid, kRiffGuid, 16) != 0)
-        throw FormatError("pcm_header: not Wave64 (RIFF GUID)");
-    (void)src.read_u64_be(); // riff size (little-endian in W64, harmless)
-    bool have_fmt = false;
-    for (;;) {
-        u8 ck[16];
-        if (src.read_bytes(ck, 16) < 16) break;
-        const u64 csize = src.read_u64_be();
-        if (csize < 24) throw FormatError("pcm_header: Wave64 bad chunk");
-        if (std::memcmp(ck, "fmt ", 4) == 0) {
-            u8 body[40] = {};
-            const std::size_t got = src.read_bytes(
-                body, std::min<std::size_t>(
-                    static_cast<std::size_t>(csize - 24), 40));
-            if (got < 16) throw FormatError("pcm_header: Wave64 short fmt");
-            const u16 tag = static_cast<u16>(
-                static_cast<u16>(body[0]) | (static_cast<u16>(body[1]) << 8));
-            h.channels = int(body[2]) | (int(body[3]) << 8);
-            h.sample_rate = int(body[4]) | (int(body[5]) << 8)
-                          | (int(body[6]) << 16) | (int(body[7]) << 24);
-            h.container_bits = int(body[14]) | (int(body[15]) << 8);
-            h.valid_bits = h.container_bits;
-            if (tag != 1 && tag != 0xFFFE)
-                throw FormatError("pcm_header: Wave64 only PCM");
-            have_fmt = true;
-        } else if (std::memcmp(ck, "data", 4) == 0) {
-            h.pcm_offset = src.tell();
-            h.pcm_size = static_cast<std::size_t>(csize - 24);
-            break;
-        } else {
-            detail::safe_skip(src, static_cast<std::size_t>(csize - 24));
-        }
-    }
-    if (!have_fmt) throw FormatError("pcm_header: Wave64 missing fmt");
-    if (h.pcm_size == 0) throw FormatError("pcm_header: Wave64 missing data");
-    h.total_frames = h.pcm_size /
-        (static_cast<std::size_t>(h.container_bits / 8) *
-         static_cast<std::size_t>(h.channels));
-    return h;
+WavHeader h;
+u8 guid[16];
+if (src.read_bytes(guid, 16) < 16)
+throw FormatError("pcm_header: truncated Wave64 header");
+static const u8 kRiffGuid[16] = {
+0x72,0x69,0x66,0x66,0x2E,0x91,0xCF,0x11,
+0xA5,0xD6,0x28,0xDB,0x04,0xC1,0x00,0x00};
+if (std::memcmp(guid, kRiffGuid, 16) != 0)
+throw FormatError("pcm_header: not Wave64 (RIFF GUID)");
+(void)src.read_u64_le(); // riff size (LE, includes 24-byte header)
+bool have_fmt = false;
+for (;;) {
+const std::size_t chunk_start = src.tell();
+if (chunk_start == std::size_t(-1))
+throw FormatError("pcm_header: Wave64 tell failed");
+u8 ck[16];
+if (src.read_bytes(ck, 16) < 16) break;
+const u64 csize = src.read_u64_le();
+if (csize < 24) throw FormatError("pcm_header: Wave64 bad chunk");
+const u64 body = csize - 24;
+if (std::memcmp(ck, "fmt ", 4) == 0) {
+u8 b[40] = {};
+const std::size_t got = src.read_bytes(
+b, std::min<std::size_t>(static_cast<std::size_t>(body), 40));
+if (got < 16) throw FormatError("pcm_header: Wave64 short fmt");
+const u16 tag = u16(b[0]) | (u16(b[1]) << 8);
+h.channels = int(b[2]) | (int(b[3]) << 8);
+h.sample_rate = int(b[4]) | (int(b[5]) << 8) | (int(b[6]) << 16) | (int(b[7]) << 24);
+h.container_bits = int(b[14]) | (int(b[15]) << 8);
+h.valid_bits = h.container_bits;
+if (tag == 0xFFFE && got >= 20) {
+const int vb = int(b[18]) | (int(b[19]) << 8);
+if (vb > 0 && vb <= h.container_bits) h.valid_bits = vb;
+}
+if (tag != 1 && tag != 0xFFFE)
+throw FormatError("pcm_header: Wave64 only PCM");
+have_fmt = true;
+} else if (std::memcmp(ck, "data", 4) == 0) {
+h.pcm_offset = src.tell();
+h.pcm_size = static_cast<std::size_t>(body);
+break;
+}
+// Wave64 chunks are 8-byte aligned; csize includes the 24-byte header.
+const std::size_t next = (chunk_start + static_cast<std::size_t>(csize) + 7u)
+& ~static_cast<std::size_t>(7u);
+src.seek(next);
+}
+if (!have_fmt) throw FormatError("pcm_header: Wave64 missing fmt");
+if (h.pcm_size == 0) throw FormatError("pcm_header: Wave64 missing data");
+if (h.channels < 1 || h.channels > 8)
+throw FormatError("pcm_header: Wave64 invalid channel count");
+if (h.container_bits != 8 && h.container_bits != 16 &&
+h.container_bits != 24 && h.container_bits != 32)
+throw FormatError("pcm_header: Wave64 unsupported container width");
+h.total_frames = h.pcm_size /
+(static_cast<std::size_t>(h.container_bits / 8) *
+static_cast<std::size_t>(h.channels));
+return h;
 }
 
 

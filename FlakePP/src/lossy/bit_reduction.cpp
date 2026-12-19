@@ -3,6 +3,7 @@
 // is used as a proxy for the noise floor.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "flakepp/lossy.hpp"
+#include "flakepp/stereo.hpp"
 #include "flakepp/lossy/mdct.hpp"
 #include "flakepp/lossy/psychoacoustic.hpp"
 #include "flakepp/lossy/vad.hpp"
@@ -626,46 +627,15 @@ ShapingState quantize_with_shaping_ex(std::span<i32> samples, int k,
 // `side` toward mid by 1 LSB, retrying once. This is exactly the
 // trick libFLAC uses in ECODIS_CVBR_MODE.
 void clip_mid_side_pairs(std::span<i32> mid, std::span<i32> side,
-                         int bits_per_sample) {
-    if (bits_per_sample <= 0) return;
-    const std::size_t n = std::min(mid.size(), side.size());
-    const i64 limit = (i64{1} << (bits_per_sample - 1));
-    const i64 lo = -limit;
-    const i64 hi = limit - 1;
-
-    std::size_t clipped_count = 0;
-    for (std::size_t i = 0; i < n; ++i) {
-        i32 s = side[i];
-        const i32 m = mid[i];
-        // If m alone is outside [lo, hi], no side adjustment can
-        // bring both L and R into range. The previous loop
-        // oscillated between s=0 and s=-1 here and burned all
-        // 64 attempts every time. Count as clipped and move on.
-        if (m < lo || m > hi) {
-            ++clipped_count;
-            continue;
-        }
-        int attempt = 0;
-        for (; attempt < 64; ++attempt) {
-            const i32 half = s >> 1;
-            const i32 odd  = s & 1;
-            const i64 L = static_cast<i64>(m) + half + odd;
-            const i64 R = static_cast<i64>(m) - half;
-            if (L >= lo && L <= hi && R >= lo && R <= hi) break;
-            if ((L > hi || R < lo) && s > 0) s -= 1;
-            else if ((L < lo || R > hi) && s < 0) s += 1;
-            else if (L > hi || R < lo) s -= 1;
-            else s += 1;
-        }
-        if (attempt == 64) ++clipped_count;
-        side[i] = s;
-    }
-    if (clipped_count > 0) {
-        std::fprintf(stderr,
-            "flakepp: lossy clip_mid_side_pairs: %zu "
-            "sample(s) could not be brought into range "
-            "within 64 LSBs\n", clipped_count);
-    }
+int bits_per_sample) {
+// Compatibility wrapper: the canonical implementation is
+// stereo::clip_pair_to_range (w_a = w_b = 0 => 1-LSB payload steps).
+const std::size_t clipped = stereo::clip_pair_to_range(
+mid, side, bits_per_sample, stereo::Mode::MidSide, 0, 0);
+if (clipped > 0) {
+std::fprintf(stderr,
+"flakepp: lossy clip_mid_side_pairs: %zu sample pair(s) adjusted\n",
+clipped);
 }
-
+}
 } // namespace flakepp::lossy

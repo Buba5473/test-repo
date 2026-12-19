@@ -44,7 +44,6 @@ encode::AudioBuffer read_aiff(std::span<const u8> data) {
 
     const int container_bits = ((hdr.valid_bits + 7) / 8) * 8;
     const int container_bytes = container_bits / 8;
-    const int shift = container_bits - hdr.valid_bits;
     const std::size_t frame_bytes = static_cast<std::size_t>(container_bytes)
                                   * static_cast<std::size_t>(hdr.channels);
     const std::size_t total_frames = pcm_size / frame_bytes;
@@ -61,7 +60,7 @@ encode::AudioBuffer read_aiff(std::span<const u8> data) {
                      std::min(pcm_size,
                               data.size() - hdr.pcm_offset)),
         hdr.channels, container_bits, hdr.valid_bits,
-        /*big_endian=*/!hdr.little_endian, /*signed_8bit=*/true,
+        /*big_endian=*/!hdr.little_endian, hdr.signed_8bit,
         total_frames);
     return out;
 }

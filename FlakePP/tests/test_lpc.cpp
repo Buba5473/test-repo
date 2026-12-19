@@ -203,6 +203,7 @@ void test_simd_equivalence() {
     cfg.max_order = 12;
     const auto lpc = flakepp::lpc::find_best_lpc(signal, cfg);
     if (lpc.order == 0) return;
+    const auto saved = flakepp::simd::current_level();
 
     using flakepp::simd::Level;
 
@@ -242,22 +243,14 @@ void test_simd_equivalence() {
 #endif
 
     {
-std::vector<double> a_ref(13,0.0),a_cur(13,0.0);
+std::vector<double> a_ref(13,0.0), a_cur(13,0.0);
 flakepp::simd::set_level(Level::Scalar);
 flakepp::simd::autocorrelation(signal,a_ref,12);
 flakepp::simd::set_level(saved);
 flakepp::simd::autocorrelation(signal,a_cur,12);
 CHECK(a_ref==a_cur);
 }
-{
-std::vector<double> a_ref(13,0.0),a_cur(13,0.0);
-flakepp::simd::set_level(Level::Scalar);
-flakepp::simd::autocorrelation(signal,a_ref,12);
 flakepp::simd::set_level(saved);
-flakepp::simd::autocorrelation(signal,a_cur,12);
-CHECK(a_ref==a_cur);
-}
-flakepp::simd::set_level(Level::Scalar);
 }
 void test_no_fixed_order_zero() {
     // A fixed-order-0 candidate is mathematically verbatim

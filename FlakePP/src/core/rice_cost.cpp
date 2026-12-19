@@ -8,6 +8,12 @@
 namespace flakepp::entropy {
 
 PrefixRiceCostTable::PrefixRiceCostTable(std::span<const i32> residual) {
+rebind(residual);
+}
+
+void PrefixRiceCostTable::rebind(std::span<const i32> residual) {
+overflow_.fill(false);
+
     residual_ = residual;
     size_ = residual.size();
     for (auto& p : prefix_) p.assign(size_ + 1, 0);
@@ -221,10 +227,10 @@ SharedPartitionResult best_shared_partition(
     if (len_a == 0 || len_b == 0) return out;
     if (res_a.size() < len_a || res_b.size() < len_b) return out;
 
-    PrefixRiceCostTable table_a(
-        res_a.subspan(static_cast<std::size_t>(order_a)));
-    PrefixRiceCostTable table_b(
-        res_b.subspan(static_cast<std::size_t>(order_b)));
+    thread_local PrefixRiceCostTable table_a(std::span<const i32>{});
+thread_local PrefixRiceCostTable table_b(std::span<const i32>{});
+table_a.rebind(res_a.subspan(static_cast<std::size_t>(order_a)));
+table_b.rebind(res_b.subspan(static_cast<std::size_t>(order_b)));
 
     u64 best_total = std::numeric_limits<u64>::max();
     for (int po = 0; po <= max_partition_order; ++po) {

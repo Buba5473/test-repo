@@ -187,10 +187,6 @@ depth. **Output is bit-exact at every level.**
 | `--dp-prefilter K` | two-stage DP: cheap variance ranking, full LPC on the best K candidates (0 = off) |
 | `--vbs-cheap-prefilter` | gate the VBS merge search behind the cheap frame-size estimate |
 | `--extreme-blocksize` | globally-optimal breakpoint search (interval DP); requires `-DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON` |
-| `--model-changepoints` | Zhao-2007 Method-1 detector: one LPC model on A, error on B (implies `--multiscale`) |
-| `--dp-prefilter K` | two-stage DP: cheap variance ranking, full LPC on the best K (0 = off) |
-| `--vbs-cheap-prefilter` | gate the VBS merge search behind the cheap frame-size estimate |
-| `--extreme-blocksize` | globally-optimal breakpoints; requires `-DFLAKEPP_ENABLE_EXTREME_BLOCKSIZE=ON` |
 
 `--block-size auto` derives ~30 ms from the sample rate, clamped to 256..8192.
 
@@ -373,11 +369,19 @@ cmake -S . -B build -DFLAKEPP_BUILD_BENCHMARKS=ON && ./build/flakepp_bench --lis
 ## Known limitations
 
 - APE / TTA / TAK / WMA Lossless / Shorten / Bonk decoders are experimental and
-  not yet validated bit-exact against a reference corpus.
+not yet validated bit-exact against a reference corpus. Their predictor
+adaptation constants are unpublished; run `tools/verify_intermediate.sh`.
+- WavPack hybrid: the fixed-bitrate error-limit profile is implemented; the
+adaptive `HYBRID_BITRATE` profile (slow_level model) and the WVX float
+extension stream are not, and are reported at runtime.
+- `Mp4Demuxer` still buffers the file at open(); only the ALAC one-shot
+`probe_file()` path is O(moov).
 - Chained (multi-link) Ogg-FLAC can be decoded and unwrapped, but `split` and
   `recompress` refuse multi-link inputs; unwrap first.
-- Streaming encode (`--stream`) supports fixed block size only, writes no
-  SEEKTABLE, and does not carry lossy shaping state across blocks.
+- Streaming encode (`--stream`) supports fixed block size only and writes no
+SEEKTABLE. Lossy shaping state IS carried across blocks: the streaming
+encoder threads a per-channel state through
+`EncoderConfig::external_shaping_state`.
 - `flush_partial()` keeps samples buffered when fewer than 16 frames are
   pending: RFC 9639 permits only the final frame to be shorter than
   `min_block_size`.

@@ -49,8 +49,8 @@ void write_caf(const std::filesystem::path& path,
     bytes::append_be64(out, 32);
     wr_f64_be(out, static_cast<double>(sample_rate));
     out.insert(out.end(), {'l', 'p', 'c', 'm'});  // mFormatID
-    // IsBigEndian(2) | IsSignedInteger(4) | IsPacked(8) = 14
-    bytes::append_be32(out, 14);
+    // CAF lpcm: big-endian, interleaved, signed => mFormatFlags = 0.
+bytes::append_be32(out, 0);
     bytes::append_be32(out, static_cast<u32>(channels)
                  * static_cast<u32>(container_bytes));  // bytesPerPacket
     bytes::append_be32(out, 1);                                    // framesPerPacket

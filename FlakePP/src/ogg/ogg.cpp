@@ -52,11 +52,6 @@ std::optional<PageInfo> peek_page(std::span<const u8> data,
 }
 
 
-void wr_le64(std::vector<u8>& o, u64 v) {
-    for (int i = 0; i < 8; ++i) {
-        o.push_back(static_cast<u8>((v >> (i * 8)) & 0xFF));
-    }
-}
 
 // A single logical Ogg stream (one link in a chained file).
 struct OggLink {

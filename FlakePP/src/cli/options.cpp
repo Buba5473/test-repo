@@ -24,6 +24,10 @@ using flakepp::u64;
 
 // Map short flags to their canonical long form so the
 // validator works with a single representation.
+// Recorded by the --simd pre-scan (which runs before Options exists)
+// so `simd` / diagnostics can report what the user asked for.
+static std::string g_forced_simd;
+
 static const std::map<std::string_view, std::string_view> kShortFlagMap = {
     {"-h", "--help"},       {"-e", "--effort"},
     {"-b", "--block-size"}, {"-o", "--output"},
@@ -115,7 +119,9 @@ void validate_options_for_command(const struct Options& opt) {
         if (used("--htoa"))          warn("--htoa", "split");
         if (used("--htoa-threshold")) warn("--htoa-threshold", "split");
     }
-    // library-only flags (--replaygain is valid for both
+    if (cmd != "library" && used("--recompress"))
+warn("--recompress", "library");
+// library-only flags (--replaygain is valid for both
     // `library` and `encode`).
     if (cmd != "library") {
         if (used("--aucdtect"))            warn("--aucdtect", "library");
@@ -176,8 +182,9 @@ std::optional<Options> parse_args(int argc, char** argv) {
         } else {
             continue;
         }
+        g_forced_simd.assign(v);
         using flakepp::simd::Level;
-        if (v == "scalar")      flakepp::simd::set_level(Level::Scalar);
+                if (v == "scalar")      flakepp::simd::set_level(Level::Scalar);
         else if (v == "sse41")  flakepp::simd::set_level(Level::Sse41);
         else if (v == "avx2")   flakepp::simd::set_level(Level::Avx2);
 else if (v == "avx512") flakepp::simd::set_level(Level::Avx512);
@@ -195,6 +202,7 @@ else fail("--simd: expected scalar|sse41|avx2|avx512|neon");
     }
 
     Options opt;
+        opt.simd_level = g_forced_simd;
     opt.effort = doc.get_int("encoder", "effort", opt.effort);
     opt.block_size = doc.get_int("encoder", "block_size", opt.block_size);
     opt.jobs = doc.get_int("global", "jobs", opt.jobs);
@@ -204,6 +212,13 @@ else fail("--simd: expected scalar|sse41|avx2|avx512|neon");
     opt.json_output = doc.get_bool("global", "json", opt.json_output);
     opt.template_pattern = doc.get_string(
         "split", "template", opt.template_pattern);
+opt.verify = doc.get_bool("global", "verify", opt.verify);
+opt.force = doc.get_bool("global", "force", opt.force);
+opt.quiet = doc.get_bool("global", "quiet", opt.quiet);
+opt.profile = doc.get_string("encoder", "profile", opt.profile);
+opt.no_seektable = doc.get_bool("encoder", "no_seektable", opt.no_seektable);
+opt.padding_size = doc.get_int("encoder", "padding_size", opt.padding_size);
+opt.seektable_points = doc.get_int("encoder", "seektable_points", opt.seektable_points);
 
     std::vector<std::string> positional;
 
@@ -244,6 +259,9 @@ break;
                 opt.block_size = 0;  // adaptive, derived from sample rate
             } else {
                 opt.block_size = parse_int("block size", bs_str);
+                if (opt.block_size < 16 || opt.block_size > 65535) {
+                fail("--block-size: expected 16..65535 or 'auto'");
+                }
             }
         } else if (a == "-o" || a == "--output") {
             opt.output = std::string(need_value(a));
@@ -540,7 +558,9 @@ opt.rice_estimator != "variance") {
             opt.ape_md5 = true;
         } else if (a == "--ape-tags") {
             opt.ape_tags = true;
-        } else if (a == "--prune") {
+        } else if (a == "--recompress") {
+opt.recompress_library = true;
+} else if (a == "--prune") {
             opt.prune = true;
         } else if (a == "--no-reuse") {
             opt.no_reuse = true;
@@ -553,7 +573,7 @@ opt.rice_estimator != "variance") {
         } else if (a == "--max-decode-mem") {
 opt.max_decode_mem = parse_int("max decode mem", need_value(a));
 if (opt.max_decode_mem < 0) fail("--max-decode-mem: must be >= 0");
-} // max-decode-mem-flag
+}
 else if (a == "--no-preserve-wave") { opt.preserve_wave = false; }
         else if (a == "--preserve-wave")    { opt.preserve_wave = true;  }
         else if (a == "--no-md5-check")     { opt.md5_check_decode = false; }
@@ -589,7 +609,7 @@ opt.vbs_cheap_prefilter = true;
 } else if (a == "--extreme-blocksize") {
 opt.vbs_strategy = "extreme";
 opt.variable_block = true;
-// v9: the preset guards in make_cfg key off these canonical
+// the preset guards in make_cfg key off these canonical
 // flags, which --extreme-blocksize does not itself spell.
 opt.explicit_flags.insert("--vbs-strategy");
 opt.explicit_flags.insert("--variable-block");

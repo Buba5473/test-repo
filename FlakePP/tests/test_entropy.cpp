@@ -257,6 +257,19 @@ void test_related_sanity() {
 // ---------------------------------------------------------------------------
 // main
 // ---------------------------------------------------------------------------
+void test_recursive_drift_limited() {
+    flakepp::entropy::RecursiveRiceState st;
+    std::vector<flakepp::i32> quiet(2048, 1);
+    const int kq =
+        flakepp::entropy::find_rice_param_recursive_stateful(quiet, st);
+    std::vector<flakepp::i32> loud(2048);
+    for (std::size_t i = 0; i < loud.size(); ++i)
+        loud[i] = static_cast<flakepp::i32>((i % 2) ? -2000000 : 2000000);
+    const int kl =
+        flakepp::entropy::find_rice_param_recursive_stateful(loud, st);
+    const int delta = (kl > kq) ? (kl - kq) : (kq - kl);
+    CHECK(delta <= 2);
+}
 int main() {
     std::printf("test_entropy: running ...\n");
 
@@ -267,6 +280,7 @@ int main() {
     test_ar1_residual();
     test_fuzz();
     test_related_sanity();
+test_recursive_drift_limited();
 
     if (test_util::failures() == 0) {
         std::printf("test_entropy: OK\n");

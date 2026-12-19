@@ -187,7 +187,7 @@ int cmd_encode(const Options& opt) {
         cfg.partition.queue_size = static_cast<std::size_t>(opt.partition_queue_size);
     }
     if (opt.profile.empty() || opt.explicit_flags.count("--variable-block"))
-            cfg.variable_block = opt.variable_block; // preset-guard:variable_block
+            cfg.variable_block = opt.variable_block;
     cfg.verify            = opt.verify;
     if (!opt.rice_estimator.empty()) {
         using RE = flakepp::lpc::SearchConfig::RiceEstimator;
@@ -200,7 +200,7 @@ else if (opt.rice_estimator == "variance") mode = RE::Variance;
         cfg.lpc.rice_estimator = mode;
     }
     if (opt.stochastic_lpc || opt.profile.empty())
-            cfg.lpc.use_stochastic_coeff_quant = opt.stochastic_lpc; // preset-guard:stochastic
+            cfg.lpc.use_stochastic_coeff_quant = opt.stochastic_lpc;
     {
         using VS = flakepp::partition::VbsStrategy;
         VS vs = VS::Dp;
@@ -214,7 +214,7 @@ else if (opt.vbs_strategy == "extreme") vs = VS::Extreme;
         else fail("--vbs-strategy: unknown strategy: " +
                   opt.vbs_strategy);
         if (opt.profile.empty() || opt.explicit_flags.count("--vbs-strategy"))
-            cfg.partition.vbs_strategy = vs; // preset-guard:vbs
+            cfg.partition.vbs_strategy = vs;
         cfg.partition.vbs_merge_threshold_bytes =
             opt.vbs_merge_threshold;
         cfg.partition.vbs_tweak_threshold_bytes =
@@ -242,7 +242,7 @@ else if (opt.vbs_strategy == "extreme") vs = VS::Extreme;
     }
 
     if (opt.profile.empty() || opt.explicit_flags.count("--variable-block"))
-            cfg.partition.allow_variable = opt.variable_block; // preset-guard:allow_variable
+            cfg.partition.allow_variable = opt.variable_block;
     cfg.partition.use_multiscale = opt.multiscale;
 if (opt.haar_changepoints) cfg.partition.use_haar_changepoints = true;
 if (opt.model_changepoints) {
@@ -254,7 +254,7 @@ cfg.partition.dp_prefilter = opt.dp_prefilter;
 cfg.vbs_cheap_prefilter = opt.vbs_cheap_prefilter;
 cfg.partition.vbs_cheap_prefilter = opt.vbs_cheap_prefilter;
     if (opt.profile.empty() || opt.explicit_flags.count("--lookahead"))
-            cfg.partition.lookahead_blocks = opt.lookahead; // preset-guard:lookahead
+            cfg.partition.lookahead_blocks = opt.lookahead;
     if (!opt.hybrid_correction_path.empty()) {
         cfg.hybrid_correction_path = opt.hybrid_correction_path;
     }
@@ -262,7 +262,7 @@ cfg.partition.vbs_cheap_prefilter = opt.vbs_cheap_prefilter;
         static_cast<std::size_t>(std::max(0, opt.hybrid_target_bytes));
     cfg.loose_stereo = opt.loose_stereo;
     if (opt.profile.empty() || opt.explicit_flags.count("--windows"))
-            cfg.lpc.use_windows = opt.windows; // preset-guard:windows
+            cfg.lpc.use_windows = opt.windows;
     if (!opt.lpc_window.empty()) {
         if (opt.lpc_window == "all") {
             cfg.lpc.use_windows = true;
@@ -279,9 +279,9 @@ cfg.partition.vbs_cheap_prefilter = opt.vbs_cheap_prefilter;
         }
     }
     if (opt.profile.empty() || opt.explicit_flags.count("--parcor"))
-            cfg.use_parcor_quant = opt.parcor_quant; // preset-guard:parcor
+            cfg.use_parcor_quant = opt.parcor_quant;
     if (opt.profile.empty() || opt.explicit_flags.count("--tap-quant"))
-            cfg.use_tap_quant = opt.tap_quant; // preset-guard:tap
+            cfg.use_tap_quant = opt.tap_quant;
 
     // ABR (adaptive effort) and joint stereo partitions.
     cfg.adaptive_effort = opt.abr;
@@ -314,12 +314,10 @@ cfg.partition.vbs_cheap_prefilter = opt.vbs_cheap_prefilter;
         }
 
         if (!opt.cuesheet_path.empty()) {
-            std::ifstream in(opt.cuesheet_path, std::ios::binary);
-            if (!in) fail("--cuesheet: cannot open " + opt.cuesheet_path);
-            flakepp::metadata::CueSheet cs;
-            cs.raw.assign(std::istreambuf_iterator<char>(in),
-                          std::istreambuf_iterator<char>());
-            chain.add_cue(std::move(cs));
+            const auto cs_bytes = flakepp::io::read_all(opt.cuesheet_path);
+auto cs = flakepp::metadata::CueSheet::parse(
+std::span<const flakepp::u8>(cs_bytes.data(), cs_bytes.size()));
+chain.add_cue(std::move(cs));
             any = true;
         }
 
@@ -366,7 +364,7 @@ cfg.lossy = true;
 cfg.lossy_banded_lsb = true;
 cfg.lossy_haar_bands = true;
 }
-// v9-extreme-override: belt-and-braces. Even if explicit_flags
+// belt-and-braces. Even if explicit_flags
 // were filtered upstream, an explicit extreme request must win
 // over the preset's vbs_strategy / variable_block.
 if (opt.vbs_strategy == "extreme") {
@@ -379,9 +377,12 @@ return cfg;
 };
 
     auto cfg = make_cfg();
-    // ReplayGain analysis (Flacon-inspired).
-    if (opt.replaygain) {
-        const auto audio = flakepp::encode::read_pcm(opt.input);
+        // The ReplayGain pass already decodes the input; keep the PCM so the
+    // encode below does not read and decode the same file a second time.
+    std::optional<flakepp::encode::AudioBuffer> preloaded;
+    if (opt.replaygain && !use_stdin && !opt.stream) {
+    preloaded = flakepp::encode::read_pcm(opt.input);
+    const auto& audio = *preloaded;
         const auto gain = flakepp::replaygain::analyze(
             audio.samples, audio.channels,
             audio.bits_per_sample, audio.sample_rate);
@@ -404,7 +405,7 @@ return cfg;
         return 0;
     }
 
-    // v9-extreme-preflight: partition_extreme() would otherwise throw
+    // partition_extreme() would otherwise throw
 // only inside encode_buffer(), i.e. AFTER read_pcm() has loaded
 // the whole input. Reject before touching the file.
 if (cfg.partition.vbs_strategy ==
@@ -533,9 +534,10 @@ if (!use_stdin) ensure_input_exists(opt.input);
     }
 
     const auto stats = opt.stream
-        ? flakepp::encode::encode_file_streaming(
-              opt.input, opt.output, cfg)
-        : flakepp::encode::encode_file(opt.input, opt.output, cfg);
+    ? flakepp::encode::encode_file_streaming(opt.input, opt.output, cfg)
+    : (preloaded
+    ? flakepp::encode::encode_buffer_to_file(*preloaded, opt.output, cfg)
+    : flakepp::encode::encode_file(opt.input, opt.output, cfg));
 
     // Close a progress line left open by an unknown total
     // or a truncated source file.

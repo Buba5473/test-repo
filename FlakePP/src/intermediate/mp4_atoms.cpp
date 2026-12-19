@@ -27,7 +27,7 @@ bool read_atom(std::span<const u8> data, std::size_t off, Atom& out) {
     }
     if (size < header || off + size > data.size()) return false;
     out.type    = type;
-    out.size    = static_cast<u32>(size);
+    out.size    = static_cast<std::size_t>(size);
     out.header  = off;
     out.payload = off + header;
     out.body    = static_cast<std::size_t>(size) - header;

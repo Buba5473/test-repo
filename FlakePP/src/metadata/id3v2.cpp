@@ -12,7 +12,23 @@ namespace {
 struct Frame {
     std::string     id;
     std::vector<u8> body;
+    u16  flags  = 0;
+    bool unsync = false;   // v2.4 frame flag 0x0002
 };
+
+// Remove ID3v2 unsynchronisation: the encoder stuffs a 0x00 after
+// every 0xFF that is followed by 0x00 or by a byte with the high
+// bits set. Undoing it is exactly 'drop the 0x00 after 0xFF'.
+std::vector<u8> strip_unsync(std::span<const u8> in) {
+    std::vector<u8> out;
+    out.reserve(in.size());
+    for (std::size_t i = 0; i < in.size(); ++i) {
+        out.push_back(in[i]);
+        if (in[i] == 0xFF && i + 1 < in.size() && in[i + 1] == 0x00)
+            ++i;
+    }
+    return out;
+}
 
 bool next_frame_v22(std::span<const u8> data, std::size_t& pos, Frame& out) {
     if (pos + 6 > data.size()) return false;
@@ -37,7 +53,9 @@ bool next_frame_v23(std::span<const u8> data, std::size_t& pos, Frame& out) {
                    | (u32(data[pos + 5]) << 16)
                    | (u32(data[pos + 6]) << 8)
                    |  u32(data[pos + 7]);
-    pos += 10;  // header + 2-byte flags
+    out.flags = static_cast<u16>((u16(data[pos + 8]) << 8) | data[pos + 9]);
+out.unsync = false;   // v2.3 has no per-frame unsynchronisation
+pos += 10;
     if (pos + size > data.size()) return false;
     out.body.assign(data.begin() + static_cast<std::ptrdiff_t>(pos),
                     data.begin() + static_cast<std::ptrdiff_t>(pos + size));
@@ -56,7 +74,9 @@ bool next_frame_v24(std::span<const u8> data, std::size_t& pos, Frame& out) {
                    | (u32(data[pos + 5]) << 14)
                    | (u32(data[pos + 6]) << 7)
                    |  u32(data[pos + 7]);
-    pos += 10;
+    out.flags = static_cast<u16>((u16(data[pos + 8]) << 8) | data[pos + 9]);
+out.unsync = (out.flags & 0x0002u) != 0;
+pos += 10;
     if (pos + size > data.size()) return false;
     out.body.assign(data.begin() + static_cast<std::ptrdiff_t>(pos),
                     data.begin() + static_cast<std::ptrdiff_t>(pos + size));
@@ -107,9 +127,21 @@ std::string decode_text_body(std::span<const u8> body) {
         data = data.first(data.size() - 1);
     }
     switch (enc) {
-        case 0:
-            return std::string(reinterpret_cast<const char*>(data.data()),
-                               data.size());
+case 0: {
+    // ID3v2 encoding 0 is ISO-8859-1, not UTF-8. Emitting the raw
+    // bytes produced invalid UTF-8 for every non-ASCII tag.
+    std::string s;
+    s.reserve(data.size());
+    for (u8 b : data) {
+        if (b < 0x80) {
+            s.push_back(static_cast<char>(b));
+        } else {
+            s.push_back(static_cast<char>(0xC0 | (b >> 6)));
+            s.push_back(static_cast<char>(0x80 | (b & 0x3F)));
+        }
+    }
+    return s;
+}
         case 1: {
             if (data.size() < 2) return {};
             const u8 b0 = data[0], b1 = data[1];
@@ -287,7 +319,31 @@ std::optional<Tag> parse(std::span<const u8> data) {
         else if (major == 3) ok = next_frame_v23(body, bpos, f);
         else                 ok = next_frame_v24(body, bpos, f);
         if (!ok) break;
-        if (f.id == "COMM" || f.id == "COM") handle_comm(f, tag);
+        // --- ID3v2.4 frame flags (spec 4.1.1) -------------------------
+// byte1: 0x40 grouping, 0x08 compression, 0x04 encryption,
+//        0x02 unsynchronisation, 0x01 data length indicator.
+// v2.3 byte1: 0x80 compression, 0x40 encryption, 0x20 grouping.
+if (f.unsync) {
+    auto clean = strip_unsync(f.body);
+    f.body = std::move(clean);
+}
+const bool v24 = (major == 4);
+const bool compressed = v24 ? (f.flags & 0x0008u)
+                            : (f.flags & 0x0080u);
+const bool encrypted  = v24 ? (f.flags & 0x0004u)
+                            : (f.flags & 0x0040u);
+const bool grouped    = v24 ? (f.flags & 0x0040u)
+                            : (f.flags & 0x0020u);
+const bool dli        = v24 && (f.flags & 0x0001u);
+// Encrypted frames cannot be interpreted; compressed frames need
+// zlib, which the metadata module deliberately does not depend on.
+// Skip both rather than mis-parse their payload as text.
+if (encrypted || compressed) continue;
+if (grouped && !f.body.empty())
+    f.body.erase(f.body.begin());
+if (dli && f.body.size() >= 4)
+    f.body.erase(f.body.begin(), f.body.begin() + 4);
+if (f.id == "COMM" || f.id == "COM") handle_comm(f, tag);
         else if (f.id == "APIC" || f.id == "PIC") handle_apic(f, tag);
         else handle_text_frame(f, tag);
     }

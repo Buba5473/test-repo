@@ -119,7 +119,9 @@ struct EntropyState {
     u32 bitrate_acc = 0;
     i32 bitrate_delta = 0;
     int error_limit = 0;
-};
+    bool hybrid = false;
+    bool hybrid_bitrate = false;   // adaptive profile (slow_level)
+    };
 
 // WavPack 5 macros, reproduced from the public spec.
 inline u32 get_med(const EntropyState& s, int n) {
@@ -213,10 +215,16 @@ i32 read_word_wavpack(WvBitReader& br, EntropyState& es) {
     }
     if (high == low + 1 && br.read_bits(1)) low = high;
 
-    // 4. Hybrid lossy quantisation: shift out the low
-    //    error_limit bits. The correction stream restores them.
-    //    Without a correction block the output is lossy (this is
-    //    the intended behaviour for -b/-c files without -x).
+    // 4. Hybrid: the error limit tracks the per-sample bitrate
+    //    accumulator carried in ID_ENTROPY_VARS. The fixed-bitrate
+    //    profile is fully defined; the adaptive HYBRID_BITRATE
+    //    profile additionally needs the slow_level model.
+    if (es.hybrid) {
+    es.bitrate_acc += static_cast<u32>(es.bitrate_delta);
+    const u32 br = es.bitrate_acc >> 16;
+    es.error_limit = (!es.hybrid_bitrate && br < 24)
+    ? static_cast<int>(br) : 0;
+    }
     if (es.error_limit > 0) {
         low = (low + (1u << (es.error_limit - 1)))
               >> es.error_limit;
@@ -349,7 +357,15 @@ bool parse_header(std::span<const u8> data, std::size_t off, Header& h) {
     if (off + kHeaderSize > data.size()) return false;
     const u8* p = data.data() + off;
     if (std::memcmp(p, "wvpk", 4) != 0) return false;
-    h.block_size     = rd_le32(p + 4) + 8;
+    // block_size counts everything after the 8-byte magic+size prefix.
+    // Validate BEFORE adding 8: a forged 0xFFFFFFF8 wraps to 0 and stalls
+    // every caller's `pos += block_size` loop (OOM / infinite loop).
+    const u32 raw_size = rd_le32(p + 4);
+    if (raw_size < kHeaderSize - 8 || raw_size > 0x0FFFFFFFu) return false;
+    h.block_size = raw_size + 8;
+    // Metadata walks use [off, off+block_size); without this bound a forged
+    // size makes walk_metadata() read past the buffer.
+    if (off + h.block_size > data.size()) return false;
     h.version        = rd_le16(p + 8);
     if (h.version < 0x402 || h.version > 0x410) return false;
     h.total_samples  = rd_le32(p + 12);
@@ -436,48 +452,50 @@ struct DecorrPass {
 };
 
 i32 apply_weight(i32 sample, i32 weight) {
-    // Signed multiply-and-shift, matching WavPack's macro.
-    const i64 v = i64(sample) * i64(weight);
+    // WavPack rounds before the arithmetic shift. Dropping the +512
+    // biases every prediction by up to one LSB and breaks bit-exactness.
+    const i64 v = i64(sample) * i64(weight) + 512;
     return static_cast<i32>(v >> 10);
 }
 
-void decorr_stereo_pass(DecorrPass& p, i32* a, i32* b, int n) {
-    const int term = (p.term >= 1 && p.term <= 8)
-                    ? p.term
-                    : (p.term == 17 ? 2 : 1);
-    for (int i = 0; i < n; ++i) {
-        const i32 sam_a = p.samples_a[term - 1];
-        const i32 sam_b = p.samples_b[term - 1];
-        const i32 tmp_a = a[i] + apply_weight(sam_a, p.weight_a);
-        const i32 tmp_b = b[i] + apply_weight(sam_b, p.weight_b);
-        a[i] = tmp_a;
-        b[i] = tmp_b;
-        // Update history.
-        for (int j = term - 1; j > 0; --j) {
-            p.samples_a[j] = p.samples_a[j - 1];
-            p.samples_b[j] = p.samples_b[j - 1];
-        }
-        p.samples_a[0] = tmp_a;
-        p.samples_b[0] = tmp_b;
-        // Adapt weights (WavPack uses 1/1024 update steps).
-        p.weight_a += (sam_a ^ tmp_a) < 0 ? -p.delta : p.delta;
-        p.weight_b += (sam_b ^ tmp_b) < 0 ? -p.delta : p.delta;
+i32 update_weight(i32 weight, i32 delta, i32 sam, i32 res) {
+    const i32 w = weight + (((sam ^ res) < 0) ? -delta : delta);
+    // Reference clips weights to the 10-bit domain.
+    return std::clamp(w, -1024, 1024);
+}
+
+// Predictor input for one term. 17/18 are the two-tap extrapolators used
+// by -x1..-x6 / -hh; mapping them onto plain terms 2/1 diverges on every
+// real high-effort file.
+i32 decorr_source(const i32 hist[8], int term) {
+    switch (term) {
+    case 17: return 2 * hist[0] - hist[1];
+    case 18: return (3 * hist[0] - hist[1]) >> 1;
+    default: return hist[static_cast<std::size_t>(std::clamp(term, 1, 8) - 1)];
     }
 }
 
-void decorr_mono_pass(DecorrPass& p, i32* a, int n) {
-    const int term = (p.term >= 1 && p.term <= 8)
-                    ? p.term
-                    : (p.term == 17 ? 2 : 1);
+// One pass, mono (b == nullptr) or stereo. Previously duplicated.
+void decorr_pass(DecorrPass& p, i32* a, i32* b, int n) {
+    const int taps = (p.term >= 17) ? 2 : std::clamp(p.term, 1, 8);
     for (int i = 0; i < n; ++i) {
-        const i32 sam_a = p.samples_a[term - 1];
+        const i32 sam_a = decorr_source(p.samples_a, p.term);
         const i32 tmp_a = a[i] + apply_weight(sam_a, p.weight_a);
         a[i] = tmp_a;
-        for (int j = term - 1; j > 0; --j) {
+        for (int j = taps - 1; j > 0; --j) {
             p.samples_a[j] = p.samples_a[j - 1];
         }
         p.samples_a[0] = tmp_a;
-        p.weight_a += (sam_a ^ tmp_a) < 0 ? -p.delta : p.delta;
+        p.weight_a = update_weight(p.weight_a, p.delta, sam_a, tmp_a);
+        if (b == nullptr) continue;
+        const i32 sam_b = decorr_source(p.samples_b, p.term);
+        const i32 tmp_b = b[i] + apply_weight(sam_b, p.weight_b);
+        b[i] = tmp_b;
+        for (int j = taps - 1; j > 0; --j) {
+            p.samples_b[j] = p.samples_b[j - 1];
+        }
+        p.samples_b[0] = tmp_b;
+        p.weight_b = update_weight(p.weight_b, p.delta, sam_b, tmp_b);
     }
 }
 
@@ -624,8 +642,8 @@ static const u8 *find_correction_block(
 // bitrate_delta deltas; implementing it without reference
 // .wv + .wvc pairs silently corrupts output. When such pairs
 // are available, this becomes the integration point — the
-// public non-static merge_correction_residuals(span,span,span)
-// above already implements the residual-addition half.
+// merge_correction_residuals() below implements the residual-addition
+// half; there is no public span-based overload.
 static void merge_correction_residuals(
     std::vector<i32>& ch_a,
     std::vector<i32>& ch_b,
@@ -677,36 +695,14 @@ struct FloatInfo {
     bool valid = false;
 };
 
-[[maybe_unused]] FloatInfo read_float_info(
-    std::span<const u8> data, std::size_t block_start,
-    const Header& h) {
+FloatInfo read_float_info(std::span<const u8> body) {
     FloatInfo fi;
-    std::size_t mp = block_start + kHeaderSize;
-    const std::size_t end = block_start + h.block_size;
-    while (mp + 2 <= end) {
-        const u8 idb = data[mp];
-        const bool large = (idb & kMetaFlagLargeBlock) != 0;
-        const std::size_t hdr = large ? 4u : 2u;
-        std::size_t words = 0;
-        if (large) {
-            if (mp + 4 > end) break;
-            words = static_cast<std::size_t>(data[mp + 1])
-                  | (static_cast<std::size_t>(data[mp + 2]) << 8)
-                  | (static_cast<std::size_t>(data[mp + 3]) << 16);
-        } else {
-            words = static_cast<std::size_t>(data[mp + 1]);
-        }
-        const std::size_t bytes = words * 2;
-        if (mp + hdr + bytes > end) break;
-        if ((idb & 0x3Fu) == kMetaIdFloatInfo && bytes >= 4) {
-            fi.float_flags = data[mp + hdr];
-            fi.float_shift = data[mp + hdr + 1];
-            fi.max_exp    = data[mp + hdr + 2];
-            fi.norm_exp   = data[mp + hdr + 3];
-            fi.valid = true;
-        }
-        mp += hdr + bytes;
-    }
+    if (body.size() < 4) return fi;
+    fi.float_flags = body[0];
+    fi.float_shift = body[1];
+    fi.max_exp     = body[2];
+    fi.norm_exp    = body[3];
+    fi.valid = true;
     return fi;
 }
 
@@ -904,7 +900,7 @@ static void float_values (WavpackFloatInfo &fi, int32_t *values, int32_t num_val
 }
 
 
-[[maybe_unused]] void apply_float_info(
+void apply_float_info(
     const FloatInfo& fi,
     std::vector<i32>& a, std::vector<i32>& b) {if (!fi.valid) return;
     WavpackFloatInfo wfi;
@@ -928,40 +924,18 @@ struct Int32Info {
     bool valid = false;
 };
 
-[[maybe_unused]] Int32Info read_int32_info(
-    std::span<const u8> data, std::size_t block_start,
-    const Header& h) {
+Int32Info read_int32_info(std::span<const u8> body) {
     Int32Info ii;
-    std::size_t mp = block_start + kHeaderSize;
-    const std::size_t end = block_start + h.block_size;
-    while (mp + 2 <= end) {
-        const u8 idb = data[mp];
-        const bool large = (idb & kMetaFlagLargeBlock) != 0;
-        const std::size_t hdr = large ? 4u : 2u;
-        std::size_t words = 0;
-        if (large) {
-            if (mp + 4 > end) break;
-            words = static_cast<std::size_t>(data[mp + 1])
-                  | (static_cast<std::size_t>(data[mp + 2]) << 8)
-                  | (static_cast<std::size_t>(data[mp + 3]) << 16);
-        } else {
-            words = static_cast<std::size_t>(data[mp + 1]);
-        }
-        const std::size_t bytes = words * 2;
-        if (mp + hdr + bytes > end) break;
-        if ((idb & 0x3Fu) == kMetaIdInt32Info && bytes >= 4) {
-            ii.sent_bits = static_cast<i8>(data[mp + hdr]);
-            ii.zeros     = static_cast<i8>(data[mp + hdr + 1]);
-            ii.ones      = static_cast<i8>(data[mp + hdr + 2]);
-            ii.dups      = static_cast<i8>(data[mp + hdr + 3]);
-            ii.valid = true;
-        }
-        mp += hdr + bytes;
-    }
+    if (body.size() < 4) return ii;
+    ii.sent_bits = static_cast<i8>(body[0]);
+    ii.zeros     = static_cast<i8>(body[1]);
+    ii.ones      = static_cast<i8>(body[2]);
+    ii.dups      = static_cast<i8>(body[3]);
+    ii.valid = true;
     return ii;
 }
 
-[[maybe_unused]] void apply_int32_info(
+void apply_int32_info(
     const Int32Info& ii,
     std::vector<i32>& a, std::vector<i32>& b) {
     if (!ii.valid || ii.sent_bits == 0) return;
@@ -1276,7 +1250,7 @@ inline int decode_high(HighState& d, i32* out, int sc, bool mono) {
 
 } // namespace dsd_port
 
-[[maybe_unused]] void decode_dsd_block(
+void decode_dsd_block(
     std::span<const u8> data, std::size_t block_start,
     const Header& h, std::vector<u8>& dsd_bytes,
     std::span<const u8> /*correction*/) {
@@ -1343,7 +1317,7 @@ inline int decode_high(HighState& d, i32* out, int sc, bool mono) {
     }
 }
 
-[[maybe_unused]] encode::AudioBuffer decode_dsd_to_pcm(
+encode::AudioBuffer decode_dsd_to_pcm(
     const std::vector<u8>& dsd, int channels, int sample_rate) {
     encode::AudioBuffer buf;
     buf.channels        = channels > 0 ? channels : 1;
@@ -1375,8 +1349,8 @@ inline int decode_high(HighState& d, i32* out, int sc, bool mono) {
     return buf;
 }
 
-}  // namespace  // close anonymous
-namespace {       // reopen — preserves BlockDesc placement
+} // namespace
+namespace {
 struct BlockDesc {
     std::size_t offset = 0;
     Header      header;
@@ -1413,13 +1387,12 @@ BlockResult decode_one_block(std::span<const u8> data,
 
     const auto metas = walk_metadata(data, pos + kHeaderSize,
                                      pos + h.block_size);
+FloatInfo finfo;
+Int32Info iinfo;
 
     std::vector<DecorrPass> passes;
     std::vector<i32> weights_a, weights_b;
     std::size_t wv_off = 0, wv_len = 0;
-    std::size_t int32_off = 0;
-    bool have_int32 = false;
-
     for (const auto& m : metas) {
         switch (m.id) {
             case kMetaIdDecorTerms: {
@@ -1537,10 +1510,13 @@ BlockResult decode_one_block(std::span<const u8> data,
                     wv_len = m.length;
                 }
                 break;
+            
+            case kMetaIdFloatInfo:
+            finfo = read_float_info(data.subspan(m.payload, m.length));
+            break;
             case kMetaIdInt32Info:
-                int32_off = m.payload;
-                have_int32 = true;
-                break;
+            iinfo = read_int32_info(data.subspan(m.payload, m.length));
+            break;
             case kMetaIdChannelInfo:
                 if (m.length >= 1) {
                     r.channel_mask = read_channel_mask_vlq(
@@ -1557,12 +1533,7 @@ BlockResult decode_one_block(std::span<const u8> data,
 
     const bool is_float = (h.flags & kFlagFloat) != 0;
     const bool is_int32 = (h.flags & kFlagInt32) != 0;
-    FloatInfo finfo;
-    Int32Info iinfo;
-    if (is_float) finfo = read_float_info(data, pos, h);
-    if (is_int32) iinfo = read_int32_info(data, pos, h);
-    (void)int32_off;
-    (void)have_int32;
+    
 
     for (std::size_t i = 0; i < passes.size() && i < weights_a.size();
          ++i) {
@@ -1590,10 +1561,14 @@ EntropyState es_a, es_b;
             }
         }
         parse_entropy_vars(data, ent_off, ent_len, h.channels,
-h.is_hybrid, es_a, es_b);
+        h.is_hybrid, es_a, es_b);
+        es_a.hybrid = es_b.hybrid = h.is_hybrid;
+        es_a.hybrid_bitrate = es_b.hybrid_bitrate =
+        (h.flags & kFlagHybridBitrate) != 0;
 }
-if (h.is_hybrid && correction.empty()) {
-// v10-hybrid-honesty: error_limit is not derived from the hybrid
+if (h.is_hybrid && correction.empty() &&
+(h.flags & kFlagHybridBitrate) != 0) {
+// error_limit is not derived from the hybrid
 // profile, so lossy-only output is an approximation. Say so once
 // instead of silently emitting near-miss PCM.
 static std::atomic<bool> warned{false};
@@ -1641,11 +1616,10 @@ std::fprintf(stderr,
                 cross_decorr_stereo(*it, ch_a.data(), ch_b.data(),
                                      n_frames);
             } else {
-                decorr_stereo_pass(*it, ch_a.data(), ch_b.data(),
-                                    n_frames);
+                decorr_pass(*it, ch_a.data(), ch_b.data(), n_frames);
             }
         } else {
-            decorr_mono_pass(*it, ch_a.data(), n_frames);
+            decorr_pass(*it, ch_a.data(), nullptr, n_frames);
         }
     }
 

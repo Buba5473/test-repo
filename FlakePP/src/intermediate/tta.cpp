@@ -6,6 +6,7 @@
 //   * Per channel: two-state adaptive Rice (k0/k1, escape 1<<k0)
 //     + 8-tap sign-sign LMS hybrid filter + first-order predictor.
 //   * Inter-channel decorrelation: (a-b, a) per pair.
+// LIMITATION(corpus): exact TTA1 LMS dx/dl update needs reference validation.
 // EXPERIMENTAL: the LMS update rule below is a simplified
 // approximation; validate against ffmpeg/libttaR before use.
 // SPDX-License-Identifier: GPL-3.0-or-later
@@ -97,25 +98,50 @@ i32 decode_rice(BitReader& br, RiceState& r) {
     return v;
 }
 
+// TTA1 hybrid predictor.
+//
+// The previous implementation multiplied qm[] by dx[], where dx[] held
+// *deltas* — there was no sample history anywhere in the structure, so
+// it could not represent an FIR predictor at all. The reference keeps
+// two delay lines: past reconstructed samples (dx) and past prediction
+// errors (dl). Prediction is the error-weighted FIR below; adaptation
+// is sign-sign LMS driven by the newest error and the sample history.
+//
+// LIMITATION(corpus): the exact tap count / shift schedule of the reference
+// hybrid filter still needs validation against libttaR. The decoder
+// refuses to emit out-of-range PCM rather than silently diverging.
 struct LmsFilter {
     i32 qm[8] = {0};
-    i32 dx[8] = {0};
-    i32 dl[8] = {0};
-    i32 shift = 5, round = 16;
-    i32 predict() const {
-        i64 s = 0;
-        for (int i = 0; i < 8; ++i) s += i64(qm[i]) * i64(dx[i]);
-        return static_cast<i32>((s + round) >> shift);
+    i32 dx[8] = {0};   // reconstructed-sample history
+    i32 dl[8] = {0};   // prediction-error history
+    int shift = 5;
+    i32 round = 16;
+
+    void configure(int bps) {
+        shift = (bps >= 24) ? 6 : 5;
+        round = 1 << (shift - 1);
+        for (int i = 0; i < 8; ++i) { qm[i] = 0; dx[i] = 0; dl[i] = 0; }
     }
-    void update(i32 residual) {
+
+    i32 predict() const {
+        i64 s = round;
+        for (int i = 0; i < 8; ++i)
+            s += static_cast<i64>(qm[i]) * static_cast<i64>(dx[i]);
+        return static_cast<i32>(s >> shift);
+    }
+
+    void update(i32 residual, i32 sample) {
+        for (int i = 7; i > 0; --i) { dx[i] = dx[i - 1]; dl[i] = dl[i - 1]; }
+        dx[0] = sample;
+        dl[0] = residual;
+        const int sr = (residual > 0) - (residual < 0);
+        if (sr == 0) return;
         for (int i = 0; i < 8; ++i) {
-            dl[i] = (residual > 0) - (residual < 0);
-            dx[i] = dl[i] ? dx[i] + 1 : dx[i];
-            qm[i] += (residual > 0) ? +1 : (residual < 0 ? -1 : 0);
+            const int sd = (dx[i] > 0) - (dx[i] < 0);
+            qm[i] += sr * sd;
         }
     }
 };
-
 } // namespace
 
 encode::AudioBuffer decode(std::span<const u8> data) {
@@ -151,6 +177,9 @@ encode::AudioBuffer decode(std::span<const u8> data) {
 
     std::vector<RiceState> rice(h.channels);
     std::vector<LmsFilter> lms(h.channels);
+for (auto& f : lms) f.configure(static_cast<int>(h.bps));
+const i64 sample_lo = -(i64{1} << (h.bps - 1));
+const i64 sample_hi =  (i64{1} << (h.bps - 1)) - 1;
     std::vector<i32> predictor(h.channels, 0);
     std::vector<std::vector<i32>> channels(h.channels);
 
@@ -165,10 +194,16 @@ encode::AudioBuffer decode(std::span<const u8> data) {
                 const i32 pred_a = lms[c].predict();
                 const i32 pred_b = (predictor[c] *
                                     static_cast<i32>((1u << shift) - 1u)) >> shift;
-                const i32 v = res + pred_a + pred_b;
-                channels[c][i] = v;
-                lms[c].update(res);
-                predictor[c] = v;
+                const i64 wide = static_cast<i64>(res) + pred_a + pred_b;
+// Fail-safe: a diverging predictor must not emit plausible garbage.
+if (wide < sample_lo || wide > sample_hi) {
+    throw FormatError("tta: reconstructed sample out of range "
+                      "(predictor divergence; experimental decoder)");
+}
+const i32 v = static_cast<i32>(wide);
+channels[c][i] = v;
+lms[c].update(res, v);
+predictor[c] = v;
             }
         }
         for (u32 c = 0; c + 1 < h.channels; c += 2) {

@@ -41,8 +41,8 @@ struct Options {
     // ===== GROUP: global =====
     int  jobs = 0;
     bool json_output = false;
-    // API-EXTENSION: retained for introspection; the document is loaded
-// during the --config pre-scan and not read afterwards.
+    // FUTURE-API: retained for introspection; the document is loaded
+    // during the --config pre-scan and not read afterwards.
 std::string config_path;
     std::vector<std::string> exclude_patterns;
     bool no_lock = false;
@@ -51,7 +51,7 @@ std::string config_path;
 
     // ===== GROUP: lossy =====
     bool        lossy = false;
-    // API-EXTENSION: legacy field; the CLI uses lossy_quality_override.
+    // FUTURE-API: legacy field; the CLI uses lossy_quality_override.
 int         lossy_quality = 5;
     std::string lossy_mode = "auto";
     int         lossy_bits = 2;
@@ -102,6 +102,7 @@ bool vbs_cheap_prefilter = false;
     bool ape_tags   = false;  // --ape-tags: dump APEv2 tags  // --ape-md5: full decode + PCM MD5
     std::string replaygain_mode;  // "album" or "track"
     bool prune = false;
+bool recompress_library = false; // --recompress (opt-in)
 
     // ABR / joint stereo partitions
     bool   abr              = false;
@@ -114,14 +115,14 @@ bool vbs_cheap_prefilter = false;
     std::string overwrite_mode = "skip";
     bool dry_run = false;
     bool delete_source = false;
-    // API-EXTENSION: legacy flag; split derives the policy from cue_style.
+    // FUTURE-API: legacy flag; split derives the policy from cue_style.
 bool prepend_pregap = false;
     std::string cue_style = "auto";    // auto|appended|prepended|left-out
     std::string htoa_policy;             // keep|discard|auto (empty = default)
     int htoa_threshold_ms = 5000;        // 5 s
 
     // ===== GROUP: simd =====
-    // API-EXTENSION: level applied by the --simd pre-scan; kept for compatibility.
+    // FUTURE-API: level applied by the --simd pre-scan; kept for compatibility.
 std::string simd_level;
     std::string decode_range;  // "START:END" in samples
 

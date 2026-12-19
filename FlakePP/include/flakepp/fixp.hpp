@@ -26,29 +26,32 @@ namespace flakepp::fixp {
 // All helpers use 64-bit intermediates so that the multiply of two
 // 32-bit Q-format values does not overflow before the shift.
 
-// API-HOOK: Q-format primitives for future psychoacoustic path
+// FUTURE-API: Q-format primitives; stable public surface, not yet
+// called by the codec (reserved for the psychoacoustic path).
 [[nodiscard]] inline i32 q_mul(i32 a, i32 b, int shift) noexcept {
     return static_cast<i32>(
         (static_cast<i64>(a) * static_cast<i64>(b)) >> shift);
 }
 
-// API-HOOK: Q-format primitives for future psychoacoustic path
+// FUTURE-API: Q-format primitives; stable public surface, not yet
+// called by the codec (reserved for the psychoacoustic path).
 [[nodiscard]] inline i32 q_div(i32 a, i32 b, int shift) noexcept {
     return static_cast<i32>(
         (static_cast<i64>(a) << shift) / static_cast<i64>(b));
 }
 
 // Saturating multiply: clamps to i32 range instead of wrapping.
-// API-HOOK: saturating Q-format multiply, unused by codec
+// FUTURE-API: saturating Q-format multiply; stable public surface.
 [[nodiscard]] i32 q_mul_sat(i32 a, i32 b, int shift) noexcept;
 
-// API-HOOK: Q-format primitives for future psychoacoustic path
+// FUTURE-API: Q-format primitives; stable public surface, not yet
+// called by the codec (reserved for the psychoacoustic path).
 [[nodiscard]] inline double q_to_double(i32 v, int shift) noexcept {
     return static_cast<double>(v) /
            static_cast<double>(static_cast<u64>(1) << shift);
 }
 
-// API-HOOK: Q-format primitive for future psychoacoustic path
+// FUTURE-API: Q-format primitive; stable public surface.
 [[nodiscard]] i32 double_to_q(double v, int shift) noexcept;
 
 } // namespace flakepp::fixp

@@ -26,9 +26,11 @@ struct Header {
     u32 seektable_bytes = 0;
     u32 wav_header_bytes = 0;
     u32 ape_header_bytes = 0;
-    u32 total_frames = 0;
-    u32 final_frame_blocks = 0;
+    u32 total_frames = 0;       // APE frame (block) count
+    u32 total_pcm_frames = 0;   // decoded PCM sample count
+        u32 final_frame_blocks = 0;
     u32 total_blocks = 0;
+u32 blocks_per_frame = 73728;
     u16 bits_per_sample = 16;
     u16 channels = 2;
     u32 sample_rate = 44100;
@@ -145,47 +147,56 @@ private:
 };
 
 Header parse_ape_header(std::span<const u8> data) {
-    if (data.size() < 8) {
-        throw FormatError("ape: file shorter than 8 bytes");
-    }
-    if (std::memcmp(data.data(), "MAC ", 4) != 0) {
-        throw FormatError("ape: missing 'MAC ' magic");
-    }
-    Header h;
-    h.version     = rd_le16(data.data() + 4);
-    h.compression = rd_le16(data.data() + 6);
-    if (h.version < kVersionMin || h.version > kVersionMax) {
-        throw FormatError(
-            "ape: legacy header (<3980) is not supported");
-    }
-    if (h.compression < 1000 || h.compression > 5000) {
-        throw FormatError("ape: unknown compression level");
-    }
-    if (data.size() < 8 + 24 + 24) {
-        throw FormatError("ape: truncated modern header");
-    }
-    h.descriptor_bytes   = rd_le32(data.data() + 8);
-    h.header_bytes       = rd_le32(data.data() + 12);
-    h.seektable_bytes    = rd_le32(data.data() + 16);
-    h.wav_header_bytes   = rd_le32(data.data() + 20);
-    h.ape_header_bytes   = rd_le32(data.data() + 24);
-    h.total_frames       = rd_le32(data.data() + 28);
-    h.final_frame_blocks = rd_le32(data.data() + 32);
-    h.total_blocks       = rd_le32(data.data() + 36);
-    const u16 bits       = rd_le16(data.data() + 40);
-    h.channels           = static_cast<u16>(bits >> 13);
-    h.bits_per_sample    = static_cast<u16>((bits >> 5) & 0xFF);
-    h.sample_rate        = rd_le32(data.data() + 44);
-    if (h.channels != 1 && h.channels != 2) {
-        throw FormatError(
-            "ape: only mono/stereo is supported in this release");
-    }
-    if (h.bits_per_sample != 8 && h.bits_per_sample != 16 &&
-        h.bits_per_sample != 24) {
-        throw FormatError("ape: unsupported bit depth");
-    }
-    h.is_8bit = (h.bits_per_sample == 8);
-    return h;
+if (data.size() < 8) throw FormatError("ape: file shorter than 8 bytes");
+if (std::memcmp(data.data(), "MAC ", 4) != 0)
+throw FormatError("ape: missing 'MAC ' magic");
+Header h;
+h.version = rd_le16(data.data() + 4);
+if (h.version < kVersionMin || h.version > kVersionMax)
+throw FormatError("ape: legacy header (<3980) is not supported");
+if (data.size() < 52)
+throw FormatError("ape: truncated modern descriptor");
+// APE_DESCRIPTOR (MAC_SDK): sizes at 8..36, MD5 at 40..55.
+h.descriptor_bytes = rd_le32(data.data() + 8);
+h.header_bytes     = rd_le32(data.data() + 12);
+h.seektable_bytes  = rd_le32(data.data() + 16);
+h.wav_header_bytes = rd_le32(data.data() + 20);
+h.ape_header_bytes = rd_le32(data.data() + 24);
+if (h.descriptor_bytes < 52 || h.descriptor_bytes + 24 > data.size())
+throw FormatError("ape: bad descriptor/header offsets");
+// APE_HEADER lives at descriptor_bytes.
+const u8* ah = data.data() + h.descriptor_bytes;
+h.compression        = rd_le16(ah + 0);
+h.blocks_per_frame   = rd_le32(ah + 4);
+h.final_frame_blocks = rd_le32(ah + 8);
+h.total_frames       = rd_le32(ah + 12);
+h.total_blocks       = h.total_frames;
+h.bits_per_sample    = rd_le16(ah + 16);
+h.channels           = rd_le16(ah + 18);
+h.sample_rate        = rd_le32(ah + 20);
+if (h.compression < 1000 || h.compression > 5000)
+throw FormatError("ape: unknown compression level");
+if (h.blocks_per_frame == 0 || h.blocks_per_frame > (1u << 20))
+throw FormatError("ape: unreasonable blocks-per-frame");
+if (h.channels != 1 && h.channels != 2)
+throw FormatError("ape: only mono/stereo is supported in this release");
+if (h.bits_per_sample != 8 && h.bits_per_sample != 16 &&
+h.bits_per_sample != 24)
+throw FormatError("ape: unsupported bit depth");
+if (h.total_blocks == 0) {
+throw FormatError("ape: header declares zero frames");
+}
+if (h.final_frame_blocks == 0 ||
+h.final_frame_blocks > h.blocks_per_frame) {
+throw FormatError("ape: invalid final-frame block count");
+}
+// totalFrames in APE_HEADER counts FRAMES, each holding blocks_per_frame
+// PCM samples (bar the last). Treating it as a sample count under-reported
+// the stream by ~73728x and broke encode_buffer()'s sample-count invariant.
+h.total_pcm_frames =
+(h.total_blocks - 1) * h.blocks_per_frame + h.final_frame_blocks;
+h.is_8bit = (h.bits_per_sample == 8);
+return h;
 }
 
 } // namespace
@@ -226,37 +237,35 @@ LevelConfig level_config(u16 compression) {
 // sign of the prediction error; `history` holds the last `order`
 // reconstructed samples.
 struct CascadeFilter {
-    i32 coef = 0;
+    // APE carries one coefficient PER TAP, adapted independently.
     static constexpr int kMaxOrder = 64;
+    i32 coef[kMaxOrder] = {0};
     i32 history[kMaxOrder] = {0};
 
-    // Prediction of the next sample from history. Uses the
-    // frac_bits domain: coef is a fixed-point value in [-2^frac_bits,
-    // 2^frac_bits], history is the linear sample history.
     i32 predict(int order, int frac_bits) const {
         i64 sum = 0;
-        for (int i = 0; i < order; ++i) {
-            sum += i64(history[i]) * i64(coef);
-        }
+        for (int i = 0; i < order; ++i)
+            sum += static_cast<i64>(history[i]) * coef[i];
         return static_cast<i32>(sum >> frac_bits);
     }
 
-    // Adapt the coefficient from the residual sign. APE increases the
-    // coefficient by 1 when the residual is positive, decreases by 1
-    // when negative, clipped to [-2^(frac_bits-2), 2^(frac_bits-2)].
-    // The exact clipping range is documented in FFmpeg's apedec.c.
-    void adapt(i32 residual, int frac_bits) {
-        if (residual > 0) ++coef;
-        else if (residual < 0) --coef;
+    // LIMITATION(corpus): sign-LMS per tap; exact APE update constants
+    // still need validation against a reference corpus.
+    void adapt(i32 residual, int order, int frac_bits) {
+        if (residual == 0) return;
         const i32 limit = 1 << (frac_bits - 2);
-        if (coef > limit) coef = limit;
-        if (coef < -limit) coef = -limit;
+        for (int i = 0; i < order; ++i) {
+            if (history[i] == 0) continue;   // zero-history taps idle
+            const bool opposite = ((residual < 0) != (history[i] < 0));
+            coef[i] += opposite ? -1 : +1;
+            if (coef[i] >  limit) coef[i] =  limit;
+            if (coef[i] < -limit) coef[i] = -limit;
+        }
     }
 
     void push(i32 sample, int order) {
-        for (int i = order - 1; i > 0; --i) {
+        for (int i = order - 1; i > 0; --i)
             history[i] = history[i - 1];
-        }
         history[0] = sample;
     }
 };
@@ -279,13 +288,13 @@ encode::AudioBuffer decode(std::span<const u8> data) {
     // APE block size: 73728 samples per block for 16-bit, scaled
     // to byte size by bit depth.
     // APE 3.98: 73728 blocks/frame; 3.99: x4. Independent of bit depth.
-const u32 block_frames = (h.version >= 3990) ? 73728u * 4u : 73728u;
+const u32 block_frames = h.blocks_per_frame;
     const u32 total_blocks = h.total_blocks;
 
     std::vector<i32> out;
     out.reserve(std::min<std::size_t>(
-        static_cast<std::size_t>(h.total_frames) * h.channels,
-        data.size() * 8)); // reserve-guard
+        static_cast<std::size_t>(h.total_pcm_frames) * h.channels,
+        data.size() * 8));
 
     std::size_t pos = h.header_bytes;
     const LevelConfig lc = level_config(h.compression);
@@ -309,21 +318,36 @@ const u32 block_frames = (h.version >= 3990) ? 73728u * 4u : 73728u;
         const std::size_t frame_end = pos + frame_bytes;
         // Decode the frame: two interleaved sub-streams (left/right)
         // share one range decoder in APE, unlike FLAC.
-        RangeDecoder rc(data.data() + pos, frame_bytes);
+        if (frame_bytes < 4)
+    throw FormatError("ape: frame too short for frame flags");
+// APE frame payload starts with a 32-bit flags word:
+//   1 = MONO_SILENCE, 3 = STEREO_SILENCE, 4 = PSEUDO_STEREO.
+const u32 frameflags = rd_le32(data.data() + pos);
+const bool pseudo  = (frameflags & 4u) != 0;
+const bool silence = (frameflags & 3u) != 0;
+const int  dec_ch  = (pseudo || h.channels == 1) ? 1 : 2;
+RangeDecoder rc(data.data() + pos + 4, frame_bytes - 4);
 
         const u32 frames_in_block =
             (blk + 1 == total_blocks)
                 ? h.final_frame_blocks
                 : block_frames;
         const u64 total_symbols =
-            static_cast<u64>(frames_in_block) * h.channels;
+static_cast<u64>(frames_in_block) * static_cast<u64>(dec_ch);
         // Each range-coded symbol consumes >= 1 bit; bound the loop
         // by the frame's bit capacity (CPU-DoS guard).
-        if (total_symbols > static_cast<u64>(frame_bytes) * 8) {
+        if (total_symbols > static_cast<u64>(frame_bytes - 4) * 8) {
             throw FormatError("ape: symbol count exceeds frame capacity");
         }
         for (u64 i = 0; i < total_symbols; ++i) {
-            const bool is_right = (h.channels == 2) && (i & 1u);
+            if (silence) {
+            // total_symbols already counts dec_ch channels per frame; only
+            // pseudo-stereo needs the duplicate push (mirrors the coded path).
+            out.push_back(0);
+            if (h.channels == 2 && pseudo) out.push_back(0);
+            continue;
+            }
+const bool is_right = (dec_ch == 2) && (i & 1u);
             auto& filt = is_right ? filters_r : filters_l;
 
             // Predict from the cascade: prediction is the sum of
@@ -337,7 +361,8 @@ const u32 block_frames = (h.version >= 3990) ? 73728u * 4u : 73728u;
             const int sym = rc.get_symbol(kCounts3980, kCountsDiff3980);
             i32 residual = 0;
             if (sym == kOverflowSymbol) {
-                // Escape: 32 raw magnitude bits + sign bit.
+                // LIMITATION(corpus): escape width may differ from FFmpeg's compact form.
+// Escape: 32 raw magnitude bits + sign bit.
                 // WaxFlow (colespringer/waxflow) implements the
                 // same 21-symbol counts_3980 range coder; its
                 // escape layout is the de-facto reference for
@@ -364,7 +389,7 @@ const u32 block_frames = (h.version >= 3990) ? 73728u * 4u : 73728u;
             // FFmpeg's apedec.c: adaptation uses the *residual*,
             // not the reconstructed sample).
             for (int f = 0; f < n_filters; ++f) {
-                filt[f].adapt(residual, frac_bits);
+                filt[f].adapt(residual, order, frac_bits);
                 filt[f].push(sample, order);
             }
             // Sanity check: clamp to the nominal bit range. The
@@ -378,15 +403,16 @@ const u32 block_frames = (h.version >= 3990) ? 73728u * 4u : 73728u;
                     "(predictor/range-coder divergence)");
             }
             out.push_back(sample);
-        }
-        pos = frame_end;
+if (h.channels == 2 && pseudo) out.push_back(sample);
+}
+pos = frame_end;
     }
     encode::AudioBuffer buf;
     buf.samples = std::move(out);
     buf.channels = h.channels;
     buf.bits_per_sample = h.bits_per_sample;
     buf.sample_rate = static_cast<int>(h.sample_rate);
-    buf.total_frames = h.total_frames;
+    buf.total_frames = h.total_pcm_frames;
     return buf;
 }
 
@@ -464,13 +490,24 @@ const u32 block_frames = (h.version >= 3990) ? 73728u * 4u : 73728u;
 
 
 // Header-only probe (used by probe_pcm for --dry-run / info).
+FrameLayout frame_layout(std::span<const u8> data) {
+const Header h = parse_ape_header(data);
+FrameLayout fl;
+fl.audio_start = h.header_bytes;
+fl.blocks_per_frame = h.blocks_per_frame;
+fl.final_frame_blocks = h.final_frame_blocks;
+fl.total_frames = h.total_frames;
+fl.total_pcm_frames = h.total_pcm_frames;
+fl.compression = h.compression;
+return fl;
+}
 encode::AudioBuffer probe(std::span<const u8> data) {
     const Header h = parse_ape_header(data);
     encode::AudioBuffer buf;
     buf.channels        = h.channels;
     buf.bits_per_sample = h.bits_per_sample;
     buf.sample_rate     = static_cast<int>(h.sample_rate);
-    buf.total_frames    = h.total_frames;
+    buf.total_frames    = h.total_pcm_frames;
     // samples intentionally left empty
     return buf;
 }
@@ -515,7 +552,7 @@ VerifyResult verify_structure(std::span<const u8> data) {
         r.blocks_failed = 1;
         return r;
     }
-    r.total_frames = h.total_frames;
+    r.total_frames = h.total_pcm_frames;
     std::size_t pos = h.header_bytes;
     if (pos > data.size()) {
         r.blocks_ok = false;
@@ -614,60 +651,80 @@ void ApeFrameDecoder::configure(int channels, int bps, int sr,
     impl_->filters_r   = {};
 }
 
-encode::AudioBuffer ApeFrameDecoder::decode_block(
-    std::span<const u8> block) {
+encode::AudioBuffer ApeFrameDecoder::decode_block(std::span<const u8> block) {
+    return decode_block(block, 0);
+}
+
+encode::AudioBuffer ApeFrameDecoder::decode_block(std::span<const u8> block,
+                                                 u32 expected_samples) {
     if (impl_->channels < 1 || impl_->channels > 2) {
         throw FormatError("ape: ApeFrameDecoder not configured");
     }
-    if (block.size() < 8) {
-        throw FormatError("ape: block shorter than 8 bytes");
+    // Layout: [size:4][crc:4][flags:4][range-coded symbols].
+    // The previous per-block path fed the flags word into the range coder,
+    // so every streamed block diverged from the one-shot decoder.
+    if (block.size() < 12) {
+        throw FormatError("ape: block shorter than 12 bytes");
     }
-    const u32 frame_bytes = static_cast<u32>(block[0])
-        | (static_cast<u32>(block[1]) << 8)
-        | (static_cast<u32>(block[2]) << 16)
-        | (static_cast<u32>(block[3]) << 24);
-    if (8u + static_cast<std::size_t>(frame_bytes) > block.size()) {
+    const u32 frame_bytes = rd_le32(block.data());
+    if (frame_bytes < 4 ||
+        8u + static_cast<std::size_t>(frame_bytes) > block.size()) {
         throw FormatError("ape: frame overruns block");
     }
-    const std::span<const u8> payload(
-        block.data() + 8, frame_bytes);
-    RangeDecoder rc(payload.data(), payload.size());
+    const u32 flags    = rd_le32(block.data() + 8);
+    const bool pseudo  = (flags & 4u) != 0;
+    const bool silence = (flags & 3u) != 0;
+    const int dec_ch   = (pseudo || impl_->channels == 1) ? 1 : 2;
+    const std::span<const u8> payload(block.data() + 12, frame_bytes - 4);
 
-    const int n_filters = impl_->lc.filters;
-    const int order     = impl_->lc.order;
-    const int frac_bits = impl_->lc.frac_bits;
-
+    const std::size_t cap =
+        expected_samples ? static_cast<std::size_t>(expected_samples)
+                         : payload.size() * 8;
     std::vector<i32> ch_a, ch_b;
-    while (!rc.eof()) {
-        for (int c = 0; c < impl_->channels; ++c) {
-            auto& filt = (c == 0) ? impl_->filters_l
-                                  : impl_->filters_r;
-            i32 prediction = 0;
-            for (int f = 0; f < n_filters; ++f) {
-                prediction += filt[static_cast<std::size_t>(f)].predict(
-                    order, frac_bits);
-            }
-            const int sym = rc.get_symbol(kCounts3980, kCountsDiff3980);
-            i32 residual = 0;
-            if (sym == kOverflowSymbol) {
-                const u32 lo = rc.decode_bits(16);
-                const u32 hi = rc.decode_bits(16);
-                const u32 mag = (hi << 16) | lo;
-                const bool neg = rc.decode_bits(1) != 0;
-                residual = neg ? -static_cast<i32>(mag)
-                               : static_cast<i32>(mag);
-            } else {
-                const u32 sign = rc.decode_bits(1);
-                residual = (sign != 0) ? -sym : sym;
-            }
-            const i32 sample = prediction + residual;
-            for (int f = 0; f < n_filters; ++f) {
-                filt[static_cast<std::size_t>(f)].adapt(
-                    residual, frac_bits);
-                filt[static_cast<std::size_t>(f)].push(sample, order);
-            }
-            (c == 0 ? ch_a : ch_b).push_back(sample);
+    ch_a.reserve(cap);
+    if (impl_->channels == 2) ch_b.reserve(cap);
+
+    if (silence) {
+        if (expected_samples == 0) {
+            throw FormatError(
+                "ape: silent block requires an explicit sample count");
         }
+        ch_a.assign(expected_samples, 0);
+        if (impl_->channels == 2) ch_b.assign(expected_samples, 0);
+    } else {
+        RangeDecoder rc(payload.data(), payload.size());
+        const int n_filters = impl_->lc.filters;
+        const int order     = impl_->lc.order;
+        const int frac_bits = impl_->lc.frac_bits;
+        while (!rc.eof() && ch_a.size() < cap) {
+            for (int c = 0; c < dec_ch; ++c) {
+                auto& filt = (c == 0) ? impl_->filters_l : impl_->filters_r;
+                i32 prediction = 0;
+                for (int f = 0; f < n_filters; ++f) {
+                    prediction += filt[static_cast<std::size_t>(f)]
+                                      .predict(order, frac_bits);
+                }
+                const int sym = rc.get_symbol(kCounts3980, kCountsDiff3980);
+                i32 residual = 0;
+                if (sym == kOverflowSymbol) {
+                    const u32 lo = rc.decode_bits(16);
+                    const u32 hi = rc.decode_bits(16);
+                    const u32 mag = (hi << 16) | lo;
+                    residual = rc.decode_bits(1) ? -static_cast<i32>(mag)
+                                                 : static_cast<i32>(mag);
+                } else {
+                    residual = rc.decode_bits(1) ? -sym : sym;
+                }
+                const i32 sample = prediction + residual;
+                for (int f = 0; f < n_filters; ++f) {
+                    filt[static_cast<std::size_t>(f)].adapt(residual, order,
+                                                            frac_bits);
+                    filt[static_cast<std::size_t>(f)].push(sample, order);
+                }
+                (c == 0 ? ch_a : ch_b).push_back(sample);
+            }
+        }
+        if (impl_->channels == 2 && pseudo) ch_b = ch_a;
     }
 
     encode::PlanarAudioBuffer planar;
@@ -676,75 +733,6 @@ encode::AudioBuffer ApeFrameDecoder::decode_block(
     planar.bits_per_sample = impl_->bps;
     planar.sample_rate     = impl_->sample_rate;
     return encode::planar_to_interleaved(std::move(planar));
-}
-
-
-encode::AudioBuffer ApeFrameDecoder::decode_block(
-    std::span<const u8> block, u32 expected_samples) {
-    if (impl_->channels < 1 || impl_->channels > 2) {
-        throw FormatError("ape: ApeFrameDecoder not configured");
-    }
-    if (block.size() < 8) {
-        throw FormatError("ape: block shorter than 8 bytes");
-    }
-    const u32 frame_bytes = static_cast<u32>(block[0])
-        | (static_cast<u32>(block[1]) << 8)
-        | (static_cast<u32>(block[2]) << 16)
-        | (static_cast<u32>(block[3]) << 24);
-    if (8u + static_cast<std::size_t>(frame_bytes) > block.size()) {
-        throw FormatError("ape: frame overruns block");
-    }
-    const std::span<const u8> payload(block.data() + 8, frame_bytes);
-    RangeDecoder rc(payload.data(), payload.size());
-
-    const int n_filters = impl_->lc.filters;
-    const int order     = impl_->lc.order;
-    const int frac_bits = impl_->lc.frac_bits;
-
-    std::vector<i32> ch_a, ch_b;
-    const u32 limit = expected_samples > 0
-        ? expected_samples
-        : 0xFFFFFFFFu;
-    while (!rc.eof()) {
-        const std::size_t produced = ch_a.size();
-        if (expected_samples > 0 && produced >= limit) break;
-        for (int c = 0; c < impl_->channels; ++c) {
-            auto& filt = (c == 0) ? impl_->filters_l
-                                  : impl_->filters_r;
-            i32 prediction = 0;
-            for (int f = 0; f < n_filters; ++f) {
-                prediction += filt[static_cast<std::size_t>(f)].predict(
-                    order, frac_bits);
-            }
-            const int sym = rc.get_symbol(kCounts3980, kCountsDiff3980);
-            i32 residual = 0;
-            if (sym == kOverflowSymbol) {
-                const u32 lo = rc.decode_bits(16);
-                const u32 hi = rc.decode_bits(16);
-                const u32 mag = (hi << 16) | lo;
-                const bool neg = rc.decode_bits(1) != 0;
-                residual = neg ? -static_cast<i32>(mag)
-                               :  static_cast<i32>(mag);
-            } else {
-                const u32 sign = rc.decode_bits(1);
-                residual = (sign != 0) ? -sym : sym;
-            }
-            const i32 sample = prediction + residual;
-            for (int f = 0; f < n_filters; ++f) {
-                filt[static_cast<std::size_t>(f)].adapt(
-                    residual, frac_bits);
-                filt[static_cast<std::size_t>(f)].push(sample, order);
-            }
-            (c == 0 ? ch_a : ch_b).push_back(sample);
-        }
-    }
-
-    encode::PlanarAudioBuffer planar;
-    planar.planes.push_back(std::move(ch_a));
-    if (impl_->channels == 2) planar.planes.push_back(std::move(ch_b));
-    planar.bits_per_sample = impl_->bps;
-    planar.sample_rate     = impl_->sample_rate;
-    return planar_to_interleaved(std::move(planar));
 }
 
 void ApeFrameDecoder::reset() {

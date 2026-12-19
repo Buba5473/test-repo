@@ -78,13 +78,14 @@ void write_correction_file(const std::filesystem::path& path,
     // Body: Rice-coded blocks. Each block starts with a 4-bit Rice
     // parameter (0..14), followed by Rice-coded signed deltas.
     std::vector<u8> body;
-    BitWriter bw(body);
-    for (std::size_t i = 0; i < corr.deltas.size();
+BitWriter bw(body);
+entropy::RecursiveRiceState rstate; // carried across blocks
+for (std::size_t i = 0; i < corr.deltas.size();
          i += kRiceBlockSamples) {
         const std::size_t n = std::min(kRiceBlockSamples,
                                        corr.deltas.size() - i);
         std::span<const i32> chunk(corr.deltas.data() + i, n);
-        const int k = entropy::find_rice_param_histogram(chunk);
+        const int k = entropy::find_rice_param_recursive_stateful(chunk, rstate);
         bw.write_bits(static_cast<u32>(k), 4);
         bw.write_rice_signed_batch(chunk, k);
     }

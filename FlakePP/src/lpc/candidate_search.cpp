@@ -56,7 +56,7 @@ constexpr std::array<std::array<i32, 4>, 11> kFirPresets = {{
     {{ 1,  0,  1,  0 }},   // lag-2 comb / 2
     {{ 1,  2,  1,  0 }},   // smoothed 3-tap / 4
     {{ 1,  3,  3,  1 }},   // smoothed 4-tap / 8
-    // thesis-fir: short predictors in the spirit of Liu (2002) §5.1.2 —
+    // short predictors in the spirit of Liu (2002) §5.1.2 —
     // a brute-force grid search over small a,b,c coefficients. The
     // averaged level-1 solution (a~-0.56, b~-0.25) maps to a 1.5/-0.5
     // extrapolator in the sample domain. Regenerate with
@@ -110,7 +110,9 @@ return entropy::find_rice_param_variance(residual);
         case SearchConfig::RiceEstimator::Skewed:
         default: {
             const int p = entropy::find_rice_param_histogram(residual);
-            const int pr = analysis::find_rice_param_skewed(residual);
+            // Reuse the histogram estimate as the base so the skewed refinement
+// does not redo a mean-based search (single moment pass instead).
+const int pr = analysis::find_rice_param_skewed(residual, 14, p);
             if (pr != p && entropy::rice_cost_exact(residual, pr) <
                           entropy::rice_cost_exact(residual, p)) {
                 return pr;
@@ -179,16 +181,13 @@ EvaluatedCandidate evaluate_lpc_candidate(
         quantize_coeffs(coeffs_ord, out.lpc.coeffs, prec, out.lpc.shift);
     }
     if (rice_est == SearchConfig::RiceEstimator::Variance) {
-// zhao-A1: LD-error path. E is already the sum of squared
+// LD-error path. E is already the sum of squared
 // residuals, so neither compute_residual() nor the Rice scan
 // is needed to rank this candidate.
-const int p = entropy::rice_param_from_variance(
-    err, samples.size() - static_cast<std::size_t>(ord));
 out.lpc.residual_bits =
     entropy::estimate_subframe_bits_from_error(
         err, samples.size(), sample_bits, ord, prec) -
     lpc_subframe_cost(ord, prec, sample_bits, 0);
-(void)p;
 } else {
 compute_residual(samples, out.lpc.coeffs, out.lpc.shift,
 residual_scratch);
@@ -717,7 +716,7 @@ std::vector<LpcCandidate> rank_candidates(std::span<const i32> samples,
               [](const Scored& a, const Scored& b) noexcept {
                   if (a.bps != b.bps) return a.bps < b.bps;
 if (a.window_idx != b.window_idx) return a.window_idx < b.window_idx;
-return a.order < b.order; // scored-tie-order
+return a.order < b.order;
               });
 
     int take = cfg.max_candidates;
@@ -750,7 +749,7 @@ return a.order < b.order; // scored-tie-order
             /*use_parcor=*/cfg.use_parcor_quant,
             /*use_stochastic=*/cfg.use_stochastic_coeff_quant,
             cfg.stochastic_base_noise, cfg.stochastic_seed,
-            cfg.use_tap_quant,  // rank site
+            cfg.use_tap_quant,
             cfg.rice_estimator);
         if (!ec.valid) continue;
 
@@ -1134,7 +1133,7 @@ LpcResult find_best_lpc_dds(std::span<const i32> samples,
             samples, autoc, ord, prec, sample_bits, coeffs_d, residual,
             cfg.use_parcor_quant, cfg.use_stochastic_coeff_quant,
             cfg.stochastic_base_noise, cfg.stochastic_seed,
-            cfg.use_tap_quant,  // dds site
+            cfg.use_tap_quant,
             cfg.rice_estimator);
         if (!ec.valid) {
             return { std::numeric_limits<u64>::max(), LpcResult{} };

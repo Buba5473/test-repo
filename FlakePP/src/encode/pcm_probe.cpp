@@ -1,7 +1,6 @@
 // Flake++ — src/encode/pcm_probe.cpp
-// Header-only PCM probe. Added by v10 only when no definition of
-// probe_pcm() existed in the tree (encode.hpp declares four overloads
-// and cmd_encode --dry-run calls them).
+// Header-only PCM probe (encode.hpp declares four overloads;
+// cmd_encode --dry-run and info call them).
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "flakepp/encode.hpp"
 #include "flakepp/pcm_header.hpp"
@@ -107,7 +106,7 @@ PcmProbeInfo probe_pcm(std::span<const u8> data) {
 }
 
 PcmProbeInfo probe_pcm(const std::filesystem::path& path) {
-    // v11-header-only: read kHead bytes first. The whole point of the
+    // read kHead bytes first. The whole point of the
     // probe (encode --dry-run, info) is to avoid O(file) I/O; the
     // previous version slurped the file before sniffing.
     std::ifstream in(path, std::ios::binary);
@@ -143,7 +142,7 @@ PcmProbeInfo probe_pcm(const std::filesystem::path& path) {
 
 
 PcmProbeInfo probe_pcm(io::Source& src) {
-    // v11-source-head: peek the head on seekable sources; only drain
+    // peek the head on seekable sources; only drain
     // when the container actually needs the whole stream.
     if (src.is_seekable()) {
         std::vector<u8> head(kHead);

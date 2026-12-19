@@ -358,6 +358,14 @@ encode::AudioBuffer probe_dff(std::span<const u8> d) {
 
 } // namespace
 
+int decimation_for_rate(u32 dsd_rate_hz) noexcept {
+return decim_for_rate(dsd_rate_hz);
+}
+
+int fir_taps_for_decimation(int decim) noexcept {
+return fir_taps_for_decim(std::max(1, decim));
+}
+
 Container detect_container(std::span<const u8> head) {
     if (head.size() < 4) return Container::Unknown;
     if (std::memcmp(head.data(), "DSD ", 4) == 0) return Container::Dsf;
@@ -375,9 +383,8 @@ encode::AudioBuffer decode(std::span<const u8> data) {
 }
 
 
-// Probe falls back to full decode: header-only parsing would
-// require walking MP4 atoms / ASF objects / DSD chunk trees.
-// Still useful: samples are dropped so peak memory is bounded.
+// Header-only probe: walks the DSF/DFF chunk tree without touching
+// the 1-bit payload. No decimation is performed.
 encode::AudioBuffer probe(std::span<const u8> data) {
     switch (detect_container(data)) {
         case Container::Dsf: return probe_dsf(data);
@@ -403,7 +410,6 @@ public:
         taps_  = fir_taps_for_decim(decim_);
         fir_   = fir_coefficients(decim_);
         history_.clear();
-        history_bits_ = 0;
         next_output_  = 0;
     }
 
@@ -412,8 +418,6 @@ public:
         combined.insert(combined.end(),
                         new_bytes.begin(), new_bytes.end());
         const std::size_t combined_bits = combined.size() * 8;
-        const std::size_t hist_bits_before = history_bits_;
-
         std::vector<i32> out;
         if (combined_bits >= static_cast<std::size_t>(taps_)) {
             out.reserve((combined_bits - static_cast<std::size_t>(taps_))
@@ -446,19 +450,15 @@ public:
             const std::size_t start_byte = start_bit / 8;
             history_.assign(combined.begin() + start_byte,
                             combined.end());
-            history_bits_ = history_.size() * 8;
             next_output_ -= start_byte * 8; // byte-aligned history start
         } else {
             history_ = combined;
-            history_bits_ = combined_bits;
-        }
-        (void)hist_bits_before;
+            }
         return out;
     }
 
     void reset() {
         history_.clear();
-        history_bits_ = 0;
         next_output_  = 0;
     }
 
@@ -467,7 +467,6 @@ private:
     int              taps_  = 512;
     std::vector<i32> fir_;
     std::vector<u8>  history_;
-    std::size_t      history_bits_ = 0;
     std::size_t      next_output_  = 0;
 };
 
