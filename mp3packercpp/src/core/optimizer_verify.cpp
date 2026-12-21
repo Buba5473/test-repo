@@ -1,3 +1,4 @@
+// MP3PACKER_VERIFY_PATCH_V1: детализированные точки structural-верификации
 // ============================================================================
 //  mp3packercpp — Optimizer verification routines
 //  ---------------------------------------------------------------------------
@@ -12,6 +13,63 @@
 #include <array>
 #include <cstring>
 #include <vector>
+#include "core/verify_report.hpp"
+#include <cstdio>
+
+// -
+// Диагностика big_values: дамп side-info input/output при mismatch.
+// Включается только в trace-сборке; в обычной — no-op.
+// -
+#if defined(MP3PACKER_SELFTEST_TRACE) && MP3PACKER_SELFTEST_TRACE
+static void dump_bv_context(const mp3packer::core::DecodedFrame& a,
+                            const mp3packer::core::DecodedFrame& b,
+                            std::size_t frame, std::size_t gr, std::size_t ch,
+                            std::size_t k) noexcept {
+    const auto& ga = a.side_info.gr_ch[gr][ch];
+    const auto& gb = b.side_info.gr_ch[gr][ch];
+    std::fprintf(stderr,
+        "[bv-ctx] frame=%zu gr=%zu ch=%zu k=%zu mdb=%u/%u\n"
+        "  in : part2_3=%u big_values=%u gain=%u sfc=%u ts=%u/%u/%u "
+        "r0=%u r1=%u bt=%u win=%u mix=%u c1t=%u\n"
+        "  out: part2_3=%u big_values=%u gain=%u sfc=%u ts=%u/%u/%u "
+        "r0=%u r1=%u bt=%u win=%u mix=%u c1t=%u\n",
+        frame, gr, ch, k,
+        static_cast<unsigned>(a.side_info.main_data_begin),
+        static_cast<unsigned>(b.side_info.main_data_begin),
+        static_cast<unsigned>(ga.part2_3_length),
+        static_cast<unsigned>(ga.big_values),
+        static_cast<unsigned>(ga.global_gain),
+        static_cast<unsigned>(ga.scalefac_compress),
+        static_cast<unsigned>(ga.table_select),
+        static_cast<unsigned>(ga.table_select_b),
+        static_cast<unsigned>(ga.table_select_c),
+        static_cast<unsigned>(ga.region0_count),
+        static_cast<unsigned>(ga.region1_count),
+        static_cast<unsigned>(ga.block_type),
+        static_cast<unsigned>(ga.window_switching),
+        static_cast<unsigned>(ga.mixed_block_flag),
+        static_cast<unsigned>(ga.count1table_select),
+        static_cast<unsigned>(gb.part2_3_length),
+        static_cast<unsigned>(gb.big_values),
+        static_cast<unsigned>(gb.global_gain),
+        static_cast<unsigned>(gb.scalefac_compress),
+        static_cast<unsigned>(gb.table_select),
+        static_cast<unsigned>(gb.table_select_b),
+        static_cast<unsigned>(gb.table_select_c),
+        static_cast<unsigned>(gb.region0_count),
+        static_cast<unsigned>(gb.region1_count),
+        static_cast<unsigned>(gb.block_type),
+        static_cast<unsigned>(gb.window_switching),
+        static_cast<unsigned>(gb.mixed_block_flag),
+        static_cast<unsigned>(gb.count1table_select));
+}
+#else
+static inline void dump_bv_context(const mp3packer::core::DecodedFrame&,
+                                   const mp3packer::core::DecodedFrame&,
+                                   std::size_t, std::size_t, std::size_t,
+                                   std::size_t) noexcept {}
+#endif
+
 namespace mp3packer::core {
 
 // ============================================================================
@@ -135,6 +193,7 @@ std::expected<void, OptimizeError>
 Mp3Optimizer::verify_round_trip(const ParsedStream& original,
                                 ByteView            output) noexcept
 {
+    ::mp3packer::core::reset_verify_mismatch();
     // Verification must be STRICT and independent of the input
     // tolerance settings: a tolerant parser could repair or skip a
     // frame the packer just corrupted, hiding the bug.
@@ -152,26 +211,16 @@ return std::unexpected(OptimizeError::ParseFailed);
 }
 const ParsedStream& reparsed = *reparsed_rc;
 
-    if (reparsed.frames.size() != original.frames.size()) {
-        return std::unexpected(OptimizeError::VerificationFailed);
-    }
+    MP3PACKER_VERIFY_NE_CTX(reparsed.frames.size(), original.frames.size(), ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex);
 
     for (std::size_t i = 0; i < original.frames.size(); ++i) {
         const DecodedFrame& a = original.frames[i];
         const DecodedFrame& b = reparsed.frames[i];
 
-        if (a.header.version != b.header.version ||
-            a.header.mode    != b.header.mode)
-        {
-            return std::unexpected(OptimizeError::VerificationFailed);
-        }
+        MP3PACKER_VERIFY_NE_CTX(a.header.version, b.header.version, i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(a.header.mode, b.header.mode, i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex);
 
         // scfsi must survive — it is not touched by any optimization stage.
-        if (a.side_info.scfsi[0] != b.side_info.scfsi[0]
-            || a.side_info.scfsi[1] != b.side_info.scfsi[1])
-        {
-            return std::unexpected(OptimizeError::VerificationFailed);
-        }
+        MP3PACKER_VERIFY_NE_CTX(a.side_info.scfsi[0], b.side_info.scfsi[0], i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(a.side_info.scfsi[1], b.side_info.scfsi[1], i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex);
 
         for (usize gr = 0; gr < a.header.granules(); ++gr) {
             for (usize ch = 0; ch < a.header.channels(); ++ch) {
@@ -179,84 +228,44 @@ const ParsedStream& reparsed = *reparsed_rc;
                 const auto& sa = a.side_info.gr_ch[gr][ch];
                 const auto& sb = b.side_info.gr_ch[gr][ch];
 
-                if (sa.window_switching    != sb.window_switching
-                    || sa.block_type        != sb.block_type
-                    || sa.mixed_block_flag  != sb.mixed_block_flag
-                    || sa.global_gain       != sb.global_gain
-                    || sa.scalefac_compress != sb.scalefac_compress
-                    || sa.big_values        != sb.big_values
-                    || sa.subblock_gain     != sb.subblock_gain
-                    || sa.preflag           != sb.preflag
-                    || sa.scalefac_scale    != sb.scalefac_scale
-                    || sa.region0_count     != sb.region0_count
-                    || sa.region1_count     != sb.region1_count)
-                {
-                    return std::unexpected(
-                        OptimizeError::VerificationFailed);
-                }
+                MP3PACKER_VERIFY_NE_CTX(sa.window_switching, sb.window_switching, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.block_type, sb.block_type, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.mixed_block_flag, sb.mixed_block_flag, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.global_gain, sb.global_gain, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.scalefac_compress, sb.scalefac_compress, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.big_values, sb.big_values, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.subblock_gain, sb.subblock_gain, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.preflag, sb.preflag, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.scalefac_scale, sb.scalefac_scale, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.region0_count, sb.region0_count, i, gr, ch, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(sa.region1_count, sb.region1_count, i, gr, ch, ::mp3packer::core::kNoVerifyIndex);
 
                 // ---- big_values -----------------------------------------
                 const auto a_bv = a.big_values_view(gr, ch);
             const auto b_bv = b.big_values_view(gr, ch);
-            if (a_bv.size() != b_bv.size()) {
-                    return std::unexpected(
-                        OptimizeError::VerificationFailed);
-                }
+            MP3PACKER_VERIFY_NE_CTX(a_bv.size(), b_bv.size(), i, gr, ch, ::mp3packer::core::kNoVerifyIndex);
                 for (std::size_t k = 0; k < a_bv.size(); ++k) {
-                if (a_bv[k] != b_bv[k]) {
-                        return std::unexpected(
-                            OptimizeError::VerificationFailed);
-                    }
+                if (a_bv[k] != b_bv[k]) dump_bv_context(a, b, i, gr, ch, k);
+
+                MP3PACKER_VERIFY_NE_CTX(a_bv[k], b_bv[k], i, gr, ch, k);
                 }
 
                 // ---- count1 ---------------------------------------------
                 const auto a_c1 = a.count1_view(gr, ch);
             const auto b_c1 = b.count1_view(gr, ch);
-            if (a_c1.size() != b_c1.size()) {
-                    return std::unexpected(
-                        OptimizeError::VerificationFailed);
-                }
+            MP3PACKER_VERIFY_NE_CTX(a_c1.size(), b_c1.size(), i, gr, ch, ::mp3packer::core::kNoVerifyIndex);
                 for (std::size_t k = 0; k < a_c1.size(); ++k) {
-                if (a_c1[k] != b_c1[k]) {
-                        return std::unexpected(
-                            OptimizeError::VerificationFailed);
-                    }
+                MP3PACKER_VERIFY_NE_CTX(a_c1[k], b_c1[k], i, gr, ch, k);
                 }
 
                 // ---- raw scalefactor bits -------------------------------
                 const auto a_sf = a.scalefac_bits_view(gr, ch);
             const auto b_sf = b.scalefac_bits_view(gr, ch);
-            if (a_sf.size() != b_sf.size()) {
-                    return std::unexpected(
-                        OptimizeError::VerificationFailed);
-                }
+            MP3PACKER_VERIFY_NE_CTX(a_sf.size(), b_sf.size(), i, gr, ch, ::mp3packer::core::kNoVerifyIndex);
                 for (std::size_t k = 0; k < a_sf.size(); ++k) {
-                if (a_sf[k] != b_sf[k]) {
-                        return std::unexpected(
-                            OptimizeError::VerificationFailed);
-                    }
+                MP3PACKER_VERIFY_NE_CTX(a_sf[k], b_sf[k], i, gr, ch, k);
                 }
 
                 // ---- scalefactor bit count ------------------------------
-                if (a.scalefac_bit_count[gr][ch] !=
-                    b.scalefac_bit_count[gr][ch]) {
-                    return std::unexpected(
-                        OptimizeError::VerificationFailed);
-                }
+                MP3PACKER_VERIFY_NE_CTX(a.scalefac_bit_count[gr][ch], b.scalefac_bit_count[gr][ch], i, gr, ch, ::mp3packer::core::kNoVerifyIndex);
 
                 // ---- decoded scalefactor values -------------------------
                 {
                     const auto& sfa = a.scalefactors[gr][ch];
                     const auto& sfb = b.scalefactors[gr][ch];
-                    if (sfa.count != sfb.count) {
-                        return std::unexpected(
-                            OptimizeError::VerificationFailed);
-                    }
+                    MP3PACKER_VERIFY_NE_CTX(sfa.count, sfb.count, i, gr, ch, ::mp3packer::core::kNoVerifyIndex);
                     for (u8 k = 0; k < sfa.count; ++k) {
-                        if (sfa.values[k] != sfb.values[k]) {
-                            return std::unexpected(
-                                OptimizeError::VerificationFailed);
-                        }
+                        MP3PACKER_VERIFY_NE_CTX(sfa.values[k], sfb.values[k], i, gr, ch, k);
                     }
                 }
             }

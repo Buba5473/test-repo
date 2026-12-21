@@ -8,44 +8,46 @@
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![SIMD](https://img.shields.io/badge/SIMD-SSE4.1%20%7C%20AVX2%20%7C%20AVX--512-orange.svg)]()
 
+[🇷🇺 Русский](#-русская-версия) · [🇬🇧 English](#-english-version)
+
 ---
 
-## Содержание
+## 🇷🇺 Русская версия
 
-- [Что это?](#что-это)
-- [Возможности](#возможности)
-- [Скорость и результаты](#скорость-и-результаты)
-- [Установка](#установка)
+## 📑 Содержание
+
+- [Что это?](#-что-это)
+- [Возможности](#-возможности)
+- [Скорость и результаты](#-скорость-и-результаты)
+- [Установка](#-установка)
   - [Из исходников](#из-исходников)
   - [Готовые бинарники](#готовые-бинарники)
-- [Использование](#использование)
+- [Использование](#-использование)
   - [Основные команды](#основные-команды)
   - [Управление битрейтом](#управление-битрейтом)
   - [Пакетная обработка](#пакетная-обработка)
   - [Примеры](#примеры)
-- [Архитектура](#архитектура)
+- [Архитектура](#-архитектура)
   - [Пайплайн](#пайплайн)
   - [Модули](#модули)
   - [SIMD-диспетчеризация](#simd-диспетчеризация)
-- [Сборка](#сборка)
+- [Сборка](#-сборка)
   - [Требования](#требования)
   - [Опции CMake](#опции-cmake)
   - [Примеры сборки](#примеры-сборки)
-- [Troubleshooting](#troubleshooting)
-  - [libstdc++exp и `std::print`](#libstdcxxexp-и-stdprint)
-  - [CMake Warning (unused-cli)](#cmake-warning-unused-cli)
-  - [Прочистка CMake-кэша](#прочистка-cmake-кэша)
-- [Тестирование](#тестирование)
-- [Производительность](#производительность)
-- [Ограничения](#ограничения)
-- [API для разработчиков](#api-для-разработчиков)
-- [Участие в разработке](#участие-в-разработке)
-- [Лицензия](#лицензия)
-- [Благодарности](#благодарности)
+- [Troubleshooting](#-troubleshooting)
+  - [libstdc++exp и `std::print`](#libstdcexp-и-stdprint)
+    - [Прочистка CMake-кэша](#прочистка-cmake-кэша)
+- [Тестирование](#-тестирование)
+- [Производительность](#-производительность)
+- [Ограничения](#-ограничения)
+- [API для разработчиков](#-api-для-разработчиков)
+- [Лицензия](#-лицензия)
+- [Благодарности](#-благодарности)
 
 ---
 
-## Что это?
+## 💡 Что это?
 
 **mp3packercpp** — современный C++23-порт оригинального
 [mp3packer](https://github.com/reedacartwright/mp3packer) (написанного на OCaml).
@@ -79,7 +81,7 @@
 
 ---
 
-## Возможности
+## ✨ Возможности
 
 ### Функциональность
 
@@ -118,7 +120,7 @@
 
 ---
 
-## Скорость и результаты
+## ⚡ Скорость и результаты
 
 > **Ориентировочные оценки.** Числа ниже иллюстративные; воспроизводите замеры на своём корпусе и железе (`bench/`, `--estimate`).
 
@@ -148,7 +150,7 @@
 
 ---
 
-## Установка
+## 📥 Установка
 
 ### Из исходников
 
@@ -170,7 +172,7 @@ sudo cmake --install build
 
 ---
 
-## Использование
+## 🖥 Использование
 
 ### Основные команды
 
@@ -322,7 +324,7 @@ CPU features: avx-512 (512-bit SIMD)
 
 ---
 
-## Архитектура
+## 🏗 Архитектура
 
 ### Пайплайн
 
@@ -343,7 +345,7 @@ CPU features: avx-512 (512-bit SIMD)
                             ▼
 ┌─────────────────────────────────────────────────────────────────┐
 │  HuffmanRecompressor                                             │
-│    └── Brute-force 32 таблиц для каждой big_values области       │
+│    └── Brute-force 30 таблиц для каждой big_values области       │
 │        (ускорено через AVX-512 / AVX2 / SSE4.1)                  │
 └─────────────────────────────────────────────────────────────────┘
                             │
@@ -450,7 +452,7 @@ Windows и VMs, где CPUID сообщает о поддержке AVX/AVX-512,
 
 ---
 
-## Сборка
+## 🔧 Сборка
 
 ### Требования
 
@@ -458,7 +460,7 @@ Windows и VMs, где CPUID сообщает о поддержке AVX/AVX-512,
 | :--- | :--- |
 | CMake | 3.28 |
 | C++ | C++23 (**GCC 14+**, Clang 18+, MSVC 19.36+) |
-| libstdc++exp | Часть GCC 14+; нужна для `std::print`. См. [Troubleshooting](#libstdcxxexp-и-stdprint) |
+| libstdc++exp | Часть GCC 14+; нужна для `std::print`. См. [Troubleshooting](#libstdcexp-и-stdprint) |
 | Опционально | minimp3 (для golden tests), GoogleTest, Google Benchmark |
 
 > **GCC 14+** — минимальная поддерживаемая версия; GCC 13 не компилируется (`static_assert(__cplusplus >= 202302L)`).
@@ -474,16 +476,16 @@ Windows и VMs, где CPUID сообщает о поддержке AVX/AVX-512,
 | `MP3PACKER_ENABLE_NATIVE` | OFF | `-march=native` (не для распространения) |
 | `MP3PACKER_BASELINE_MARCH` | x86-64-v2 | Базовый `-march` для всего бинарника (v2 = Nehalem+/Bulldozer+) |
 | `MP3PACKER_INSTALL_HEADERS` | ON | Устанавливать публичные заголовки |
-| `MP3PACKER_FETCH_MINIMP3` | OFF | Авто-загрузка minimp3 для PCM-тестов |
+| `MP3PACKER_FETCH_MINIMP3` | ON | Авто-загрузка minimp3 для PCM-тестов |
 | `MP3PACKER_MINIMP3_DIR` | third_party/minimp3 | Путь к заголовкам minimp3 |
 | `MP3PACKER_ENABLE_SSE41` | ON | SSE4.1-ядра |
 | `MP3PACKER_ENABLE_AVX2` | ON | AVX2-ядра |
 | `MP3PACKER_ENABLE_AVX512` | ON | AVX-512-ядра |
-| `MP3PACKER_ENABLE_SANITIZERS` | OFF | ASan + UBSan (Debug) |
+| `MP3PACKER_ENABLE_ASAN` | OFF | ASan-runtime из исходников LLVM (Clang, Linux/macOS) |
 | `MP3PACKER_ENABLE_PGO` | OFF | Profile-Guided Optimization |
 | `MP3PACKER_STATIC_RUNTIME` | OFF | Статическая линковка libstdc++ |
 | `MP3PACKER_WARNINGS_AS_ERRORS` | OFF | `-Werror` |
-| `STDCXXEXP_LIBRARY` | auto | Путь к `libstdc++exp.a` (GCC 14+, для `std::print`). Обычно находится через `find_library`; задаётся вручную, если auto-detect не справился. См. [Troubleshooting](#libstdcxxexp-и-stdprint) |
+| `STDCXXEXP_LIBRARY` | auto | Путь к `libstdc++exp.a` (GCC 14+, для `std::print`). Обычно находится через `find_library`; задаётся вручную, если auto-detect не справился. См. [Troubleshooting](#libstdcexp-и-stdprint) |
 
 ### Примеры сборки
 
@@ -504,12 +506,10 @@ cmake -S . -B build-perf \
 cmake --build build-perf --parallel $(nproc)
 ```
 
-**Debug с санитайзерами:**
-
+**Отладочная сборка:**
 ```bash
 cmake -S . -B build-dbg \
-      -DCMAKE_BUILD_TYPE=Debug \
-      -DMP3PACKER_ENABLE_SANITIZERS=ON
+  -DCMAKE_BUILD_TYPE=Debug
 cmake --build build-dbg --parallel $(nproc)
 ctest --test-dir build-dbg --output-on-failure -j8
 ```
@@ -529,6 +529,18 @@ cmake -S . -B build-pgo -DCMAKE_BUILD_TYPE=Release -DMP3PACKER_ENABLE_PGO=ON
 cmake --build build-pgo --parallel
 ```
 
+**MSYS2 CLANG64 (Clang + libc++, ASan / trace):**
+
+```bash
+./build_clang64.sh                 # Release        -> build-clang64
+./build_clang64.sh --trace         # trace          -> build-clang64-trace
+./build_clang64.sh --asan          # ASan           -> build-clang64-asan
+./build_clang64.sh --asan-trace    # ASan + trace   -> build-clang64-asan-trace
+```
+
+> CI покрывает UCRT64 (GCC); CLANG64-сборка проверяется локально.
+> ASan на CLANG64 берётся из пакетного `compiler-rt` (динамический runtime).
+
 **Упаковка (DEB / RPM / TGZ):**
 
 ```bash
@@ -537,7 +549,7 @@ cd build && cpack -G "TGZ;DEB;RPM"
 
 ---
 
-## Troubleshooting
+## 🛠 Troubleshooting
 
 ### libstdc++exp и `std::print`
 
@@ -600,10 +612,6 @@ cmake -S . -B build-ucrt64 -G Ninja \
 
 ---
 
-### CMake Warning (unused-cli)
-
-**Status:** resolved — `build_ucrt64.sh` no longer passes
-`-DCMAKE_C_COMPILER` / `-DCMAKE_C_FLAGS_RELEASE`.
 
 ### Прочистка CMake-кэша
 
@@ -633,9 +641,15 @@ cmake -S . -B build-ucrt64 -USTDCXXEXP_LIBRARY
 
 ---
 
-## Тестирование
+## 🧪 Тестирование
 
 ### Unit-тесты
+
+> **Статус покрытия:** каталоги `tests/unit`, `tests/cli`, `tests/golden`
+> в текущем дереве пусты — соответствующие таргеты не создаются.
+> Активный регрессионный слой: встроенная батарея `--self-test`
+> (16 инвариантов + синтетический корпус + PCM через minimp3 + fuzz-lite),
+> fuzz-таргеты и `scripts/test_*.sh`. CI запускает `--self-test --depth full`.
 
 > **Примечание:** все тестовые файлы из `tests/unit`, `tests/cli`,
 > `tests/golden` подхватываются автоматически через
@@ -680,7 +694,7 @@ Golden-тесты выполняют **структурную** (покадро�
 верификацию: `Mp3Optimizer::verify_round_trip` пере-парсит выход
 и сравнивает декодированное представление кадров с входом.
 
-PCM-level проверка реализована в `tests/golden/test_pcm_roundtrip.cpp`
+PCM-level проверка реализована в `--self-test` (этап PCM)
 через обёртку `core/decoder.hpp` (`decode_mp3_to_pcm16`). Без minimp3
 тест само-пропускается. Включить авто-загрузку:
 `-DMP3PACKER_FETCH_MINIMP3=ON`.
@@ -693,12 +707,12 @@ PCM-level проверка реализована в `tests/golden/test_pcm_roun
 | :--- | :--- | :--- |
 | Что | Статические таблицы кодов Хаффмана (ISO 11172-3 Table B.7) | Полный MP3→PCM декодер |
 | Роль | **Данные** для нашего Huffman-кодека | Декодирует всю цепочку до PCM-сэмплов |
-| Кто использует | `parse.cpp`, `frame_packer.cpp`, `huffman.cpp` | `core/decoder.cpp` → `tests/golden/test_pcm_roundtrip.cpp` |
+| Кто использует | `parse.cpp`, `frame_packer.cpp`, `huffman.cpp` | `core/decoder.cpp` → `--self-test` (этап PCM) |
 | Назначение | Переупаковка кадров бит-в-бит | PCM-level verification: `PCM(in) == PCM(out)` |
 
 `huffman_tables.cpp` **не выдаёт PCM** — это лишь коды для Huffman-энкодера
 и lookup-таблицы для декодера. Проверка «звук на выходе идентичен входу»
-реализована в `tests/golden/test_pcm_roundtrip.cpp` через `minimp3`; golden-тесты
+реализована в `--self-test` (этап PCM) через `minimp3`; golden-тесты
 используют **структурную** верификацию (сравнение декодированных
 Huffman-коэффициентов, side-info и scalefactors между входом и выходом),
 что тоже гарантирует lossless-корректность, но на уровне промежуточного
@@ -725,7 +739,7 @@ cmake --build build-bench --parallel
 - **`scripts/test_regression.sh`** — кросс-декодерная PCM-верификация (ffmpeg, lame, mpg123 одновременно), проверка через `mp3val` и идемпотентность повторной упаковки.
 - **`scripts/test_random.sh`** — рандомизированный корпус с воспроизводимым `SEED` и настраиваемым `N_CASES`.
 
-Регистрируются как `ctest`-тесты с метками `integration;matrix|regression|random`
+Регистрируются как `ctest`-тесты с метками `integration;test_matrix|test_regression|test_random`
 (только на UNIX + `MP3PACKER_BUILD_CLI=ON`).
 
 ### Внутренний декодер (minimp3)
@@ -743,7 +757,7 @@ cmake --build build-bench --parallel
 
 ---
 
-## Производительность
+## 📊 Производительность
 
 > **Ориентировочные оценки.** Числа ниже иллюстративные; воспроизводите замеры на своём корпусе и железе (`bench/`, `--estimate`).
 
@@ -761,7 +775,7 @@ cmake --build build-bench --parallel
 | AVX-512 (single) | ~90 нс | 10× |
 | **AVX-512 (batch, 8)** | **~180 нс** | **40×** |
 
-### End-to-end (10 МБ MP3, brute-force 32 таблицы)
+### End-to-end (10 МБ MP3, brute-force 30 таблиц)
 
 | Стадия | Время | Доля |
 | :--- | ---: | ---: |
@@ -785,7 +799,7 @@ cmake --build build-bench --parallel
 
 ---
 
-## Модель памяти и семантика размещения
+## 🧠 Модель памяти и семантика размещения
 
 | Аспект | Поведение |
 | :--- | :--- |
@@ -809,7 +823,7 @@ cmake --build build-bench --parallel
 
 ---
 
-## Обработка ошибок и диагностика
+## ⚠️ Обработка ошибок и диагностика
 
 | Ситуация | Поведение |
 | :--- | :--- |
@@ -832,7 +846,7 @@ cmake --build build-bench --parallel
 
 ---
 
-## Полнота верификации и размещения (stage 4)
+## ✅ Полнота верификации и размещения (stage 4)
 
 | Аспект | Поведение |
 | :--- | :--- |
@@ -853,7 +867,25 @@ cmake --build build-bench --parallel
 
 ---
 
-## Ограничения
+### AddressSanitizer из исходников LLVM
+
+Старая встроенная сборка с санитайзерами удалена.
+ASan теперь собирается из исходников `llvm-project` через `cmake/BuildAsan.cmake`:
+
+```bash
+cmake -S . -B build-asan -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_CXX_COMPILER=clang++ \
+  -DMP3PACKER_ENABLE_ASAN=ON \
+  -DMP3PACKER_ASAN_LLVM_TAG=llvmorg-21.1.0
+cmake --build build-asan --parallel
+```
+
+По умолчанию используется `main` — последние исходники LLVM.
+Для воспроизводимости закрепите тег, например `llvmorg-21.1.0`.
+Требования: Clang 18+, Linux/macOS, сеть. UCRT64 не поддерживается.
+
+## 🚧 Ограничения
 
 ### Что **не** поддерживается
 
@@ -917,7 +949,7 @@ cmake --build build-bench --parallel
 
 ---
 
-## API для разработчиков
+## 🧩 API для разработчиков
 
 ### Базовое использование
 
@@ -1019,7 +1051,7 @@ if (result.has_value()) {
 
 ---
 
-## Лицензия
+## 📄 Лицензия
 
 Проект распространяется под лицензией **MIT**. См. [`LICENSE`](LICENSE).
 
@@ -1028,7 +1060,7 @@ if (result.has_value()) {
 
 ---
 
-## Благодарности
+## 🙏 Благодарности
 
 - **Reed Wilson** — автор оригинального `mp3packer` на OCaml.
 - **Ryan Geiss** — reference для XING / LAME tag format.
@@ -1043,7 +1075,7 @@ if (result.has_value()) {
 
 ---
 
-## API extensions
+## 🔌 API extensions
 Публичная поверхность шире внутреннего конвейера. Всё, что не вызывается
 in-tree, помечено макросом `MP3PACKER_API_EXTENSION`.
 
@@ -1074,11 +1106,12 @@ in-tree, помечено макросом `MP3PACKER_API_EXTENSION`.
 - `pack_stream`, `pack(Prepared&&)`, `write_xing_header_for_stream`.
 - `recompress_frame_huffman`, `solve_reservoir_range/into`
   (последние два используются тестами, но не конвейером).
-- `checked_add_u32` / `checked_mul_u32` / `align_down` / `sign_extend`.
+- `sign_extend`, `is_aligned(ptr)`, `read/write_be64*` — справочные утилиты.
+- `MP3PACKER_FORCE_INLINE` / `NOINLINE` / `RESTRICT` / `ASSUME_ALIGNED`.
 - `kSfbShort`, `sfb_long_44k()`, `kSfbLong` — справочные таблицы B.8.
 
 ---
-## Полезные ссылки
+## 🔗 Полезные ссылки
 
 - [ISO/IEC 11172-3:1993](https://www.iso.org/standard/22412.html) — MPEG-1 Audio
 - [ISO/IEC 13818-3:1998](https://www.iso.org/standard/26798.html) — MPEG-2 Audio
@@ -1086,6 +1119,1137 @@ in-tree, помечено макросом `MP3PACKER_API_EXTENSION`.
 - [LAME Technical FAQ](https://lame.sourceforge.io/tech-FAQ.txt)
 - [XING header spec](http://www.mp3-tech.org/programmer/sources/vbrheadersws.txt)
 - [Original mp3packer](https://github.com/reedacartwright/mp3packer)
+
+---
+
+## 🇬🇧 English version
+
+[🇷🇺 Русский](#-русская-версия) · [🇬🇧 English](#-english-version)
+
+## 📑 Table of contents
+
+- [What is it?](#-what-is-it)
+- [Features](#-features)
+- [Speed and results](#-speed-and-results)
+- [Installation](#-installation)
+  - [From source](#from-source)
+  - [Prebuilt binaries](#prebuilt-binaries)
+- [Usage](#-usage)
+  - [Basic commands](#basic-commands)
+  - [Bitrate control](#bitrate-control)
+  - [Batch processing](#batch-processing)
+  - [Examples](#examples)
+- [Architecture](#-architecture)
+  - [Pipeline](#pipeline)
+  - [Modules](#modules)
+  - [SIMD dispatch](#simd-dispatch)
+- [Building](#-building)
+  - [Requirements](#requirements)
+  - [CMake options](#cmake-options)
+  - [Build examples](#build-examples)
+- [Troubleshooting](#en-troubleshooting)
+  - [libstdc++exp and `std::print`](#libstdcexp-and-stdprint)
+    - [Clearing the CMake cache](#clearing-the-cmake-cache)
+- [Testing](#-testing)
+- [Performance](#-performance)
+- [Limitations](#-limitations)
+- [Developer API](#-developer-api)
+- [License](#-license)
+- [Acknowledgements](#-acknowledgements)
+
+---
+
+## 💡 What is it?
+
+**mp3packercpp** is a modern C++23 port of the original
+[mp3packer](https://github.com/reedacartwright/mp3packer) (written in OCaml).
+The tool performs **lossless optimization** of MP3 files: it does **not
+re-encode** the audio, but repacks the existing data inside MPEG-1/2 Layer III
+frames, achieving a smaller file size with no degradation in sound quality.
+
+What the optimizer does:
+
+1. **Aggressive Huffman recompression** — for every `big_values` block
+   it tries all 30 valid Huffman tables (4 and 14 do not exist) to encode
+   the coefficients as compactly as possible.
+2. **Bit reservoir recalculation** — the algorithm finds the optimal
+   distribution of `main_data_begin` across frames, eliminating "empty"
+   padding bytes.
+3. **VBR ↔ CBR conversion** — lossless conversion of variable bitrate
+   to constant and back.
+4. **Minimum bitrate control** — the `-b` flag raises the lower
+   bitrate bound (for compatibility with older players).
+5. **Data placement control** — the `-r` / `-R` flags tune how
+   aggressively the bit reservoir is used.
+
+The savings come from Huffman recompression plus **frame-by-frame bitrate
+lowering** down to the smallest slot that fits the payload (with reservoir
+feasibility checks and rollback when the plan is invalid). Huffman
+recompression by itself does not reduce the size. Lowering can be disabled
+with the `--no-shrink` flag. The amount of savings depends on the source;
+measure it on your own corpus (`--estimate`, `--dry-run`). The output file
+decodes **bit-for-bit** to the same PCM as the input; the original LAME tag
+(gapless, ReplayGain, encoder identifier) is preserved.
+
+---
+
+## ✨ Features
+
+### Functionality
+
+| Feature | Flag / API | Status |
+| :--- | :--- | :---: |
+| Lossless optimization | `--optimize` (default) | ✅ |
+| Aggressive Huffman recompression | `cfg.huffman.brute_force` | ✅ |
+| VBR → CBR conversion | `--cbr <kbps>` | ✅ |
+| CBR → VBR conversion | `--vbr` | ✅ |
+| Recompression only | `--recompress` | ✅ |
+| Analyze without writing | `--analyze` | ✅ |
+| Savings estimate | `--estimate` | ✅ |
+| Minimum bitrate | `-b <kbps>` | ✅ |
+| Placement: forward/backward | `-R` / `-r` | ✅ |
+| Batch directory processing | `<dir>` argument | ✅ |
+| Multithreading | `--jobs N` | ✅ |
+| Per-granule verification | `verify_granule_recompression` | ✅ |
+| Three `table_select` regions | `recompress_big_values_regions` | ✅ |
+| XING / Info headers | automatic | ✅ |
+| LAME tag | automatic | ✅ |
+| VBRI | read and written | ✅ |
+| ID3v2 / ID3v1 | preserved verbatim | ✅ |
+| Unicode paths | `unicode_path.hpp` | ✅ |
+| Ctrl+C cancellation | `SIGINT` handler | ✅ |
+
+### Platforms
+
+| Platform | Architecture | SIMD |
+| :--- | :--- | :--- |
+| Linux | x86_64 | SSE4.1 / AVX2 / AVX-512 |
+| macOS | x86_64 | SSE4.1 / AVX2 / AVX-512 |
+| macOS | arm64 | Scalar (Rosetta does not expose AVX-512) |
+| Windows (GCC/MinGW, Clang) | x86_64 | SSE4.1 / AVX2 / AVX-512 |
+| Windows (MSVC) | x86_64 | Scalar (no target attributes; kernels excluded) |
+| Any | ARM64, RISC-V | Scalar (portable) |
+
+---
+
+## ⚡ Speed and results
+
+> **Approximate figures.** The numbers below are illustrative; reproduce the
+> measurements on your own corpus and hardware (`bench/`, `--estimate`).
+
+### Size savings
+
+| File type | Typical savings | Notes |
+| :--- | ---: | :--- |
+| CBR 128 kbps | **5–15%** | Contains "empty" frames |
+| CBR 320 kbps | **10–25%** | Plenty of padding space |
+| VBR (LAME) | **0–3%** | Already optimized |
+| ABR (LAME --abr) | **2–5%** | ABR is detected by the dominant
+  bitrate (≥ 90% of frames); see `BitrateMode::ABR` |
+| VBR (older codecs) | **5–10%** | Inefficient tables |
+| Quiet passages | **20–40%** | Many zero coefficients |
+
+### Throughput
+
+| SIMD | 10 MB file | Throughput |
+| :--- | ---: | ---: |
+| Scalar | ~40 ms | ~250 MB/s |
+| SSE4.1 | ~20 ms | ~500 MB/s |
+| AVX2 | ~15 ms | ~660 MB/s |
+| **AVX-512** | **~10 ms** | **~1 GB/s** |
+
+On an 8-core CPU with an NVMe drive, batch-processing throughput
+is around **1.5 GiB/s** (see the "Batch processing" table).
+
+---
+
+## 📥 Installation
+
+### From source
+
+Requires a C++23 compiler (GCC 14+, Clang 18+, MSVC 19.36+).
+
+```bash
+git clone https://github.com/buba5473/mp3packercpp.git
+cd mp3packercpp
+
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel $(nproc)
+
+sudo cmake --install build
+```
+
+### Prebuilt binaries
+
+Take a look at the releases
+
+---
+
+## 🖥 Usage
+
+### Basic commands
+
+```
+mp3packer [options] input.mp3 [-o output.mp3]
+mp3packer [options] /music/library/ [-o /optimized/]
+```
+
+| Mode | Description |
+| :--- | :--- |
+| `--optimize` | Optimization with the input bitrate layout preserved (default) |
+| `--cbr <kbps>` | Convert to CBR at the specified bitrate |
+| `--abr <kbps>` | Convert to ABR with the specified average bitrate |
+| `--vbr` | Convert to VBR (minimum size) |
+| `--recompress` | Huffman recompression only: the input bitrate layout is preserved; reservoir placement is recomputed by the `-r`/`-R` policy |
+| `--analyze` | Analyze without writing |
+| `--estimate` | Estimate savings without writing |
+
+### Bitrate control
+
+| Flag | Description |
+| :--- | :--- |
+| `--no-shrink` | Disable frame-by-frame bitrate lowering |
+| `--shrink` | Enable lowering (default) |
+| `-b, --min-bitrate N` | Raise the minimum bitrate to N kbps |
+| `-r` | Push-backward: flush the reservoir on every frame (byte-aligned, streaming-friendly) |
+| `-R` | Push-forward: maximizing reservoir placement. The byte layout matches the default; the flag unlocks `--fill-reservoir` |
+| `--max-frames N` | Limit the number of processed frames per file (0 = no limit) |
+| `--dry-run` | Modifier: run the selected mode without writing the result (on its own — same as `--estimate`) |
+
+> `--dry-run` with a directory and `--optimize` runs the **full** pipeline on
+> every file (`DirProcessorConfig::dry_run`), but writes and deletes nothing.
+> A standalone `--dry-run` is still equivalent to `--estimate` (a quick
+> Huffman estimate).
+
+The `-r` and `-R` flags are mutually exclusive.
+
+### Batch processing
+
+| Option | Description |
+| :--- | :--- |
+| `--recursive` / `--no-recursive` | Recurse into subdirectories (default: yes) |
+| `--follow-symlinks` | Follow symlinks |
+| `--include-hidden` | Process hidden files |
+| `--jobs N` | Number of worker threads |
+| `--skip-existing` | Skip files whose output already exists |
+| `--force, -f` | Overwrite existing output |
+| `--delete-input` | Delete the input after successful processing |
+| `--tolerate-bad-frames`, `--skip-bad-frames` | Tolerate damaged frames: the 2-channel mode switch is applied automatically, all other damaged frames are skipped |
+| `--debug-parse` | Verbose parser log to stderr (also via the `MP3PACKER_DEBUG_PARSE=1` env variable) |
+
+### Examples
+
+#### Optimizing a single file
+
+```bash
+$ mp3packer music.mp3
+Optimizing music.mp3 (2278496 bytes)...
+[100%] 2297/2297 frames  ratio 0.943  0.42s elapsed
+
+─── Input ───────────────────────────────────────────────
+  Size              : 2278496 bytes
+  Frames            : 2297
+  Mode              : CBR
+  Avg bitrate       : 128 kbps
+
+─── Output ──────────────────────────────────────────────
+  Size              : 2148928 bytes
+  Mode              : CBR
+
+─── Savings ─────────────────────────────────────────────
+  Bytes saved       : +129568 (5.69%)
+  Compression ratio : 0.943
+
+Wrote music.optimized.mp3 (2148928 bytes)
+```
+
+#### Converting VBR to CBR
+
+```bash
+$ mp3packer --cbr 128 vbr_music.mp3 -o cbr_music.mp3
+```
+
+#### Batch-processing a library in 8 threads
+
+```bash
+$ mp3packer /music/library/ -o /optimized/ --jobs 8
+Enumerating /music/library/...
+
+[ 45%] 555/1234 files  saved +5.6 MiB  3.2s
+...
+
+─── Batch summary ───────────────────────────────────────
+  Files processed   : 1234
+  Succeeded         : 1230
+  Failed            : 4
+  Total input       : 5.60 GiB
+  Total output      : 5.10 GiB
+  Bytes saved       : +512.4 MiB (8.94%)
+  Wall time         : 3m42s
+  Throughput        : 5.56 files/s, 1.51 GiB/s
+```
+
+#### Quick savings estimate
+
+```bash
+$ mp3packer --estimate big_file.mp3
+Estimated savings: 3456789 bytes (12.34%)
+  Input:  28027904 bytes
+  Output: 24571115 bytes (estimated)
+```
+
+#### Minimum bitrate of 192 kbps
+
+```bash
+$ mp3packer -b 192 -r vbr_file.mp3
+```
+
+#### Resuming interrupted processing
+
+```bash
+$ mp3packer /music/library/ -o /optimized/ --skip-existing
+Skipped 850 (output exists).
+Processing 384 files...
+```
+
+#### Dry-run on a directory
+
+```bash
+$ mp3packer /music/library/ --dry-run
+Estimating savings for 1234 files...
+─── Estimate summary ────────────────────────────────
+  Files OK          : 1234
+  Files failed      : 0
+  Total input       : 5.60 GiB
+  Estimated savings : +512.4 MiB
+  Percent saved     : 8.94%
+```
+
+#### SIMD diagnostics
+
+```bash
+$ mp3packer --version -v
+mp3packercpp 2.0.0
+License: MIT
+Homepage: https://github.com/buba5473/mp3packercpp
+
+Platform: Linux
+SIMD ISA: avx-512
+CPU features: avx-512 (512-bit SIMD)
+```
+
+---
+
+## 🏗 Architecture
+
+### Pipeline
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│  Input bytes (MP3 file)                                         │
+└─────────────────────────────────────────────────────────────────┘
+                            │
+                            ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  Mp3Parser                                                      │
+│    ├── ID3v2 skip                                               │
+│    ├── Frame sync scan                                          │
+│    ├── Side info parsing                                        │
+│    └── Huffman decode → DecodedFrame[]                          │
+└─────────────────────────────────────────────────────────────────┘
+                            │
+                            ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  HuffmanRecompressor                                            │
+│    └── Brute force over 30 tables for each big_values region    │
+│        (accelerated via AVX-512 / AVX2 / SSE4.1)                │
+└─────────────────────────────────────────────────────────────────┘
+                            │
+                            ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  OutputMode (Preserve / ForceCbr / ForceVbr / RecompressOnly)   │
+│    ├── VbrToCbrConverter                                        │
+│    └── CbrToVbrConverter                                        │
+└─────────────────────────────────────────────────────────────────┘
+                            │
+                            ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  BitrateController (-b, -r, -R)                                 │
+│    ├── Bitrate floor (frame-level raise)                        │
+│    └── Placement policy (reservoir hint)                        │
+└─────────────────────────────────────────────────────────────────┘
+                            │
+                            ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  BitReservoirSolver                                             │
+│    └── main_data_begin[] for each frame                         │
+│        (SIMD prefix sums + O(n) forward pass)                   │
+└─────────────────────────────────────────────────────────────────┘
+                            │
+                            ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  FramePacker                                                    │
+│    ├── Header serialization                                     │
+│    ├── Side info serialization                                  │
+│    ├── Main data (scalefactors verbatim + Huffman)              │
+│    └── CRC (optional)                                           │
+└─────────────────────────────────────────────────────────────────┘
+                            │
+                            ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  Output assembly                                                │
+│    ├── ID3v2 (verbatim from input)                              │
+│    ├── XING / LAME header (VBR output)                          │
+│    ├── Frames                                                   │
+│    └── ID3v1 (verbatim from input)                              │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Modules
+
+```
+src/
+├── core/                         Project core
+│   ├── types.hpp                 Common types (u8..i64, ByteView, Result)
+│   ├── parse.hpp/.cpp            MP3 stream parser
+│   ├── huffman.hpp/.cpp          Huffman recompression
+│   ├── huffman_tables.cpp        ISO/IEC 11172-3 B.7 tables + count1
+│   ├── bit_reservoir.hpp/.cpp    Bit reservoir solver
+│   ├── frame_packer.hpp/.cpp     Frame assembly
+│   ├── vbr_cbr.hpp/.cpp          VBR ↔ CBR conversion
+│   ├── bitrate_ctrl.hpp/.cpp     -b, -r, -R
+│   ├── lame_header.hpp/.cpp      XING / LAME / VBRI
+│   └── optimizer.hpp/.cpp        Pipeline orchestrator
+
+├── simd/                         SIMD kernels
+│   ├── dispatch.hpp/.cpp         CPUID detect + runtime dispatch
+│   ├── huffman_sse41.hpp/.cpp    SSE4.1 fallback (Penryn..Ivy)
+│   ├── huffman_avx2.hpp/.cpp     AVX2 fallback (Haswell..Coffee)
+│   └── huffman_avx512.hpp/.cpp   AVX-512 (Skylake-X..Zen 4+)
+
+├── platform/                     Platform support
+│   └── unicode_path.hpp/.cpp     Unicode-safe path handling
+
+└── cli/                          CLI interface
+    ├── main.cpp                  Entry point + argv parsing
+    └── dir_processor.hpp/.cpp    Batch directory processing
+```
+
+### SIMD dispatch
+
+Each SIMD module exposes the **same API** for cost estimation of the
+Huffman tables. The implementation is selected **at runtime** via
+CPUID detection:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  simd::detect_isa()   (cached, ~1 lookup)                    │
+└──────────────────────────────────────────────────────────────┘
+        │
+        ├── Isa::Avx512  →  simd::dispatch::compute_region_cost
+        │                     (~10× vs scalar)
+        │
+        ├── Isa::Avx2    →  simd::dispatch_avx2::compute_region_cost
+        │                     (~5× vs scalar)
+        │
+        ├── Isa::Sse41   →  simd::dispatch_sse41::compute_region_cost
+        │                     (~2.6× vs scalar)
+        │
+        └── Isa::Scalar  →  core::compute_region_cost_scalar
+                              (~1× baseline)
+```
+
+**Key detail:** the CPUID check verifies **both** the CPU
+**and** the OS XSAVE state (XCR0). This protects against SIGILL on older
+Windows kernels and VMs, where CPUID reports AVX/AVX-512 support but the
+operating system does not preserve ZMM/YMM registers across context
+switches.
+
+See [`src/simd/dispatch.cpp`](src/simd/dispatch.cpp) for details.
+
+---
+
+## 🔧 Building
+
+### Requirements
+
+| Component | Minimum |
+| :--- | :--- |
+| CMake | 3.28 |
+| C++ | C++23 (**GCC 14+**, Clang 18+, MSVC 19.36+) |
+| libstdc++exp | Part of GCC 14+; needed for `std::print`. See [Troubleshooting](#en-troubleshooting) |
+| Optional | minimp3 (for golden tests), GoogleTest, Google Benchmark |
+
+> **GCC 14+** is the minimum supported version; GCC 13 does not compile
+> (`static_assert(__cplusplus >= 202302L)`).
+
+### CMake options
+
+| Option | Default | Description |
+| :--- | :---: | :--- |
+| `MP3PACKER_BUILD_TESTS` | ON | Build tests (glob discovery) |
+| `MP3PACKER_BUILD_BENCHMARKS` | OFF | Build benchmarks (glob) |
+| `MP3PACKER_BUILD_CLI` | ON | Build the CLI |
+| `MP3PACKER_ENABLE_LTO` | ON | Link-time optimization |
+| `MP3PACKER_ENABLE_NATIVE` | OFF | `-march=native` (not for distribution) |
+| `MP3PACKER_BASELINE_MARCH` | x86-64-v2 | Baseline `-march` for the whole binary (v2 = Nehalem+/Bulldozer+) |
+| `MP3PACKER_INSTALL_HEADERS` | ON | Install public headers |
+| `MP3PACKER_FETCH_MINIMP3` | ON | Auto-download minimp3 for PCM tests |
+| `MP3PACKER_MINIMP3_DIR` | third_party/minimp3 | Path to the minimp3 headers |
+| `MP3PACKER_ENABLE_SSE41` | ON | SSE4.1 kernels |
+| `MP3PACKER_ENABLE_AVX2` | ON | AVX2 kernels |
+| `MP3PACKER_ENABLE_AVX512` | ON | AVX-512 kernels |
+| `MP3PACKER_ENABLE_ASAN` | OFF | ASan runtime built from LLVM sources (Clang, Linux/macOS) |
+| `MP3PACKER_ENABLE_PGO` | OFF | Profile-Guided Optimization |
+| `MP3PACKER_STATIC_RUNTIME` | OFF | Static linking of libstdc++ |
+| `MP3PACKER_WARNINGS_AS_ERRORS` | OFF | `-Werror` |
+| `STDCXXEXP_LIBRARY` | auto | Path to `libstdc++exp.a` (GCC 14+, for `std::print`). Usually found via `find_library`; set it manually if auto-detection fails. See [Troubleshooting](#en-troubleshooting) |
+
+### Build examples
+
+**Minimal Release build:**
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel $(nproc)
+```
+
+**Maximum performance:**
+
+```bash
+cmake -S . -B build-perf \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DMP3PACKER_ENABLE_NATIVE=ON \
+      -DMP3PACKER_BUILD_TESTS=OFF
+cmake --build build-perf --parallel $(nproc)
+```
+
+**Debug build:**
+```bash
+cmake -S . -B build-dbg \
+  -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-dbg --parallel $(nproc)
+ctest --test-dir build-dbg --output-on-failure -j8
+```
+
+**PGO (two-stage build):**
+
+```bash
+# Stage 1: generate the profile
+cmake -S . -B build-pgo -DCMAKE_BUILD_TYPE=Release -DMP3PACKER_ENABLE_PGO=ON
+cmake --build build-pgo --parallel
+./build-pgo/bin/mp3packer_tests        # warm-up
+./build-pgo/bin/mp3packer corpus/*.mp3 # realistic load
+
+# Stage 2: use the profile
+rm -rf build-pgo/CMakeCache.txt build-pgo/CMakeFiles
+cmake -S . -B build-pgo -DCMAKE_BUILD_TYPE=Release -DMP3PACKER_ENABLE_PGO=ON
+cmake --build build-pgo --parallel
+```
+
+**MSYS2 CLANG64 (Clang + libc++, ASan / trace):**
+
+```bash
+./build_clang64.sh                 # Release        -> build-clang64
+./build_clang64.sh --trace         # trace          -> build-clang64-trace
+./build_clang64.sh --asan          # ASan           -> build-clang64-asan
+./build_clang64.sh --asan-trace    # ASan + trace   -> build-clang64-asan-trace
+```
+
+> CI covers UCRT64 (GCC); the CLANG64 build is verified locally.
+> ASan on CLANG64 comes from the packaged `compiler-rt` (dynamic runtime).
+
+**Packaging (DEB / RPM / TGZ):**
+
+```bash
+cd build && cpack -G "TGZ;DEB;RPM"
+```
+
+---
+
+## 🛠 Troubleshooting
+
+<a id="en-troubleshooting"></a>
+
+### libstdc++exp and `std::print`
+
+**Symptom.** Linking `mp3packer` fails:
+
+```
+undefined reference to `std::__open_terminal(_iobuf*)`
+undefined reference to `std::__write_to_terminal(void*, std::span<char, ...>)`
+```
+
+**Cause.** Starting with **GCC 14**, the `std::print` implementation for
+terminal output has been moved into a separate experimental
+library, **`libstdc++exp.a`**. The `<print>` header declares
+the symbols, but their definitions live **not** in `libstdc++.a` but in
+`libstdc++exp`. Without explicit linking, the linker only sees
+the declarations.
+
+**Solution.** `CMakeLists.txt` automatically finds and links
+`libstdc++exp` when the compiler is GCC 14+:
+
+```cmake
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+   AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "14")
+    find_library(STDCXXEXP_LIBRARY NAMES stdc++exp)
+    target_link_libraries(mp3packer PRIVATE ${STDCXXEXP_LIBRARY})
+endif()
+```
+
+If the library is not found, **the CMake configuration fails with an explicit
+hint** instead of a cryptic linker error:
+
+```
+libstdc++exp not found — required by std::print with GCC 16.2.0.
+On MSYS2 UCRT64: pacman -S --force mingw-w64-ucrt-x86_64-gcc
+On Debian/Ubuntu: apt install g++-16
+```
+
+**Manual path** (if `find_library` fails, for example due to a non-standard
+toolchain):
+
+```bash
+cmake -S . -B build-ucrt64 -G Ninja \
+    -DSTDCXXEXP_LIBRARY=/ucrt64/lib/gcc/x86_64-w64-mingw32/16.2.0/libstdc++exp.a
+```
+
+**Typical paths by platform:**
+
+| Platform | Where to look |
+| :--- | :--- |
+| MSYS2 UCRT64 | `C:/msys64/ucrt64/lib/gcc/x86_64-w64-mingw32/<ver>/libstdc++exp.a` |
+| Debian / Ubuntu | `/usr/lib/gcc/x86_64-linux-gnu/<ver>/libstdc++exp.a` |
+| Fedora / RHEL | `/usr/lib/gcc/x86_64-redhat-linux/<ver>/libstdc++exp.a` |
+| macOS (Homebrew GCC) | `$(brew --prefix gcc)/lib/gcc/<ver>/libstdc++exp.a` |
+
+**Alternatives:**
+
+- **Clang 18+ / MSVC 19.36+** — `std::print` is implemented differently, `libstdc++exp` is not needed.
+- **GCC 13** — not supported: `static_assert(__cplusplus >= 202302L)` rejects its `202100L`; `std::print` also lacks terminal support.
+- **Library only** — `-DMP3PACKER_BUILD_CLI=OFF`: the `mp3packercore` core **does not** use `std::print`, so `libstdc++exp` is not required for it.
+
+---
+
+
+### Clearing the CMake cache
+
+**Symptom.** After changing `CMakeLists.txt` (for example, updating
+`find_library(STDCXXEXP_LIBRARY)`) the behavior does not change — the build
+keeps failing or, conversely, keeps using a stale path.
+
+**Cause.** The CMake cache (`build-*/CMakeCache.txt`) stores the
+results of `find_library` and other probe calls. On a repeated
+`cmake -S . -B build-*` the old values are not rechecked.
+
+**Solution.** A full reset of the build directory:
+
+```bash
+rm -rf build-ucrt64
+./build_ucrt64.sh
+```
+
+Or surgically:
+
+```bash
+cmake -S . -B build-ucrt64 -USTDCXXEXP_LIBRARY
+```
+
+The `-U<var>` flag removes the variable from the cache, forcing `find_library`
+to run again.
+
+---
+
+## 🧪 Testing
+
+### Unit tests
+
+> **Coverage status:** the `tests/unit`, `tests/cli`, `tests/golden`
+> directories are empty in the current tree — the corresponding targets are
+> not created.
+> The active regression layer: the built-in `--self-test` suite
+> (16 invariants + a synthetic corpus + PCM via minimp3 + fuzz-lite),
+> fuzz targets and `scripts/test_*.sh`. CI runs `--self-test --depth full`.
+
+> **Note:** all test files from `tests/unit`, `tests/cli`,
+> `tests/golden` are picked up automatically via
+> `file(GLOB ... CONFIGURE_DEPENDS)` — no build edits are needed when
+> adding new tests. Fuzz targets are built only under Clang
+> and skipped with a diagnostic message on other compilers.
+
+```bash
+cmake --build build --target check
+```
+
+Or via ctest:
+
+```bash
+ctest --test-dir build --output-on-failure -j8
+```
+
+Filtering by label:
+
+```bash
+ctest --test-dir build -L unit    # unit only
+ctest --test-dir build -L golden  # golden only
+```
+
+### Fuzz tests
+
+Requires Clang:
+
+```bash
+cmake -S . -B build-fuzz \
+      -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_CXX_COMPILER=clang++ \
+      -DMP3PACKER_BUILD_TESTS=ON
+cmake --build build-fuzz --target mp3packer_fuzz_repack
+
+./build-fuzz/bin/mp3packer_fuzz_repack corpus/ -max_total_time=300
+```
+
+### Golden tests (round-trip verification)
+
+Golden tests perform **structural** (per-frame) lossless
+verification: `Mp3Optimizer::verify_round_trip` re-parses the output
+and compares the decoded frame representation with the input.
+
+PCM-level verification is implemented in `--self-test` (the PCM stage)
+via the `core/decoder.hpp` wrapper (`decode_mp3_to_pcm16`). Without minimp3
+the test self-skips. Enable auto-download:
+`-DMP3PACKER_FETCH_MINIMP3=ON`.
+
+#### How is `huffman_tables.cpp` different from `minimp3`?
+
+These are **different** things and are not interchangeable:
+
+| | `src/core/huffman_tables.{cpp,h}` | `minimp3` |
+| :--- | :--- | :--- |
+| What | Static Huffman code tables (ISO 11172-3 Table B.7) | A full MP3→PCM decoder |
+| Role | **Data** for our Huffman codec | Decodes the whole chain down to PCM samples |
+| Used by | `parse.cpp`, `frame_packer.cpp`, `huffman.cpp` | `core/decoder.cpp` → `--self-test` (PCM stage) |
+| Purpose | Bit-exact frame repacking | PCM-level verification: `PCM(in) == PCM(out)` |
+
+`huffman_tables.cpp` **does not produce PCM** — it only provides codes for the
+Huffman encoder and lookup tables for the decoder. The "output audio is
+identical to the input" check is implemented in `--self-test` (the PCM stage)
+via `minimp3`; golden tests use **structural** verification (comparing decoded
+Huffman coefficients, side info and scalefactors between input and output),
+which also guarantees lossless correctness, but at the level of an
+intermediate representation rather than PCM.
+
+```bash
+ctest --test-dir build -L golden -V
+```
+
+### Benchmarks
+
+```bash
+cmake -S . -B build-bench -DMP3PACKER_BUILD_BENCHMARKS=ON \
+      -DMP3PACKER_ENABLE_NATIVE=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-bench --parallel
+./build-bench/bin/mp3packer_bench --benchmark_format=json > bench.json
+```
+
+### Integration tests (scripts)
+
+Require `lame`, `ffmpeg` and (optionally) `mpg123`/`mp3val`. If they are
+missing, the scripts skip gracefully.
+
+- **`scripts/test_matrix.sh`** — a combinatorial corpus (MPEG version × channel mode × bitrate × CRC × signal type). For each case: PCM verification via ffmpeg and a determinism check of `--serial` vs `--jobs N`. Depth: `MATRIX_DEPTH=quick|default|full`.
+- **`scripts/test_regression.sh`** — cross-decoder PCM verification (ffmpeg, lame, mpg123 simultaneously), a check via `mp3val` and idempotency of repeated packing.
+- **`scripts/test_random.sh`** — a randomized corpus with a reproducible `SEED` and a configurable `N_CASES`.
+
+They are registered as `ctest` tests with labels `integration;test_matrix|test_regression|test_random`
+(only on UNIX + `MP3PACKER_BUILD_CLI=ON`).
+
+### Built-in decoder (minimp3)
+
+`src/core/decoder.hpp` provides `decode_mp3_to_pcm16(ByteView)` —
+a thin wrapper over minimp3 used by golden tests for PCM verification.
+This is the **only place** in the project where
+`MINIMP3_IMPLEMENTATION` is defined; all tests use `decode_mp3_to_pcm16()`.
+
+- `-DMP3PACKER_FETCH_MINIMP3=ON` — auto-download of minimp3; the function
+  returns the decoded PCM.
+- Without minimp3 the function returns `DecodeError::Unsupported`,
+  the test self-skips.
+- Production code (CLI, optimizer) never calls `decode_mp3_to_pcm16()`.
+
+---
+
+## 📊 Performance
+
+> **Approximate figures.** The numbers below are illustrative; reproduce the
+> measurements on your own corpus and hardware (`bench/`, `--estimate`).
+
+### Huffman cost estimation
+
+For a `big_values` region with 200 pairs (a typical MP3 frame):
+
+| Kernel | Time | Speedup |
+| :--- | ---: | ---: |
+| Scalar | ~900 ns | 1.0× |
+| SSE4.1 (single) | ~350 ns | 2.6× |
+| SSE4.1 (batch, 2) | ~640 ns | 2.8× |
+| AVX2 (single) | ~180 ns | 5.0× |
+| AVX2 (batch, 4) | ~640 ns | 5.6× |
+| AVX-512 (single) | ~90 ns | 10× |
+| **AVX-512 (batch, 8)** | **~180 ns** | **40×** |
+
+### End-to-end (10 MB MP3, brute force over 30 tables)
+
+| Stage | Time | Share |
+| :--- | ---: | ---: |
+| Parse | ~10 ms | 25% |
+| Huffman recompress | ~20 ms | 50% |
+| Output mode | ~1 ms | 2% |
+| Bitrate control | ~0.5 ms | 1% |
+| Reservoir solve | ~0.5 ms | 1% |
+| Pack | ~5 ms | 12% |
+| **Total (AVX-512)** | **~40 ms** | **100%** |
+
+### Batch processing
+
+On an 8-core AMD Ryzen 9 7950X with an NVMe SSD:
+
+| Library | Files | Size | Time | Throughput |
+| :--- | ---: | ---: | ---: | ---: |
+| Rock | 1234 | 5.6 GiB | 3m 42s | 1.5 GiB/s |
+| Classical | 890 | 8.2 GiB | 5m 10s | 1.6 GiB/s |
+| Pop | 2345 | 12.4 GiB | 7m 45s | 1.6 GiB/s |
+
+---
+
+## 🧠 Memory model and placement semantics
+
+| Aspect | Behavior |
+| :--- | :--- |
+| Input file | Read into memory in full (`read_file_bytes`). |
+| `--chunk-frames N` | Limits frame/packing structures to O(N · frame_size), **not** the input buffer. |
+| Fallback chunking | `--verify`, `--fill-reservoir` and CBR→VBR reclassification disable chunking; a warning is printed (`OptimizeStats::chunked_fallback`). |
+| `-R` | Maximizing placement + the `--fill-reservoir` gate. The byte layout matches the default: with `maximize_carryover` the reservoir hints are neutral by construction. |
+| `-r`, `-z` | Flush the reservoir on every frame. |
+| `soft_reservoir_limit` | Honored by both the solver and the packer (`ByteReservoirPool::borrowable`). |
+| Reservoir plan | `pack_all_frames()` executes the solver's plan; the byte-level greedy is the fallback for converters/`--recompress`. The plan is invalidated on every chunk. |
+| `--estimate` | Uses the same iterative shrink as `--optimize`, including partial lowering. |
+| `--seek-toc` | Offset relative to the start of the audio; add the ID3v2 size. |
+| LAME tag | Defaults to `mp3packr`; "LAME…" only with `synthesize_lame_identity`. |
+
+### Revived library knobs
+
+`--max-candidates`, `--padding-granularity`, `-z/--minimize-reservoir`,
+`--vbr-keep-bitrate`, `--cbr max`, `-vv` → `decode_scalefactors`.
+Reservoir hints (`reservoir_hint`) are consumed by the solver and matter for
+external configurations with `maximize_carryover = false`.
+
+---
+
+## ⚠️ Error handling and diagnostics
+
+| Situation | Behavior |
+| :--- | :--- |
+| OOM in diagnostic prefix sums | Buffers are cleared, `prefix_sums_available()` → false, `ReservoirStats::prefix_sum_failures` grows. **The `solve()` result stays valid** — `verify_round_trip()` rechecks via `reservoir_step()` and does not read these buffers. |
+| Window > `kMaxWindowFrames` | Prefix sums are skipped (not an error), the availability flag is cleared. |
+| Granule decoding error | `ArenaFrameGuard` rolls back the **entire frame** using a snapshot of the three arena sizes; no "garbage tails" from discarded frames remain. |
+| Damaged header with a different channel mode | The frame is skipped, **the reference mode does not change** — there is no cascade skipping of every second valid frame. |
+| Threads in prefix sums | Worker bodies do not allocate and write into disjoint ranges; `thread::join()` provides happens-before between the phases. `hardware_concurrency()` is only called on the threaded path. |
+| Shrink did not converge | Binary search keeps the **largest feasible prefix** of the lowered layout; a full rollback happens only if the original layout is infeasible too. |
+
+### Rejected optimizations (with rationale)
+
+| Proposal | Why it was not applied |
+| :--- | :--- |
+| `vpermb` / `vpermi2b` instead of `vpgatherdd` | Requires AVX512-**VBMI**, which the project deliberately does not require for the sake of Skylake-X / Cascade Lake. After batch pre-filtering via `candidate_tables_for()` most of the gain disappears. |
+| Dense `uint16 cost_base` | Breaks the `HuffmanTable` ABI and requires table regeneration. Design: a `span<const u16>` of 257 entries (the last one is a sentinel against OOB gather with scale=2), gathering 32-bit words + masking the low 16 bits. |
+| Two-level table for long codes | The path is rare (escape symbols of tables 13/15). Design: a compile-time index `(code,len,x,y)` sorted by code, binary search instead of a linear scan of 256 iterations; requires a new field in the public structure. |
+| `fmt` as a fallback for `std::print` | Would duplicate the entire formatting layer; C++23 is a deliberate requirement (see Troubleshooting). |
+| Returning `std::expected` from `compute_prefix_sums` | Would break the public `void … noexcept` signature and all callers; replaced with an observable flag + a counter. |
+
+---
+
+## ✅ Verification and placement coverage (stage 4)
+
+| Aspect | Behavior |
+| :--- | :--- |
+| `--verify` | Reaches **all** layers: structural re-parse, per-granule `verify_granule_recompression`, the reservoir plan in the converters, `bitrate_ctrl.verify_application`. |
+| `-r` / `-R` | Forwarded into `vbr_to_cbr.placement` and `cbr_to_vbr.placement`, so they also apply with `--cbr` / `--abr` / `--vbr`. |
+| `--cbr-margin N` | Margin for auto-selecting the CBR target; explicit `--cbr N` does not use it. |
+| `--encoder-name` / `--lame-identity` | Control over the identifier in the LAME tag. |
+| `-vv` | A "Configuration" block: placement, padding, VBR header, SIMD ISA; `--version -v` prints the language. |
+| VBRI preserve | `--preserve-vbri-body` works in chunked mode too. |
+
+### Unified implementations (duplicates removed)
+
+`detail::place_vbr_slot` (XING/VBRI emission for both paths), `detail::zero_fill_range` (5 places), `mpeg_tables::frame_overhead_bytes` (frame geometry), `detail::reserve_workers` / `join_all`, `invalid_component_cp` (sanitize + validate), `try_read_id3v2` (the single ID3 decode), `display_path` / `display_basename`.
+
+### SIMD stubs
+
+The six per-ISA `huffman_{decode,encode}_big_values_*` functions are marked
+with the **`MP3PACKER_SIMD_SEAM`** macro: bit-by-bit Huffman emission/decoding
+is inherently sequential (the code length determines where the next one
+starts), so no SIMD kernel exists for it. The seam is kept for a future
+multi-symbol kernel; audit via `grep MP3PACKER_SIMD_SEAM`.
+
+---
+
+### AddressSanitizer built from LLVM sources
+
+The old built-in sanitizer build has been removed.
+ASan is now built from the `llvm-project` sources via `cmake/BuildAsan.cmake`:
+
+```bash
+cmake -S . -B build-asan -G Ninja \
+  -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+  -DCMAKE_CXX_COMPILER=clang++ \
+  -DMP3PACKER_ENABLE_ASAN=ON \
+  -DMP3PACKER_ASAN_LLVM_TAG=llvmorg-21.1.0
+cmake --build build-asan --parallel
+```
+
+`main` is used by default — the latest LLVM sources.
+For reproducibility, pin a tag, for example `llvmorg-21.1.0`.
+Requirements: Clang 18+, Linux/macOS, network access. UCRT64 is not supported.
+
+## 🚧 Limitations
+
+### What is **not** supported
+
+| Feature | Reason | Workaround |
+| :--- | :--- | :--- |
+| Free-format bitrate | Requires heuristics to find the frame boundaries | None |
+| MPEG-2.5 (informal) | Not part of the MPEG standard | None |
+| Layer I / Layer II | A different frame structure | None |
+| NFC/NFD on non-Apple | File systems do not normalize | On macOS — CoreFoundation (full coverage) |
+| MPC / AAC / Ogg | Different formats | None |
+
+### Non-conformant bitstreams
+
+Files in which the encoder wrote more Huffman bits than declared in
+`part2_3_length` **cannot be repacked losslessly**. The parser
+detects such frames by the `huffman overrun` message in the
+`--debug-parse` mode.
+
+| Symptom | Cause | Action |
+| :--- | :--- | :--- |
+| `huffman overrun: after=N > part3_bits=M` | The encoder wrote more bits than declared in `part2_3_length` | Re-encode via LAME / FFmpeg |
+| `big_values decode failed: bitstream truncated` | A damaged or truncated stream | `--validate` for diagnostics, `--repair` for cleanup |
+| `--tolerate-bad-frames` does not help during optimization | Systemic non-conformity of most frames | Re-encoding only |
+| `reservoir solve failed` after `--tolerate-bad-frames` | Skipping frames breaks bit-reservoir continuity | `--repair` (recomputes the understated `part2_3_length`, no frames are discarded) |
+
+When `reservoir solve failed` occurs, the optimizer reports the exact cause:
+the frame index, the byte offset, `need` / `slot` / `pool` / `borrow`
+in bits, and the failure stage (pre-check or solver). In batch mode
+the same figures end up in `FileResult::error_message`. With `--debug-parse`
+a `[reservoir] …` line is additionally written to stderr, and `--analyze`
+warns about reservoir infeasibility **before** attempting optimization
+(see `Mp3Optimizer::last_reservoir_failure()`).
+
+`--analyze` and `--validate` print a summary of the reasons why the frames
+could not be repaired:
+
+| Counter | Meaning |
+| :--- | :--- |
+| `Granules repaired` | `part2_3_length` was recomputed, the frame was kept |
+| `Unrepairable (12-bit)` | the actual size is > 4095 bits — the field cannot hold it |
+| `Truncated frames` | `big_values` ran into the end of main data — there is no data |
+
+If the reservoir of the input layout is infeasible, `--analyze` additionally
+prints `warning: bit reservoir infeasible at frame N @ 0x…` with exact
+`need` / `slot` / `pool` / `borrow` — before attempting optimization.
+
+To check the structure use **`--validate`** (an `mp3val` analogue),
+for recovery use **`--repair`** together with `--optimize`.
+
+### Implementation status
+
+| Feature | Status | Notes |
+| :--- | :--- | :--- |
+| VBRI | ✅ | Reader + writer (XING-compatible TOC) |
+| CRC re-computation | ✅ | Table-driven CRC-16 (0x8005), `core/crc_table.hpp`; covers `header[2..3]` + side info (ISO 11172-3 / LAME) |
+| Three-region `table_select` | ✅ | Region-aware recompression implemented (`recompress_big_values_regions` + `recompress_granule_channel` in `optimizer.cpp`) |
+| Full scalefactor decoding | ✅ | `cfg.decode_scalefactors = true` |
+| `reservoir_hint` from BitrateController | ✅ | Passed to and consumed by the solver; with `maximize_carryover=true` it is neutral by construction (matters for external configs with `maximize=false`) |
+| Mode switching (Stereo↔Joint↔Dual) | ✅ | Adapts between the 2-channel modes automatically; Mono↔Stereo is an error (or `--tolerate-bad-frames`) |
+| CRC verification | ✅ | `FramePacker::verify_packed_frame` compares the computed CRC with the recorded one (MPEG-1) |
+
+---
+
+## 🧩 Developer API
+
+### Basic usage
+
+```cpp
+#include "core/optimizer.hpp"
+
+using namespace mp3packer::core;
+
+int main() {
+    // Read the file via core/file_io.hpp
+    auto in = mp3packer::core::file_io::read_file_bytes("music.mp3");
+    if (!in.ok) {
+        std::print(stderr, "read: {}\n", in.error);
+        return 1;
+    }
+
+    // Configure the optimizer
+    OptimizerConfig cfg;
+    cfg.output_mode = OutputMode::Preserve;
+    cfg.huffman.brute_force = true;
+    cfg.bitrate_ctrl.enforce_min_bitrate = true;
+    cfg.bitrate_ctrl.min_bitrate_kbps = 128;
+
+    // Run it
+    Mp3Optimizer opt{cfg};
+    auto result = opt.optimize(ByteView{in.data});
+
+    if (!result.has_value()) {
+        std::print(stderr, "error: {}\n", to_string(result.error()));
+        return 1;
+    }
+
+    // Write the result through the same file_io
+    auto out = mp3packer::core::file_io::write_file_bytes(
+        "output.mp3",
+        ByteView{result->output.data(), result->output.size()},
+        /*overwrite=*/true);
+    if (!out.ok) {
+        std::print(stderr, "write: {}\n", out.error);
+        return 1;
+    }
+
+    std::print("Saved {} bytes ({:.2f}%)\n",
+        result->stats.bytes_saved,
+        result->stats.percent_saved);
+}
+```
+
+### Progress callback
+
+```cpp
+opt.set_progress_callback([](const ProgressInfo& info) {
+    std::print("\r{}% {}/{}",
+        info.frame_index * 100 / info.frame_count,
+        info.frame_index,
+        info.frame_count);
+    return true;   // returning false = cancel
+});
+```
+
+### Cancellation via atomic
+
+```cpp
+std::atomic<bool> cancel{false};
+
+OptimizerConfig cfg;
+cfg.cancel_flag = &cancel;
+
+// In another thread:
+// cancel.store(true);
+
+auto result = opt.optimize(input);
+if (result.error() == OptimizeError::Cancelled) {
+    std::print("Cancelled\n");
+}
+```
+
+### Batch processing
+
+```cpp
+#include "cli/dir_processor.hpp"
+
+DirProcessorConfig cfg;
+cfg.recursive = true;
+cfg.threads = 8;
+cfg.optimizer = OptimizerConfig{};   // configure the fields for your task
+// (build_optimizer_config lives in the anonymous namespace of main.cpp
+//  and is not exported by the library)
+
+DirProcessor proc{std::move(cfg)};
+auto result = proc.process("/music/library/");
+
+if (result.has_value()) {
+    std::print("Processed: {}\n", result->files_succeeded);
+    std::print("Failed: {}\n", result->files_failed);
+    std::print("Saved: {} bytes\n", result->total_bytes_saved);
+}
+```
+
+---
+
+## 📄 License
+
+The project is distributed under the **MIT** license. See [`LICENSE`](LICENSE).
+
+The original [`mp3packer`](https://github.com/reedacartwright/mp3packer)
+was written by Reed Wilson in OCaml and is also distributed under MIT.
+
+---
+
+## 🙏 Acknowledgements
+
+- **Reed Wilson** — author of the original OCaml `mp3packer`.
+- **Ryan Geiss** — reference for the XING / LAME tag format.
+- **Intel Corporation** — the Intrinsics Guide and the Optimization Reference Manual.
+- **minimp3** — a lightweight MP3 decoder; already used as
+  the backend for PCM-level golden verification
+  (`-DMP3PACKER_FETCH_MINIMP3=ON`, `core/decoder.cpp`).
+- **LAME developers** — for documenting the LAME tag spec.
+- **ISO/IEC 11172-3 / dist10** — the primary source of the Huffman tables; FFmpeg is used by the generator only as a cross-check.
+- **GoogleTest / Google Benchmark** — testing and benchmarking.
+- **All contributors** — for bug reports, PRs and discussions.
+
+---
+
+## 🔌 API extensions
+
+The public surface is wider than the internal pipeline. Everything that is not
+called in-tree is marked with the `MP3PACKER_API_EXTENSION` macro.
+
+### Used by the pipeline
+
+| API | Where it is used |
+|-----|------------------|
+| `sfb_long_table()` | `compute_big_values_regions` (all paths) |
+| `preserve_source_lame_tag()` | `write_xing_header`, `optimize_streamed` |
+| `xing_reserve_size()` | XING slot sizing (all four paths via `detail::xing_slot_body_size`) |
+| `can_satisfy()` | `solve_reservoir_stream`, `shrink_frame_bitrates` |
+| `find_max_bitrate_index()` | the lowering ceiling in `shrink_frame_bitrates` |
+| `select_min_bitrate_for_payload()` | ABR, CBR→VBR, `shrink_frame_bitrates` |
+| `classify_mode()` | `analyze_bitrate`, `analyze_parsed`, shrink |
+| `compute_prefix_sums()` / `use_threads` | reservoir invariants under `--verify` |
+| `FrameOutput::is_aligned()` | `verify_round_trip` |
+| `decode_count1()` | the reference in `verify_granule_recompression` |
+| `saturating_add_u32()` | the scalar prefix-sum |
+| `clear_lowest_set_bit()` | `candidate_tables_for` |
+| `read_be32_at()` | `starts_with_magic` |
+| `read_be24()` / `write_be24()` | packing encoder delay/padding |
+| `decode/encode_big_values_scalar_*` | the reference in `verify_granule_recompression` |
+| `theoretical_minimum_size(span, version, mode)` | `analyze_parsed` |
+| `FrameMeasurement::is_first` | `BitrateController::compute` |
+| `LameTag::is_lame()` / `total_delay_samples()` | `--analyze -vv` |
+
+### External extensions (not called in-tree)
+- `optimize_mp3`, `parse_mp3`, `process_directory` — one-shot wrappers.
+- `pack_stream`, `pack(Prepared&&)`, `write_xing_header_for_stream`.
+- `recompress_frame_huffman`, `solve_reservoir_range/into`
+  (the last two are used by tests, but not by the pipeline).
+- `sign_extend`, `is_aligned(ptr)`, `read/write_be64*` — reference utilities.
+- `MP3PACKER_FORCE_INLINE` / `NOINLINE` / `RESTRICT` / `ASSUME_ALIGNED`.
+- `kSfbShort`, `sfb_long_44k()`, `kSfbLong` — reference B.8 tables.
+
+---
+
+## 🔗 Useful links
+
+- [ISO/IEC 11172-3:1993](https://www.iso.org/standard/22412.html) — MPEG-1 Audio
+- [ISO/IEC 13818-3:1998](https://www.iso.org/standard/26798.html) — MPEG-2 Audio
+- [Unicode Annex #15](https://unicode.org/reports/tr15/) — Normalization Forms
+- [LAME Technical FAQ](https://lame.sourceforge.io/tech-FAQ.txt)
+- [XING header spec](http://www.mp3-tech.org/programmer/sources/vbrheadersws.txt)
+- [Original mp3packer](https://github.com/reedacartwright/mp3packer)
+
 
 ---
 

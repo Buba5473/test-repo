@@ -849,7 +849,7 @@ Mp3Optimizer::apply_fill_reservoir(
     };
     for (usize i = 0; i < n; ++i) refresh(i);
     // One index step per iteration: the budget scales with the stream.
-    const usize max_iters = std::min<usize>(n * 2u + 8u, 1024u);
+    const usize max_iters = std::min<usize>(n * 8u + 16u, 262144u);
     usize last_k = n, last_donor = n;
     u32   last_pool = 0;
     u8    last_donor_idx = 0;
@@ -862,6 +862,18 @@ Mp3Optimizer::apply_fill_reservoir(
         if (k == 0 || k >= n) {
             stats.fill_reservoir_incomplete = true;
             return {};
+        }
+        // pool(k) can never exceed the tightest carry clamp into k. If it is
+        // already there, no deeper donor can help: fail now instead of burning
+        // O(n) preflights on useless raises.
+        {
+            const u32 path_cap = detail::reservoir_clamp(
+                std::numeric_limits<u32>::max(),
+                kMaxMainDataBegin * 8u, &inputs[k]);
+            if (pf.pool_bits >= path_cap) {
+                stats.fill_reservoir_incomplete = true;
+                return {};
+            }
         }
         if (k != last_k) {
             std::fill(blocked.begin(), blocked.end(), 0);
@@ -1002,7 +1014,7 @@ const auto raise_at = [&](usize i) noexcept -> bool {
     headers[i].padding     = original[i].padding;
     return true;
 };
-const usize max_iters = std::min<usize>(n * 2u + 8u, 1024u);
+const usize max_iters = std::min<usize>(n * 8u + 16u, 262144u);
 bool feasible = false;
 for (usize iter = 0; iter < max_iters; ++iter) {
     if (feasible_now()) { feasible = true; break; }
@@ -1135,6 +1147,9 @@ Mp3Optimizer::run_pipeline_core(
     }
 
     // ---- 1d. Per-frame bitrate lowering -------------------------
+    // NOTE: per-frame byte alignment of main data is REQUIRED by ISO
+    // (main_data_begin is byte-denominated); the <=7 trailing bits per
+    // frame are format-inherent ancillary padding, not a packer loss.
     if (cfg_.output_mode == OutputMode::Preserve) {
         auto src = shrink_frame_bitrates(stream, headers, stats);
         if (!src.has_value()) return src;
@@ -1490,10 +1505,23 @@ audio_sizes[ci] = *audio_rc;
                     return std::unexpected(OptimizeError::Cancelled);
                 }
             }
+                        // Reservoir placement: padding MUST sit between the frame's own audio
+            // tail and the borrowed head of the NEXT frame. Zero-fill at the END of
+            // the region would land inside the next frame's main_data_begin window
+            // and corrupt its big_values (self-test: mdb 0 -> non-zero mismatch).
+            const usize own_tail = (a_end > pos) ? (a_end - pos) : 0;
+            const usize head = (place_end > a_end) ? (place_end - a_end) : 0;
+            const usize used = place_end - pos;
+            const usize pad = slot_bytes - used;
             std::fill(slot_buf.begin(),
                       slot_buf.begin() + static_cast<std::ptrdiff_t>(slot_bytes), u8{0});
-            const usize used = place_end - pos;
-            if (used > 0) std::memcpy(slot_buf.data(), chunk_audio.data() + pos, used);
+            if (own_tail > 0) {
+                std::memcpy(slot_buf.data(), chunk_audio.data() + pos, own_tail);
+            }
+            if (head > 0) {
+                std::memcpy(slot_buf.data() + own_tail + pad,
+                            chunk_audio.data() + a_end, head);
+            }
             auto rc = packer.pack_frame(
                 stream.frames[i], static_cast<u16>(mdb),
                 std::span<u8>{frame_buf.data(), frame_buf.size()}, &headers[i],
@@ -1829,6 +1857,7 @@ if (need_prescan) {
 BitrateAnalysisAccumulator pre_acc;
 ParseConfig pre_cfg = cfg_.parse;
 pre_cfg.decode_huffman      = false;
+pre_cfg.lightweight         = true;
 pre_cfg.decode_scalefactors = false;
 pre_cfg.cancel_flag         = cfg_.cancel_flag;
 Mp3Parser prescan_parser{pre_cfg};
@@ -2056,6 +2085,13 @@ BitrateMode actual_out_mode = stats.output_mode;
                     chunk_bytes.data(), chunk_bytes.size());
             }
 
+            // max_output_bytes is a WHOLE-STREAM limit; pack_all_frames only
+            // sees one chunk, so enforce the running total here as well.
+            if (cfg_.max_output_bytes != 0
+                && output.size() + chunk_bytes.size() > cfg_.max_output_bytes) {
+                opt_err = OptimizeError::OutputTooLarge;
+                return false;
+            }
             try {
                 output.insert(output.end(),
                               chunk_bytes.begin(), chunk_bytes.end());

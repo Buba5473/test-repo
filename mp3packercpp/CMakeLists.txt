@@ -11,7 +11,6 @@
 #    -DMP3PACKER_ENABLE_SSE41=ON       # include SSE4.1 code paths
 #    -DMP3PACKER_BUILD_TESTS=ON        # build unit / golden / fuzz tests
 #    -DMP3PACKER_BUILD_BENCHMARKS=ON   # build Google Benchmark suite
-#    -DMP3PACKER_ENABLE_SANITIZERS=ON  # ASan + UBSan (Debug)
 #    -DMP3PACKER_ENABLE_PGO=ON         # two-stage Profile-Guided Optimization
 #    -DMP3PACKER_WARNINGS_AS_ERRORS=ON # -Werror
 #
@@ -33,7 +32,6 @@
 #
 #    # Debug with sanitizers
 #    cmake -S . -B build-dbg -DCMAKE_BUILD_TYPE=Debug \
-#          -DMP3PACKER_ENABLE_SANITIZERS=ON
 #    cmake --build build-dbg --parallel
 #    ctest --test-dir build-dbg --output-on-failure
 #
@@ -80,6 +78,10 @@ endif()
 set(CMAKE_CXX_STANDARD          23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS        OFF)   # -std=c++23, not -std=gnu++23
+# The project contains no C++23 module units; disabling the Ninja
+# P1689 dependency scan avoids probing libstdc++ std.cc / std.compat.cc
+# with our warning flags on every configure (pure noise + latency).
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 
 # ---------------------------------------------------------------------------
 #  Default build type
@@ -123,7 +125,6 @@ option(MP3PACKER_ENABLE_AVX512      "Enable AVX-512 code paths"        ON)
 option(MP3PACKER_ENABLE_AVX2        "Enable AVX2 code paths"           ON)
 option(MP3PACKER_ENABLE_SSE41       "Enable SSE4.1 code paths"         ON)
 option(MP3PACKER_WARNINGS_AS_ERRORS "Treat warnings as errors"         OFF)
-option(MP3PACKER_ENABLE_SANITIZERS  "Enable ASan/UBSan (any build type)" OFF)
 option(MP3PACKER_ENABLE_PGO         "Enable Profile-Guided Optimization" OFF)
 option(MP3PACKER_STATIC_RUNTIME     "Statically link libstdc++/libgcc (UNIX, not Apple)" OFF)
 option(MP3PACKER_BUILD_CLI          "Build the mp3packer CLI executable" ON)
@@ -184,9 +185,13 @@ if(MP3PACKER_GCC_LIKE)
         -Wnon-virtual-dtor
         -Wundef
         -Wunused
-        -Wuseless-cast
         -Wzero-as-null-pointer-constant
     )
+    # -Wuseless-cast is GCC-only; Clang rejects it, which breaks
+    # MP3PACKER_WARNINGS_AS_ERRORS=ON builds on clang64 / macOS clang.
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        add_compile_options(-Wuseless-cast)
+    endif()
     if(MP3PACKER_WARNINGS_AS_ERRORS)
         add_compile_options(-Werror)
     endif()
@@ -281,15 +286,6 @@ if(MP3PACKER_STATIC_RUNTIME AND UNIX AND NOT APPLE)
 endif()
 
 # ============================================================================
-#  Sanitizers (Debug)
-# ============================================================================
-if(MP3PACKER_ENABLE_SANITIZERS AND MP3PACKER_GCC_LIKE)
-    add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer)
-    add_link_options(-fsanitize=address,undefined)
-    message(STATUS "mp3packercpp: ASan + UBSan enabled")
-endif()
-
-# ============================================================================
 #  PGO (Profile-Guided Optimization)
 # ============================================================================
 if(MP3PACKER_ENABLE_PGO AND MP3PACKER_GCC_LIKE)
@@ -312,7 +308,7 @@ include(FetchContent)
 
 # --- minimp3 (third-party MP3 decoder — reserved for PCM verification) ---
 option(MP3PACKER_FETCH_MINIMP3
-    "Download minimp3 automatically for PCM-level golden verification" OFF)
+    "Download minimp3 automatically for PCM-level golden verification" ON)
 
 set(MP3PACKER_MINIMP3_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minimp3"
     CACHE PATH "Path to minimp3 headers")
@@ -320,7 +316,7 @@ set(MP3PACKER_MINIMP3_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/minimp3"
 # Two verification levels exist:
 #   * structural  — Mp3Optimizer::verify_round_trip() re-parses the output
 #     and compares Huffman coefficients / side info / scalefactors;
-#   * PCM-exact   — tests/golden/test_pcm_roundtrip.cpp decodes both
+#   * PCM-exact   — the --self-test PCM stage decodes both
 #     streams through core/decoder.hpp (minimp3) and compares samples.
 # MP3PACKER_HAVE_MINIMP3 is consumed by src/core/decoder.cpp; when it is
 # 0 the wrapper returns DecodeError::Unsupported and the PCM test skips.
@@ -353,9 +349,19 @@ if(MP3PACKER_FETCH_MINIMP3 AND NOT EXISTS "${MP3PACKER_MINIMP3_DIR}/minimp3.h")
         GIT_SHALLOW    TRUE
     )
     FetchContent_GetProperties(minimp3)
-    if(NOT minimp3_POPULATED)
-        FetchContent_Populate(minimp3)
-    endif()
+if(NOT minimp3_POPULATED)
+# CMP0169 (CMake 3.30+): FetchContent_Populate() with declared details
+# is deprecated. minimp3 ships no CMakeLists.txt, so MakeAvailable()
+# cannot be used; scope the old policy to this call instead.
+if(POLICY CMP0169)
+cmake_policy(PUSH)
+cmake_policy(SET CMP0169 OLD)
+endif()
+FetchContent_Populate(minimp3)
+if(POLICY CMP0169)
+cmake_policy(POP)
+endif()
+endif()
     set(MP3PACKER_MINIMP3_DIR "${minimp3_SOURCE_DIR}")
     message(STATUS
         "mp3packercpp: fetched minimp3 (${MP3PACKER_MINIMP3_TAG}) → ${MP3PACKER_MINIMP3_DIR}")
@@ -432,7 +438,7 @@ add_library(mp3packercore STATIC
     src/core/parse.cpp
     src/core/optimizer.cpp
 src/core/optimizer_verify.cpp
-src/core/asan_defaults.cpp
+    src/core/verify_report.cpp
 
     # Platform support
     src/platform/unicode_path.cpp
@@ -474,6 +480,19 @@ if(MP3PACKER_ARCH_X86_64 AND MP3PACKER_ENABLE_AVX512
     target_compile_definitions(mp3packercore PUBLIC  MP3PACKER_ENABLE_AVX512=1)
 endif()
 
+# ---- Third-party header hygiene ------------------------------------
+#  decoder.cpp is the only TU including minimp3.h; its C-style code
+#  trips -Wold-style-cast / -Wconversion / -Wuseless-cast. Silence
+#  locally so trace logs stay readable; project code stays strict.
+# -Wuseless-cast is GCC-only; Clang rejects the -Wno- form as an
+# unknown warning option. Split the suppression list by compiler.
+set(_mp3packer_minimp3_suppress
+"-Wno-old-style-cast;-Wno-conversion;-Wno-sign-conversion;-Wno-double-promotion;-Wno-cast-align")
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+list(APPEND _mp3packer_minimp3_suppress "-Wno-useless-cast")
+endif()
+set_source_files_properties(src/core/decoder.cpp PROPERTIES
+COMPILE_OPTIONS "${_mp3packer_minimp3_suppress}")
 # ---- Include directories ---------------------------------------------------
 target_include_directories(mp3packercore
     PUBLIC
@@ -597,7 +616,16 @@ if(MP3PACKER_BUILD_CLI)
         target_link_libraries(mp3packer PRIVATE ${STDCXXEXP_LIBRARY})
     endif()
 
-    # Faster startup and better security on Linux.
+    # Clang on Windows (CLANG64): std::print symbols live in
+# libc++experimental.a; link it when present (harmless otherwise).
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND WIN32)
+find_library(CXXEXP_LIBRARY NAMES c++experimental)
+if(CXXEXP_LIBRARY)
+target_link_libraries(mp3packer PRIVATE ${CXXEXP_LIBRARY})
+message(STATUS "mp3packercpp: libc++experimental -> ${CXXEXP_LIBRARY}")
+endif()
+endif()
+# Faster startup and better security on Linux.
     if(UNIX AND NOT APPLE)
         target_link_options(mp3packer PRIVATE
             -Wl,-z,now
@@ -710,12 +738,12 @@ if(MP3PACKER_BUILD_TESTS)
                 PRIVATE mp3packer::core
             )
             target_compile_options(mp3packer_${fuzz_name} PRIVATE
-                -fsanitize=fuzzer,address,undefined
+                -fsanitize=fuzzer
                 -fno-omit-frame-pointer
                 -g
             )
             target_link_options(mp3packer_${fuzz_name} PRIVATE
-                -fsanitize=fuzzer,address,undefined
+                -fsanitize=fuzzer
             )
             set_target_properties(mp3packer_${fuzz_name} PROPERTIES
                 EXCLUDE_FROM_ALL TRUE
@@ -773,6 +801,9 @@ install(TARGETS mp3packercore
 )
 
 if(MP3PACKER_INSTALL_HEADERS)
+    # NOTE: src/cli/self_test.hpp and self_test_corpus.hpp are test-support
+    # headers. They are installed for embedders that compile self_test.cpp
+    # themselves; the symbols live in the CLI, NOT in mp3packercore.
     install(DIRECTORY src/core src/simd src/platform src/cli
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
     COMPONENT Development
@@ -922,6 +953,11 @@ if(MP3PACKER_BUILD_BENCHMARKS)
     )
 endif()
 
+if(MP3PACKER_ENABLE_PGO AND TARGET mp3packer)
+  add_custom_target(pgo-train
+    COMMAND $<TARGET_FILE:mp3packer> --self-test --depth full
+    COMMENT "PGO training: self-test corpus (run before the use stage)")
+endif()
 find_program(CLANG_FORMAT_EXECUTABLE clang-format)
 if(CLANG_FORMAT_EXECUTABLE)
     file(GLOB_RECURSE MP3PACKER_ALL_SOURCES
@@ -963,6 +999,11 @@ endif()
 
 
 # ============================================================================
+#  AddressSanitizer from LLVM sources (cmake/BuildAsan.cmake)
+# ============================================================================
+include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildAsan.cmake")
+
+# ============================================================================
 #  Summary
 # ============================================================================
 message(STATUS "")
@@ -977,7 +1018,7 @@ message(STATUS "  Baseline -march : ${MP3PACKER_BASELINE_MARCH}")
 message(STATUS "  SSE4.1          : ${MP3PACKER_ENABLE_SSE41}")
 message(STATUS "  AVX2            : ${MP3PACKER_ENABLE_AVX2}")
 message(STATUS "  AVX-512         : ${MP3PACKER_ENABLE_AVX512}")
-message(STATUS "  Sanitizers      : ${MP3PACKER_ENABLE_SANITIZERS}")
+message(STATUS "  ASan (source)   : ${MP3PACKER_ASAN_STATUS}")
 message(STATUS "  PGO             : ${MP3PACKER_ENABLE_PGO}")
 message(STATUS "  Static runtime  : ${MP3PACKER_STATIC_RUNTIME}")
 message(STATUS "  Build CLI       : ${MP3PACKER_BUILD_CLI}")

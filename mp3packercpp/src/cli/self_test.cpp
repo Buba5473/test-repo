@@ -1,3 +1,4 @@
+// MP3PACKER_VERIFY_PATCH_V1: строки FAIL несут адрес расхождения
 // ============================================================================
 //  mp3packercpp — built-in regression self-test (implementation)
 //  ---------------------------------------------------------------------------
@@ -30,7 +31,11 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <thread>
 
+#include "core/verify_report.hpp"
+#include <fstream>
+#include <cstdlib>
 namespace mp3packer::cli::selftest {
 
 using namespace mp3packer::core;
@@ -144,6 +149,89 @@ Check check_huffman_tables()
 // ---------------------------------------------------------------------------
 //  Tier 0.2 — CRC-16: table-driven vs ISO bit-by-bit reference
 // ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// Tier 0.x — Huffman escape parity: scalar vs batched, encode AND decode.
+//
+// Покрывает пересечение, которое не упражнял ни один инвариант: символ
+// шириной > 32 бит (code + 2*linbits + 2 при linbits=13 -> до 47). Только
+// таблицы 23/31 попадают в прямую эмиссию энкодера и в скалярный fallback
+// декодера одновременно.
+// ---------------------------------------------------------------------------
+Check check_huffman_escape_parity()
+{
+    const char* kName = "Huffman escape parity (scalar vs batched)";
+    constexpr std::uint8_t kTables[] = {13, 15, 16, 19, 23, 24, 31};
+
+    std::uint32_t seed = 0x12345678u;
+    auto next = [&]() noexcept {
+        seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed;
+    };
+
+    for (std::uint8_t t : kTables) {
+        const auto& tbl = get_huffman_table(t);
+        if (tbl.encode.empty()) continue;
+
+        const std::uint32_t ext = tbl.linbits ? ((1u << tbl.linbits) - 1u) : 0u;
+        const std::uint32_t lx = static_cast<std::uint32_t>(tbl.max_x) + ext;
+        const std::uint32_t ly = static_cast<std::uint32_t>(tbl.max_y) + ext;
+        const auto tag = std::to_string(static_cast<unsigned>(t));
+
+        std::vector<QuantPair> probe;
+        probe.push_back(QuantPair{static_cast<std::int16_t>(tbl.max_x),
+                                  static_cast<std::int16_t>(tbl.max_y)});
+        probe.push_back(QuantPair{static_cast<std::int16_t>(lx),
+                                  static_cast<std::int16_t>(ly)});
+        probe.push_back(QuantPair{static_cast<std::int16_t>(-std::int32_t(lx)),
+                                  static_cast<std::int16_t>(ly)});
+        probe.push_back(QuantPair{static_cast<std::int16_t>(lx), 0});
+        probe.push_back(QuantPair{0, static_cast<std::int16_t>(-std::int32_t(ly))});
+        for (int i = 0; i < 59; ++i) {
+            const std::uint32_t ax = next() % (lx + 1u);
+            const std::uint32_t ay = next() % (ly + 1u);
+            const bool sx = (next() & 1u) != 0u;
+            const bool sy = (next() & 1u) != 0u;
+            probe.push_back(QuantPair{
+                static_cast<std::int16_t>(sx ? -std::int32_t(ax) : std::int32_t(ax)),
+                static_cast<std::int16_t>(sy ? -std::int32_t(ay) : std::int32_t(ay))});
+        }
+
+        std::vector<QuantPair> pairs;
+        for (const auto& p : probe) {
+            if (bit_cost(tbl, p) != kImpossibleCost) pairs.push_back(p);
+        }
+        if (pairs.empty()) continue;
+
+        std::vector<std::uint8_t> ba(8192, 0), bb(8192, 0);
+        BitWriter wa{std::span<std::uint8_t>{ba}};
+        BitWriter wb{std::span<std::uint8_t>{bb}};
+        auto ea = encode_big_values(wa, t, pairs);
+        auto eb = encode_big_values_batched(wb, t, pairs);
+        if (!ea.has_value() || !eb.has_value())
+            return fail_check(kName, "encode failed, table " + tag);
+        if (*ea != *eb)
+            return fail_check(kName, "bit count differs, table " + tag);
+        const std::size_t nbytes = (*ea + 7u) / 8u;
+        if (std::memcmp(ba.data(), bb.data(), nbytes) != 0)
+            return fail_check(kName, "encoded bytes differ, table " + tag);
+
+        std::vector<QuantPair> da(pairs.size()), db(pairs.size());
+        BitReader ra{std::span<const std::uint8_t>{ba.data(), nbytes}};
+        BitReader rb{std::span<const std::uint8_t>{bb.data(), nbytes}};
+        auto sa = decode_big_values_scalar_into(ra, t, pairs.size(), da);
+        auto sb = decode_big_values_batched(rb, t, pairs.size(), db);
+        if (!sa.has_value() || !sb.has_value())
+            return fail_check(kName, "decode failed, table " + tag);
+        for (std::size_t i = 0; i < pairs.size(); ++i) {
+            if (da[i].x != pairs[i].x || da[i].y != pairs[i].y)
+                return fail_check(kName, "scalar decode mismatch, table " + tag);
+            if (db[i].x != pairs[i].x || db[i].y != pairs[i].y)
+                return fail_check(kName, "batched decode mismatch, table " + tag);
+        }
+    }
+    return ok_check(kName);
+}
+
 Check check_crc()
 {
     const char* kName = "CRC-16 vs ISO reference loop";
@@ -205,6 +293,9 @@ Check check_bit_io()
     s.skip(8);
     s.skip(64);
     if (s.ok()) return fail_check(kName, "skip past end must set error");
+    // Revives BitReader::clear_error(): the sticky error must be recoverable.
+    s.clear_error();
+    if (!s.ok()) return fail_check(kName, "clear_error must reset the flag");
 
     std::array<u8, 4> wbuf{};
     BitWriter w{std::span<u8>{wbuf}};
@@ -268,6 +359,11 @@ Check check_reservoir()
     }
     auto out = solver.solve(std::span<const FrameInput>{in});
     if (!out.has_value()) return fail_check(kName, "solve failed");
+    // Revive the generic range overload (FrameInputRange concept).
+    auto ranged = solve_reservoir_range(in, rc);
+    if (!ranged.has_value() || ranged->size() != out->size()) {
+        return fail_check(kName, "solve_reservoir_range divergence");
+    }
     const auto& o2 = (*out)[2];
     if (o2.borrowed_bits.value == 0 || (o2.borrowed_bits.value & 7u) != 0
         || o2.borrowed_bits.value > kMaxMainDataBegin * 8u) {
@@ -294,8 +390,15 @@ Check check_reservoir()
 Check check_prefix_sums()
 {
     const char* kName = "Prefix sums: threaded vs scalar";
-    // Must be >= kThreadedPrefixSumMinFrames (131072), otherwise
-    // both solvers take the scalar path and the check is vacuous.
+    // Must be >= the effective threaded threshold
+    // (kThreadedPrefixSumMinFrames = 32768, scaled per thread),
+    // otherwise both solvers take the scalar path (vacuous check).
+    // On a single-core host the threaded path can never fire, so the
+    // comparison would silently degenerate to scalar-vs-scalar.
+    // Report Skipped instead of a vacuous Ok.
+    if (std::thread::hardware_concurrency() < 2) {
+        return skip_check(kName, "single-core host: threaded path cannot fire");
+    }
     const usize n = 131072;
     std::vector<FrameInput> in(n);
     for (auto& f : in) {
@@ -309,6 +412,11 @@ Check check_prefix_sums()
     s2.compute_prefix_sums(in);
     const auto pa = s1.last_prefix_sums();
     const auto pb = s2.last_prefix_sums();
+    if (!s1.prefix_sums_available() || !s2.prefix_sums_available()
+        || s1.last_stats().prefix_sum_failures != 0
+        || s2.last_stats().prefix_sum_failures != 0) {
+        return fail_check(kName, "prefix sums unavailable / failed");
+    }
     if (pa.surplus.size() != n || pb.surplus.size() != n) {
         return fail_check(kName, "buffer size mismatch");
     }
@@ -434,6 +542,9 @@ Check check_simd_cross()
         }
     }
     simd::testing::clear_force();
+    if (simd::testing::is_forced()) {
+        return fail_check(kName, "override leaked");
+    }
     return ok_check(kName);
 #endif
 }
@@ -670,7 +781,7 @@ void run_case(const Case& c, const Config& cfg, Report& rep)
     ++rep.cases_total;
     auto fail = [&](const std::string& why) {
         ++rep.cases_failed;
-        rep.failures.push_back(c.name + ": " + why);
+        rep.failures.push_back(::mp3packer::core::consume_verify_detail(c.name + ": " + why));
     };
 
     Mp3Parser parser{};
@@ -745,7 +856,33 @@ void run_case(const Case& c, const Config& cfg, Report& rep)
             ++rep.pcm_checked;
             if (a->samples != b->samples) {
                 ++rep.pcm_failed;
-                fail("PCM mismatch");
+                {
+                char pbuf[384];
+                const auto sa = ::mp3packer::core::pcm_samples_of(*a);
+                const auto sb = ::mp3packer::core::pcm_samples_of(*b);
+                const auto pd = ::mp3packer::core::pcm_diff(
+                    sa.data(), sa.size(), sb.data(), sb.size());
+                const std::size_t pn = ::mp3packer::core::format_pcm_diff(
+                    pd, ::mp3packer::core::pcm_channels_of(*a),
+                    pbuf, sizeof pbuf);
+                if (const char* dmp = std::getenv("MP3PACKER_SELFTEST_DUMP_PCM");
+                    dmp != nullptr && dmp[0] == '1') {
+                    namespace fs = std::filesystem;
+                    std::error_code ec;
+                    fs::create_directories("selftest_pcm_fail", ec);
+                    auto dump_bytes = [&](const char* suffix, const auto& bytes) {
+                        const std::string path = "selftest_pcm_fail/" + c.name + suffix;
+                        std::ofstream f(path, std::ios::binary);
+                        if (f) {
+                            f.write(reinterpret_cast<const char*>(bytes.data()),
+                                    static_cast<std::streamsize>(bytes.size()));
+                        }
+                    };
+                    dump_bytes(".in.mp3", c.input);
+                    dump_bytes(".out.mp3", r1->output);
+                }
+                fail(std::string(pbuf, pn));
+            }
                 return;
             }
         }
@@ -826,8 +963,8 @@ void run_fuzz_lite(const Config& cfg, Report& rep)
         if (rc.has_value()
             && rc->stats.frames_parsed != rc->frames.size()) {
             ++rep.fuzz_failures;
-            rep.failures.push_back("fuzz-lite iteration " + std::to_string(i)
-                                   + ": frames_parsed != frames.size()");
+            rep.failures.push_back(::mp3packer::core::consume_verify_detail("fuzz-lite iteration " + std::to_string(i)
+                                   + ": frames_parsed != frames.size()"));
             return;
         }
     }
@@ -1087,6 +1224,28 @@ Check check_xing_wrapper_api()
 
 } // anonymous namespace
 
+// ---------------------------------------------------------------------------
+//  Tier 0.16 — padding pattern / achieved bitrate (revives
+//  compute_padding_pattern, padding_pattern_error, achieved_bitrate_bps)
+// ---------------------------------------------------------------------------
+Check check_padding_pattern()
+{
+    const char* kName = "Padding pattern / achieved bitrate";
+    const auto pattern = compute_padding_pattern(128, 44100, 1000);
+    if (pattern.size() != 1000) return fail_check(kName, "pattern size");
+    if (detail::padding_pattern_error(128, 44100, 1000) > 1) {
+        return fail_check(kName, "pattern drift > 1 frame");
+    }
+    const auto bps = detail::achieved_bitrate_bps(128, 44100, 1000);
+    if (bps < 127000 || bps > 129000) {
+        return fail_check(kName, "achieved bitrate off target");
+    }
+    if (detail::padding_pattern_error(128, 32000, 500) != 0) {
+        return fail_check(kName, "exact-rate pattern must be empty");
+    }
+    return ok_check(kName);
+}
+
 Report run(const Config& cfg)
 {
     Report rep;
@@ -1097,6 +1256,7 @@ Report run(const Config& cfg)
         // printed on stderr.
         const std::pair<const char*, Check (*)()> kInvariants[] = {
             {"huffman_tables", &check_huffman_tables},
+            {"huffman_tables", &check_huffman_escape_parity},
             {"crc",            &check_crc},
             {"bit_io",         &check_bit_io},
             {"sfb",            &check_sfb},
@@ -1111,6 +1271,7 @@ Report run(const Config& cfg)
     {"frame_packer_api",   &check_frame_packer_api},
     {"two_phase_api",      &check_two_phase_api},
     {"xing_wrapper_api",   &check_xing_wrapper_api},
+        {"padding_pattern",  &check_padding_pattern},
         };
         for (const auto& [name, fn] : kInvariants) {
             trace("[self-test] invariant: ", name);
@@ -1135,9 +1296,9 @@ Report run(const Config& cfg)
             run_fuzz_lite(cfg, rep);
         }
     } catch (const std::exception& e) {
-        rep.failures.push_back(std::string("exception: ") + e.what());
+        rep.failures.push_back(::mp3packer::core::consume_verify_detail(std::string("exception: ") + e.what()));
     } catch (...) {
-        rep.failures.emplace_back("unknown exception");
+        rep.failures.emplace_back(::mp3packer::core::consume_verify_detail("unknown exception"));
     }
     return rep;
 }
