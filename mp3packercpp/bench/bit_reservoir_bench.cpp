@@ -54,5 +54,5 @@ static void BM_ComputePrefixSums(benchmark::State& state) {
                             * static_cast<std::int64_t>(n));
 }
 BENCHMARK(BM_ComputePrefixSums)
-    ->Args({4096, 0})->Args({131072, 0})->Args({131072, 1})
+    ->Args({4096, 0})->Args({4096, 1})->Args({131072, 0})->Args({131072, 1})
     ->Args({262144, 0})->Args({262144, 1});

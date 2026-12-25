@@ -37,6 +37,7 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
+#include <cstdio>
 #include <limits>
 #include <mutex>
 #include <span>
@@ -60,10 +61,10 @@ decode_big_values(BitReader&   reader,
                   std::size_t  num_pairs) noexcept
 {
     if (table_index >= kCount1TableA) {  // count1 tables (32/33) use a different codec
-        return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+        return std::unexpected(HuffmanError::InvalidTableIndex);
     }
     if (num_pairs > kMaxBigValues) {
-        return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
+        return std::unexpected(HuffmanError::ValueOutOfRange);
     }
 
     // Pre-size and delegate to the ISA-specific batched decoder.
@@ -73,7 +74,7 @@ decode_big_values(BitReader&   reader,
     try {
         out.resize(num_pairs);
     } catch (...) {
-        return std::unexpected(HuffmanError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(HuffmanError::OutputBufferTooSmall);
     }
     auto rc = simd::dispatch::huffman_decode_big_values(
         reader, table_index, num_pairs,
@@ -132,7 +133,7 @@ decode_count1(BitReader&  reader,
               std::size_t max_quads) noexcept
 {
     if (max_quads > kMaxCount1Quads) {
-        return std::unexpected(HuffmanError::Count1Overflow);  // Descriptive error
+        return std::unexpected(HuffmanError::Count1Overflow);
     }
 
     const HuffmanTable& table = get_huffman_table(
@@ -142,19 +143,19 @@ decode_count1(BitReader&  reader,
     try {
         out.resize(max_quads);
     } catch (...) {
-        return std::unexpected(HuffmanError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(HuffmanError::OutputBufferTooSmall);
     }
 
     for (std::size_t i = 0; i < max_quads; ++i) {
         if (table.decode.empty()) {
-            return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+            return std::unexpected(HuffmanError::InvalidTableIndex);
         }
 
         const std::uint32_t peeked = reader.peek(kFastLookupBits);
         const HuffmanEntry& e      = table.decode[peeked];
 
         if (e.length == 0 || e.length == 0xFF) {
-            return std::unexpected(HuffmanError::InvalidCode);  // Descriptive error
+            return std::unexpected(HuffmanError::InvalidCode);
         }
         reader.skip(e.length);
 
@@ -180,7 +181,7 @@ encode_big_values(BitWriter&                 writer,
                   std::span<const QuantPair> pairs) noexcept
 {
     if (table_index >= kCount1TableA) {  // Mirror decode_big_values: reject count1 tables 32/33.
-        return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+        return std::unexpected(HuffmanError::InvalidTableIndex);
     }
 
     // Delegate to the ISA-specific batched encoder. The dispatch
@@ -200,15 +201,11 @@ encode_count1(BitWriter&                  writer,
     const std::size_t start = writer.bit_position();
 
     for (const Count1Quad& q : quads) {
-        const std::uint32_t mag =
-              ((q.v != 0) ? 8u : 0u)
-            | ((q.w != 0) ? 4u : 0u)
-            | ((q.x != 0) ? 2u : 0u)
-            | ((q.y != 0) ? 1u : 0u);
+        const std::uint32_t mag = q.magnitude();
 
         const HuffmanEncodeEntry& e = table.encode[mag];
         if (e.length == 0) {
-            return std::unexpected(HuffmanError::InvalidCode);  // Descriptive error
+            return std::unexpected(HuffmanError::InvalidCode);
         }
 
         writer.write(e.code, e.length);
@@ -236,17 +233,17 @@ decode_big_values_batched(BitReader& reader,
                           std::span<QuantPair> out) noexcept
 {
     if (table_index >= kCount1TableA) {
-        return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+        return std::unexpected(HuffmanError::InvalidTableIndex);
     }
     if (out.size() < num_pairs) {
-        return std::unexpected(HuffmanError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(HuffmanError::OutputBufferTooSmall);
     }
     if (num_pairs != 0 && out.data() == nullptr) {
-        return std::unexpected(HuffmanError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(HuffmanError::OutputBufferTooSmall);
     }
     const HuffmanTable& table = get_huffman_table(table_index);
     if (table.decode.empty()) {
-        return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+        return std::unexpected(HuffmanError::InvalidTableIndex);
     }
 
     std::size_t i = 0;
@@ -273,7 +270,7 @@ decode_big_values_batched(BitReader& reader,
                             std::fprintf(stderr,
                                 "[huffman] c1-fast: peeked=%u >= decode.size=%zu "
                                 "table_b=%d\n",
-                                code_idx, table.decode.size(), (int)use_table_b);
+                                code_idx, table.decode.size(), static_cast<int>(table_index));
                             std::fflush(stderr);
                             return std::unexpected(HuffmanError::InvalidCode);
                         }
@@ -297,26 +294,26 @@ decode_big_values_batched(BitReader& reader,
             if (table.linbits > 0
                 && static_cast<std::uint8_t>(e.x) == table.max_x) {
                 const std::uint32_t lin =
-                    (bits >> (32 - cursor - table.linbits))
+                    (bits >> (32u - static_cast<std::uint32_t>(cursor) - table.linbits))
                     & ((1u << table.linbits) - 1u);
                 x += static_cast<std::int32_t>(lin);
                 cursor += table.linbits;
             }
             if (x != 0) {
-                const std::uint32_t sign = (bits >> (32 - cursor - 1)) & 1u;
+                const std::uint32_t sign = (bits >> (32u - static_cast<std::uint32_t>(cursor) - 1u)) & 1u;
                 x = sign ? -x : x;
                 cursor += 1;
             }
             if (table.linbits > 0
                 && static_cast<std::uint8_t>(e.y) == table.max_y) {
                 const std::uint32_t lin =
-                    (bits >> (32 - cursor - table.linbits))
+                    (bits >> (32u - static_cast<std::uint32_t>(cursor) - table.linbits))
                     & ((1u << table.linbits) - 1u);
                 y += static_cast<std::int32_t>(lin);
                 cursor += table.linbits;
             }
             if (y != 0) {
-                const std::uint32_t sign = (bits >> (32 - cursor - 1)) & 1u;
+                const std::uint32_t sign = (bits >> (32u - static_cast<std::uint32_t>(cursor) - 1u)) & 1u;
                 y = sign ? -y : y;
                 cursor += 1;
             }
@@ -359,17 +356,17 @@ decode_count1_batched(BitReader& reader,
                       std::size_t  max_bits) noexcept
 {
     if (out.size() < num_quads) {
-        return std::unexpected(HuffmanError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(HuffmanError::OutputBufferTooSmall);
     }
     // A span can have the right size and a dead pointer (empty arena
     // vector, stale truncate). Writing through it would fault; reject.
     if (num_quads != 0 && out.data() == nullptr) {
-        return std::unexpected(HuffmanError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(HuffmanError::OutputBufferTooSmall);
     }
     const HuffmanTable& table = get_huffman_table(
         use_table_b ? kCount1TableB : kCount1TableA);
     if (table.decode.empty()) {
-        return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+        return std::unexpected(HuffmanError::InvalidTableIndex);
     }
 
     std::size_t i = 0;
@@ -388,7 +385,7 @@ decode_count1_batched(BitReader& reader,
                             }
                             const HuffmanEntry& e = table.decode[peeked];
                             if (e.length == 0 || e.length == 0xFF) {
-                    return std::unexpected(HuffmanError::InvalidCode);  // Descriptive error
+                    return std::unexpected(HuffmanError::InvalidCode);
                 }
                 const std::uint32_t mag =
                     static_cast<std::uint32_t>(e.x) & 0xFu;
@@ -430,7 +427,7 @@ decode_count1_batched(BitReader& reader,
             Count1Quad q{};
             auto read_sign = [&](std::int8_t& slot, bool nz) {
                 if (!nz) { slot = 0; return; }
-                const std::uint32_t s = (bits >> (32 - cursor - 1)) & 1u;
+                const std::uint32_t s = (bits >> (32u - static_cast<std::uint32_t>(cursor) - 1u)) & 1u;
                 slot = count1_sign(s);
                 cursor += 1;
             };
@@ -455,7 +452,7 @@ decode_count1_batched(BitReader& reader,
                 }
                 const HuffmanEntry& e = table.decode[peeked];
         if (e.length == 0 || e.length == 0xFF) {
-            return std::unexpected(HuffmanError::InvalidCode);  // Descriptive error
+            return std::unexpected(HuffmanError::InvalidCode);
         }
         const std::uint32_t mag = static_cast<std::uint32_t>(e.x) & 0xFu;
         const std::size_t width = e.length
@@ -486,7 +483,7 @@ encode_big_values_batched(BitWriter& writer,
                           std::span<const QuantPair> pairs) noexcept
 {
     if (table_index >= kCount1TableA) {
-        return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+        return std::unexpected(HuffmanError::InvalidTableIndex);
     }
     const HuffmanTable& table = get_huffman_table(table_index);
     const std::size_t start = writer.bit_position();
@@ -496,7 +493,8 @@ encode_big_values_batched(BitWriter& writer,
     auto flush = [&]() {
         if (accum_bits > 0) {
             // accum holds the bit sequence right-aligned (low bits
-            // hold the most recently ORed code). BitWriter::write()            // consumes the low `accum_bits` bits directly.
+            // hold the most recently ORed code). BitWriter::write()
+            // consumes the low `accum_bits` bits directly.
             writer.write(static_cast<std::uint32_t>(accum),
                          static_cast<std::uint32_t>(accum_bits));
             accum = 0;
@@ -511,29 +509,22 @@ encode_big_values_batched(BitWriter& writer,
         // max_x + (1<<linbits)-1 via an escape code. Honour the
         // true range so that any region that picked a linbits
         // table via cost estimation can be packed.
-        const std::uint32_t ext_x =
-            (table.linbits > 0) ? ((1u << table.linbits) - 1u) : 0u;
-        const std::uint32_t ext_y =
-            (table.linbits > 0) ? ((1u << table.linbits) - 1u) : 0u;
+        const std::uint32_t ext_x = huffman_ext_max(table.linbits);
+const std::uint32_t ext_y = ext_x;
         if (ax > static_cast<std::uint32_t>(table.max_x) + ext_x
             || ay > static_cast<std::uint32_t>(table.max_y) + ext_y)
         {
-            return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
+            return std::unexpected(HuffmanError::ValueOutOfRange);
         }
         // Escape triggers for values >= max_x (see bit_cost() and
         // encode_pair()), not only for == max_x.
-        const std::uint32_t cx =
-            std::min(ax, static_cast<std::uint32_t>(table.max_x));
-        const std::uint32_t cy =
-            std::min(ay, static_cast<std::uint32_t>(table.max_y));
-        const std::size_t idx =
-            static_cast<std::size_t>(cx) * (table.max_y + 1u) + cy;
+        const std::size_t idx = huffman_flat_index(table, ax, ay);
         if (idx >= table.encode.size()) {
-            return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
+            return std::unexpected(HuffmanError::ValueOutOfRange);
         }
         const HuffmanEncodeEntry& e = table.encode[idx];
         if (e.length == 0) {
-            return std::unexpected(HuffmanError::InvalidCode);  // Descriptive error
+            return std::unexpected(HuffmanError::InvalidCode);
         }
 
         int width = e.length;
@@ -604,6 +595,96 @@ encode_big_values_batched(BitWriter& writer,
 
 namespace {
 
+// ---------------------------------------------------------------------------
+//  Region cost memo — content-addressed, thread-local, EXACT-key.
+// ---------------------------------------------------------------------------
+//  recompress_region() is a pure function of (pairs, original_table, cfg).
+//  Byte-identical regions recur constantly (silence, steady passages, the
+//  same stream analysed by --estimate and then packed by --optimize), so
+//  the batch cost kernels were re-run on identical input.
+//
+//  Correctness: the key stores the EXACT pair values and every field of
+//  RecompressionConfig is compared. A hash collision can only cost a miss,
+//  never a wrong answer — mandatory for a lossless tool.
+//
+//  Thread-safety: thread_local, so the parallel Huffman pass needs no
+//  locking, and results cannot depend on the thread count.
+//
+//  Bounded: regions of <= kCostMemoMaxPairs only, fixed 2-way set-associative
+//  table with one LRU bit per set. No allocation, trivially destructible.
+inline constexpr std::size_t kCostMemoMaxPairs = 64;
+inline constexpr std::size_t kCostMemoSets     = 128;   // 256 entries
+
+struct CostMemoKey {
+    std::uint16_t count{0};
+    std::uint8_t  table{0};
+    RecompressionConfig cfg{};
+    std::array<QuantPair, kCostMemoMaxPairs> pairs{};
+};
+struct CostMemoEntry {
+    bool                used{false};
+    CostMemoKey         key{};
+    RecompressionResult res{};
+};
+struct CostMemo {
+    std::array<CostMemoEntry, kCostMemoSets * 2> e{};
+    std::array<std::uint8_t, kCostMemoSets>      lru{};
+};
+[[nodiscard]] inline CostMemo& cost_memo() noexcept {
+    thread_local CostMemo m;
+    return m;
+}
+[[nodiscard]] inline bool
+cost_cfg_equal(const RecompressionConfig& a,
+               const RecompressionConfig& b) noexcept {
+    return a.brute_force         == b.brute_force
+        && a.keep_original_table == b.keep_original_table
+        && a.use_simd            == b.use_simd
+        && a.max_candidates      == b.max_candidates
+        && a.min_savings         == b.min_savings
+        && a.verify_round_trip   == b.verify_round_trip;
+}
+[[nodiscard]] inline std::size_t
+cost_memo_hash(std::span<const QuantPair> pairs,
+               std::uint8_t table) noexcept {
+    std::uint64_t h = 1469598103934665603ull;
+    auto mix = [&h](std::uint64_t v) noexcept {
+        h ^= v; h *= 1099511628211ull;
+    };
+    mix(pairs.size());
+    mix(table);
+    for (const QuantPair& p : pairs) {
+        mix(static_cast<std::uint16_t>(p.x));
+        mix(static_cast<std::uint16_t>(p.y));
+    }
+    return static_cast<std::size_t>(h);
+}
+[[nodiscard]] inline bool
+cost_memo_hit(const CostMemoEntry& en,
+              std::span<const QuantPair> pairs,
+              std::uint8_t table,
+              const RecompressionConfig& cfg) noexcept {
+    if (!en.used) return false;
+    if (en.key.count != pairs.size() || en.key.table != table) return false;
+    if (!cost_cfg_equal(en.key.cfg, cfg)) return false;
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+        if (en.key.pairs[i] != pairs[i]) return false;
+    }
+    return true;
+}
+inline void cost_memo_store(CostMemoEntry& en,
+                            std::span<const QuantPair> pairs,
+                            std::uint8_t table,
+                            const RecompressionConfig& cfg,
+                            const RecompressionResult& res) noexcept {
+    en.used      = true;
+    en.key.count = static_cast<std::uint16_t>(pairs.size());
+    en.key.table = table;
+    en.key.cfg   = cfg;
+    for (std::size_t i = 0; i < pairs.size(); ++i) en.key.pairs[i] = pairs[i];
+    en.res = res;
+}
+
 [[nodiscard]] inline std::size_t scalar_cost_one(const HuffmanTable& table,
                                                  std::uint32_t       ax,
                                                  std::uint32_t       ay) noexcept
@@ -625,26 +706,45 @@ namespace {
 
 std::size_t
 compute_region_cost_scalar(std::span<const QuantPair> pairs,
-                           const HuffmanTable&        table) noexcept
+const HuffmanTable&        table) noexcept
 {
-    // API-contract: reject oversized input identically to the SIMD
-    // dispatch shim in simd/huffman_dispatch.hpp, so scalar and SIMD
-    // paths agree on the semantic boundary.
-    if (pairs.size() > kMaxBigValues) {
-    return kImpossibleCost;
-    }
-    // Empty encode table (4/14): agree with SIMD kernels even
-    // when pairs is empty (scalar would otherwise return 0).
-    if (table.encode.empty()) {
-    return kImpossibleCost;
-    }
-    std::size_t total = 0;
-    for (const QuantPair& p : pairs) {
-        const std::size_t c = scalar_cost_one(table, p.abs_x(), p.abs_y());
-        if (c == kImpossibleCost) return kImpossibleCost;
-        total += c;
-    }
-    return total;
+// API-contract guards identical to the SIMD dispatch shim.
+if (pairs.size() > kMaxBigValues) {
+return kImpossibleCost;
+}
+if (table.encode.empty()) {
+return kImpossibleCost;
+}
+// LUT fast path: one L1-resident byte load per pair, no encode-grid
+// gather, no per-pair linbits recomputation. Values equal bit_cost()
+// by construction; the fuzz oracle and the LUT unit test pin this.
+if (const std::array<std::uint8_t, 256>* lut = huffman_cost_lut(table)) {
+const std::uint32_t ext = huffman_ext_max(table.linbits);
+const std::uint32_t lim_x = static_cast<std::uint32_t>(table.max_x) + ext;
+const std::uint32_t lim_y = static_cast<std::uint32_t>(table.max_y) + ext;
+std::size_t total = 0;
+for (const QuantPair& p : pairs) {
+const std::uint32_t ax = p.abs_x();
+const std::uint32_t ay = p.abs_y();
+if (MP3PACKER_UNLIKELY(ax > lim_x || ay > lim_y)) {
+return kImpossibleCost;
+}
+const std::uint32_t cx = ax < table.max_x ? ax : table.max_x;
+const std::uint32_t cy = ay < table.max_y ? ay : table.max_y;
+const std::uint8_t c = (*lut)[(cx << 4) | cy];
+if (MP3PACKER_UNLIKELY(c == 0)) return kImpossibleCost;
+total += c;
+}
+return total;
+}
+// Fallback for external/custom tables: per-pair bit_cost reference.
+std::size_t total = 0;
+for (const QuantPair& p : pairs) {
+const std::size_t c = scalar_cost_one(table, p.abs_x(), p.abs_y());
+if (c == kImpossibleCost) return kImpossibleCost;
+total += c;
+}
+return total;
 }
 
 // ============================================================================
@@ -715,8 +815,7 @@ candidate_tables_for(std::span<const QuantPair> pairs) noexcept
         const HuffmanTable& t =
             get_huffman_table(static_cast<std::uint8_t>(i));
         if (t.encode.empty()) continue;
-        const std::uint32_t ext =
-            (t.linbits > 0) ? ((1u << t.linbits) - 1u) : 0u;
+        const std::uint32_t ext = huffman_ext_max(t.linbits);
         if (mx_true > static_cast<std::uint32_t>(t.max_x) + ext) continue;
         if (my_true > static_cast<std::uint32_t>(t.max_y) + ext) continue;
         buf[n++] = static_cast<std::uint8_t>(i);
@@ -753,6 +852,26 @@ HuffmanRecompressor::recompress_region(
         return res;
     }
 
+    // Content-addressed memo: identical (pairs, table, cfg) => identical
+    // result, including the verify_round_trip outcome computed below.
+    CostMemoEntry* memo_slot = nullptr;
+    std::size_t    memo_set  = 0;
+    if (pairs.size() <= kCostMemoMaxPairs) {
+        CostMemo& memo = cost_memo();
+        memo_set = cost_memo_hash(pairs, original_table) % kCostMemoSets;
+        CostMemoEntry* way0 = &memo.e[memo_set * 2];
+        CostMemoEntry* way1 = &memo.e[memo_set * 2 + 1];
+        if (cost_memo_hit(*way0, pairs, original_table, cfg_)) {
+            memo.lru[memo_set] = 0;
+            return way0->res;
+        }
+        if (cost_memo_hit(*way1, pairs, original_table, cfg_)) {
+            memo.lru[memo_set] = 1;
+            return way1->res;
+        }
+        memo_slot = (memo.lru[memo_set] == 0) ? way1 : way0;  // evict LRU way
+    }
+
     auto try_table = [&](std::uint8_t idx) noexcept {
         const HuffmanTable& t = get_huffman_table(idx);
         // Table indices 4 and 14 are unused / empty; 0 is valid. Calling
@@ -773,6 +892,9 @@ HuffmanRecompressor::recompress_region(
         // ISA with wider batch kernels must grow tbl_ptrs /
         // tbl_costs together with this bound.
         constexpr std::size_t kMaxBatchTables = 8;
+        static_assert(simd::max_tables_per_batch(simd::Isa::Avx512)
+                      <= kMaxBatchTables,
+                      "batch capacity must cover the widest ISA kernel");
         const std::size_t batch_size = std::min<std::size_t>(
             simd::max_tables_per_batch(simd::detect_isa()),
             kMaxBatchTables);
@@ -865,6 +987,12 @@ HuffmanRecompressor::recompress_region(
         }
     }
 
+    if (memo_slot != nullptr) {
+        CostMemo& memo = cost_memo();
+        cost_memo_store(*memo_slot, pairs, original_table, cfg_, res);
+        memo.lru[memo_set] = (memo_slot == &memo.e[memo_set * 2]) ? 0 : 1;
+    }
+
     return res;
 }
 
@@ -881,11 +1009,7 @@ HuffmanRecompressor::recompress_count1(
             table_b ? kCount1TableB : kCount1TableA);
         std::size_t bits = 0;
         for (const Count1Quad& q : quads) {
-            const std::uint32_t mag =
-                  ((q.v != 0) ? 8u : 0u)
-                | ((q.w != 0) ? 4u : 0u)
-                | ((q.x != 0) ? 2u : 0u)
-                | ((q.y != 0) ? 1u : 0u);
+            const std::uint32_t mag = q.magnitude();
 
             const HuffmanEncodeEntry& e = t.encode[mag];
             if (e.length == 0) return kImpossibleCost;
@@ -970,7 +1094,7 @@ recompress_frame_huffman(BitReader&                 reader,
             return std::unexpected(redecoded.error());
         }
         if (*redecoded != *decoded) {
-            return std::unexpected(HuffmanError::RoundTripMismatch);  // Descriptive error
+            return std::unexpected(HuffmanError::RoundTripMismatch);
         }
     }
 
@@ -1057,14 +1181,14 @@ decode_big_values_regions(BitReader&              reader,
 {
     std::vector<QuantPair> out;
     try { out.reserve(regs.total_pairs); }
-    catch (...) { return std::unexpected(HuffmanError::OutputBufferTooSmall);}  // Descriptive error
+    catch (...) { return std::unexpected(HuffmanError::OutputBufferTooSmall);}
 
     for (std::size_t r = 0; r < 3; ++r) {
         const std::size_t n = regs.count[r];
         if (n == 0) continue;
         const std::uint8_t ti = regs.table[r];
         if (ti >= kNumHuffmanTables) {
-            return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+            return std::unexpected(HuffmanError::InvalidTableIndex);
         }
         auto rc = decode_big_values(reader, ti, n);
         if (!rc.has_value()) return std::unexpected(rc.error());
@@ -1084,7 +1208,7 @@ decode_big_values_regions_into(BitReader&              reader,
                                std::span<QuantPair>    out) noexcept
 {
     if (out.size() < regs.total_pairs) {
-        return std::unexpected(HuffmanError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(HuffmanError::OutputBufferTooSmall);
     }
     std::size_t cursor = 0;
     for (std::size_t r = 0; r < 3; ++r) {
@@ -1092,7 +1216,7 @@ decode_big_values_regions_into(BitReader&              reader,
         if (n == 0) continue;
         const std::uint8_t ti = regs.table[r];
         if (ti >= kNumHuffmanTables) {
-            return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+            return std::unexpected(HuffmanError::InvalidTableIndex);
         }
         auto rc = simd::dispatch::huffman_decode_big_values(
             reader, ti, n, out.subspan(cursor, n));
@@ -1108,7 +1232,7 @@ encode_big_values_regions(BitWriter&                 writer,
                           std::span<const QuantPair> pairs) noexcept
 {
     if (pairs.size() != regs.total_pairs) {
-        return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
+        return std::unexpected(HuffmanError::ValueOutOfRange);
     }
     const std::size_t start = writer.bit_position();
     std::size_t cursor = 0;
@@ -1118,7 +1242,7 @@ encode_big_values_regions(BitWriter&                 writer,
         if (n == 0) continue;
         const std::uint8_t ti = regs.table[r];
         if (ti >= kNumHuffmanTables) {
-            return std::unexpected(HuffmanError::InvalidTableIndex);  // Descriptive error
+            return std::unexpected(HuffmanError::InvalidTableIndex);
         }
         auto rc = encode_big_values(
             writer, ti, pairs.subspan(cursor, n));

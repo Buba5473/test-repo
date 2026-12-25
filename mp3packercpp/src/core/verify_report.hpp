@@ -1,5 +1,5 @@
 // ============================================================================
-// mp3packercpp — диагностика верификации (MP3PACKER_VERIFY_PATCH_V1)
+// mp3packercpp — диагностика верификации
 // thread_local POD-отчёт о ПЕРВОМ расхождении. Без аллокаций на пути проверки.
 // License: MIT
 // ============================================================================
@@ -44,7 +44,7 @@ void verify_fail(const char* file, int line, const char* ea, const char* eb,
                  VerifyIndex frame, VerifyIndex granule,
                  VerifyIndex channel, VerifyIndex element) noexcept;
 
-/// v2: запись без значений — только текст условия и позиция.
+/// запись без значений — только текст условия и позиция.
 void verify_fail_expr(const char* file, int line, const char* expr,
                       VerifyIndex frame, VerifyIndex granule,
                       VerifyIndex channel, VerifyIndex element) noexcept;
@@ -62,9 +62,10 @@ struct PcmDiff {
 [[nodiscard]] PcmDiff pcm_diff(const short* a, std::size_t na,
                                const short* b, std::size_t nb) noexcept;
 [[nodiscard]] std::size_t format_pcm_diff(const PcmDiff& d, unsigned channels,
-                                          char* buf, std::size_t cap) noexcept;
+unsigned samples_per_frame,
+char* buf, std::size_t cap) noexcept;
 
-/// v2: интроспекция формы PCM-буфера. Покрывает DecodedPcm{.samples},
+/// интроспекция формы PCM-буфера. Покрывает DecodedPcm{.samples},
 /// DecodedPcm{.pcm} и «голый» контейнер сэмплов. Не инстанцируется, если
 /// PCM-хук не вставлен, — нулевая стоимость.
 template <class T>
@@ -103,7 +104,7 @@ inline constexpr bool verify_is_scalar_v =
     std::is_enum_v<std::remove_cvref_t<T>>;
 
 
-/// v2.1: агрегатное сравнение QuantPair раскладываем на .x/.y.
+/// агрегатное сравнение QuantPair раскладываем на .x/.y.
 /// Count1Quad исключаем по наличию .v/.w — его поля проверяются отдельно.
 template <class A, class B>
 [[nodiscard]] bool verify_check_ne(const A& a, const B& b,
@@ -157,7 +158,7 @@ template <class A, class B>
         }                                                                     \
     } while (0)
 
-/// v2: произвольное условие — сообщаем текст выражения и позицию.
+/// произвольное условие — сообщаем текст выражения и позицию.
 #define MP3PACKER_VERIFY_COND_CTX(COND, FR, GR, CH, EL)                        \
     do {                                                                      \
         if (COND) {                                                           \

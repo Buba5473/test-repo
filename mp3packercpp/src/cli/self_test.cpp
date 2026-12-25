@@ -1,4 +1,3 @@
-// MP3PACKER_VERIFY_PATCH_V1: строки FAIL несут адрес расхождения
 // ============================================================================
 //  mp3packercpp — built-in regression self-test (implementation)
 //  ---------------------------------------------------------------------------
@@ -10,6 +9,7 @@
 //  License: MIT
 // ============================================================================
 #include "cli/self_test.hpp"
+#include "cli/args.hpp"
 #include "cli/self_test_corpus.hpp"
 
 #include "core/bit_reservoir.hpp"
@@ -39,6 +39,11 @@
 namespace mp3packer::cli::selftest {
 
 using namespace mp3packer::core;
+
+// The CLI default and the engine default must not drift: a mismatch
+// would produce different corpora for the same --seed.
+static_assert(kDefaultSeed == args::kDefaultSelfTestSeed,
+              "self-test default seed must match the CLI default");
 namespace fs = std::filesystem;
 
 namespace {
@@ -147,11 +152,7 @@ Check check_huffman_tables()
 }
 
 // ---------------------------------------------------------------------------
-//  Tier 0.2 — CRC-16: table-driven vs ISO bit-by-bit reference
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Tier 0.x — Huffman escape parity: scalar vs batched, encode AND decode.
+//  Tier 0.2 — Huffman escape parity: scalar vs batched, encode AND decode.
 //
 // Покрывает пересечение, которое не упражнял ни один инвариант: символ
 // шириной > 32 бит (code + 2*linbits + 2 при linbits=13 -> до 47). Только
@@ -161,7 +162,11 @@ Check check_huffman_tables()
 Check check_huffman_escape_parity()
 {
     const char* kName = "Huffman escape parity (scalar vs batched)";
-    constexpr std::uint8_t kTables[] = {13, 15, 16, 19, 23, 24, 31};
+    // Every linbits table (16..31), not a hand-picked subset: an escape
+    // bug in table 26 must not slip through.
+    constexpr std::uint8_t kTables[] = {13, 15, 16, 17, 18, 19, 20, 21,
+                                        22, 23, 24, 25, 26, 27, 28, 29,
+                                        30, 31};
 
     std::uint32_t seed = 0x12345678u;
     auto next = [&]() noexcept {
@@ -232,6 +237,9 @@ Check check_huffman_escape_parity()
     return ok_check(kName);
 }
 
+// ---------------------------------------------------------------------------
+//  Tier 0.3 — CRC-16: table-driven vs ISO bit-by-bit reference
+// ---------------------------------------------------------------------------
 Check check_crc()
 {
     const char* kName = "CRC-16 vs ISO reference loop";
@@ -334,6 +342,10 @@ Check check_sfb()
     if (kSfbLong44[16] == kSfbLong48[16]) {
         return fail_check(kName, "44.1 and 48 kHz layouts must differ");
     }
+    if (sfb_long_44k().data() != kSfbLong44.data()
+        || kSfbLong.data() != kSfbLong44.data()) {
+        return fail_check(kName, "legacy 44.1k aliases must alias kSfbLong44");
+    }
     return ok_check(kName);
 }
 
@@ -364,9 +376,16 @@ Check check_reservoir()
     if (!ranged.has_value() || ranged->size() != out->size()) {
         return fail_check(kName, "solve_reservoir_range divergence");
     }
+    // Generic preallocated-output overload (solve_reservoir_into).
+    std::vector<FrameOutput> into_out(in.size());
+    auto into_rc = solve_reservoir_into(in, into_out, rc);
+    if (!into_rc.has_value()
+        || !std::equal(into_out.begin(), into_out.end(), out->begin())) {
+        return fail_check(kName, "solve_reservoir_into divergence");
+    }
     const auto& o2 = (*out)[2];
     if (o2.borrowed_bits.value == 0 || (o2.borrowed_bits.value & 7u) != 0
-        || o2.borrowed_bits.value > kMaxMainDataBegin * 8u) {
+        || o2.borrowed_bits.value > kMaxReservoirBits) {
         return fail_check(kName, "borrow must be nonzero, byte-aligned, bounded");
     }
     in[0].forces_flush = true;
@@ -380,6 +399,27 @@ Check check_reservoir()
     bad[0].slot_bits      = BitCount{100};
     if (BitReservoirSolver{}.can_satisfy(std::span<const FrameInput>{bad})) {
         return fail_check(kName, "infeasible plan accepted");
+    }
+    // Flush policies (-r / -z / --streamable) drain the pool after every
+    // frame: a plan feasible under maximal carryover can be infeasible
+    // under flush. can_satisfy() must model the SAME policy as solve().
+    {
+        std::vector<FrameInput> fl(2);
+        fl[0].main_data_bits = BitCount{100};
+        fl[0].slot_bits      = BitCount{1200};
+        fl[1].main_data_bits = BitCount{1600};
+        fl[1].slot_bits      = BitCount{1200};
+        ReservoirConfig fc;
+        fc.maximize_carryover     = false;
+        fc.prefer_immediate_flush = true;
+        if (BitReservoirSolver{fc}.can_satisfy(
+                std::span<const FrameInput>{fl})) {
+            return fail_check(kName, "flush preflight must reject the borrow");
+        }
+        if (!BitReservoirSolver{ReservoirConfig{}}.can_satisfy(
+                std::span<const FrameInput>{fl})) {
+            return fail_check(kName, "maximizing preflight must accept it");
+        }
     }
     return ok_check(kName);
 }
@@ -399,7 +439,11 @@ Check check_prefix_sums()
     if (std::thread::hardware_concurrency() < 2) {
         return skip_check(kName, "single-core host: threaded path cannot fire");
     }
-    const usize n = 131072;
+    const usize nthr = std::min<usize>(std::thread::hardware_concurrency(), 8);
+    const usize n = threaded_prefix_sum_threshold(nthr ? nthr : 1);
+    if (n > kMaxWindowFrames) {
+        return skip_check(kName, "threshold exceeds the prefix-sum window");
+    }
     std::vector<FrameInput> in(n);
     for (auto& f : in) {
         f.main_data_bits = BitCount{100};
@@ -423,6 +467,22 @@ Check check_prefix_sums()
     for (usize i = 0; i < n; ++i) {
         if (pa.surplus[i] != pb.surplus[i] || pa.need[i] != pb.need[i]) {
             return fail_check(kName, "divergence at index " + std::to_string(i));
+        }
+    }
+    // Threaded + SIMD: phase 1 runs the AVX2 local scan, phase 3 a
+    // vectorised saturating offset add. Pin both against the scalar walk.
+    ReservoirConfig c; c.use_threads = true; c.use_simd = true;
+    BitReservoirSolver s3{c};
+    s3.compute_prefix_sums(in);
+    const auto pc = s3.last_prefix_sums();
+    if (!s3.prefix_sums_available()
+        || s3.last_stats().prefix_sum_failures != 0) {
+        return fail_check(kName, "threaded+SIMD prefix sums unavailable");
+    }
+    for (usize i = 0; i < n; ++i) {
+        if (pa.surplus[i] != pc.surplus[i] || pa.need[i] != pc.need[i]) {
+            return fail_check(kName,
+                "threaded+SIMD divergence at " + std::to_string(i));
         }
     }
     return ok_check(kName);
@@ -506,6 +566,30 @@ Check check_simd_active()
         if (fast != slow) {
             return fail_check(name, "table " + std::to_string(t));
         }
+        // Batch oracle: pins the permute fast-path AND the masked tail
+        // (np = 10 exercises the partial 16-lane block). Previously the
+        // batch path had no oracle at all.
+        const std::size_t nb = std::min<std::size_t>(
+            8, simd::max_tables_per_batch(simd::detect_isa()));
+        const HuffmanTable* ptrs[8] = {};
+        for (std::size_t k = 0; k < nb; ++k)
+            ptrs[k] = &get_huffman_table(static_cast<u8>((t + k) % 32));
+        for (std::size_t np : {pairs.size(), std::size_t{10}}) {
+            const auto probe = std::span<const QuantPair>{pairs.data(), np};
+            std::size_t got[8] = {}, ref[8] = {};
+            const auto ts = std::span<const HuffmanTable*>{ptrs, nb};
+            const auto gi = simd::dispatch::compute_region_cost_batch(
+                probe, ts, std::span<std::size_t>{got, nb});
+            const auto wi = compute_region_cost_batch_scalar(
+                probe, ts, std::span<std::size_t>{ref, nb});
+            for (std::size_t k = 0; k < nb; ++k) {
+                if (got[k] != ref[k]) {
+                    return fail_check(name, "batch cost table "
+                        + std::to_string(t) + " slot " + std::to_string(k));
+                }
+            }
+            if (gi != wi) return fail_check(name, "batch best index");
+        }
     }
     return ok_check(name);
 }
@@ -513,40 +597,57 @@ Check check_simd_active()
 Check check_simd_cross()
 {
     const char* kName = "SIMD cross-ISA parity";
-#ifdef NDEBUG
-    return skip_check(kName, "force_isa is a no-op in Release builds");
-#else
-    const bool sse = simd::has_isa(simd::Isa::Sse41);
-    const bool avx2 = simd::has_isa(simd::Isa::Avx2);
-    const bool avx512 = simd::has_isa(simd::Isa::Avx512);
+    // Use the raw CPU capability, independent of the testing override:
+    // force_isa() is a no-op under NDEBUG, but the kernels can be called
+    // directly, so this comparison also runs in Release.
+    const simd::Isa cpu = simd::detect_cpu_isa();
     const auto pairs = parity_pairs(23, 4242);
-    (void)simd::testing::force_isa(simd::Isa::Scalar);
     std::vector<std::pair<u8, usize>> ref;
     for (u8 t = 0; t < 32; ++t) {
         const auto& tbl = get_huffman_table(t);
         if (tbl.encode.empty()) continue;
-        ref.emplace_back(t, simd::dispatch::compute_region_cost(pairs, tbl));
+        ref.emplace_back(t, compute_region_cost_scalar(pairs, tbl));
     }
-    for (const auto& [isa, avail] : {
-             std::pair{simd::Isa::Sse41, sse},
-             std::pair{simd::Isa::Avx2, avx2},
-             std::pair{simd::Isa::Avx512, avx512}}) {
-        if (!avail) continue;
-        (void)simd::testing::force_isa(isa);
+    const auto probe = std::span<const QuantPair>{pairs.data(), 10};
+    bool any = false;
+#if MP3PACKER_HAS_SSE41_KERNELS
+    if (cpu >= simd::Isa::Sse41) {
+        any = true;
         for (const auto& [t, expect] : ref) {
-            if (simd::dispatch::compute_region_cost(
-                    pairs, get_huffman_table(t)) != expect) {
-                simd::testing::clear_force();
-                return fail_check(kName, std::string(simd::isa_name(isa)));
-            }
+            if (simd::compute_region_cost_sse41(pairs, get_huffman_table(t)) != expect)
+                return fail_check(kName, "sse4.1 table " + std::to_string(t));
         }
+        if (simd::compute_region_cost_sse41(probe, get_huffman_table(23))
+            != compute_region_cost_scalar(probe, get_huffman_table(23)))
+            return fail_check(kName, "sse4.1 partial block");
     }
-    simd::testing::clear_force();
-    if (simd::testing::is_forced()) {
-        return fail_check(kName, "override leaked");
-    }
-    return ok_check(kName);
 #endif
+#if MP3PACKER_HAS_AVX2_KERNELS
+    if (cpu >= simd::Isa::Avx2) {
+        any = true;
+        for (const auto& [t, expect] : ref) {
+            if (simd::compute_region_cost_avx2(pairs, get_huffman_table(t)) != expect)
+                return fail_check(kName, "avx2 table " + std::to_string(t));
+        }
+        if (simd::compute_region_cost_avx2(probe, get_huffman_table(23))
+            != compute_region_cost_scalar(probe, get_huffman_table(23)))
+            return fail_check(kName, "avx2 partial block");
+    }
+#endif
+#if MP3PACKER_HAS_AVX512_KERNELS
+    if (cpu >= simd::Isa::Avx512) {
+        any = true;
+        for (const auto& [t, expect] : ref) {
+            if (simd::compute_region_cost_avx512(pairs, get_huffman_table(t)) != expect)
+                return fail_check(kName, "avx-512 table " + std::to_string(t));
+        }
+        if (simd::compute_region_cost_avx512(probe, get_huffman_table(23))
+            != compute_region_cost_scalar(probe, get_huffman_table(23)))
+            return fail_check(kName, "avx-512 partial block");
+    }
+#endif
+    if (!any) return skip_check(kName, "no SIMD kernel available on this host");
+    return ok_check(kName);
 }
 
 // ---------------------------------------------------------------------------
@@ -813,11 +914,11 @@ void run_case(const Case& c, const Config& cfg, Report& rep)
         fail(std::string("repack: ") + std::string(to_string(r2.error())));
         return;
     }
-    if (r2->output.size() > r1->output.size()) {
-        fail("non-idempotent: " + std::to_string(r1->output.size())
-             + " -> " + std::to_string(r2->output.size()));
-        return;
-    }
+    if (r2->output != r1->output) {
+fail("non-idempotent bytes: " + std::to_string(r1->output.size())
++ " -> " + std::to_string(r2->output.size()));
+return;
+}
 
     // Determinism: serial vs parallel must be byte-identical.
     trace("[self-test] stage: optimize-threads4", nullptr);
@@ -841,10 +942,33 @@ void run_case(const Case& c, const Config& cfg, Report& rep)
             return;
         }
         Mp3Parser sp{};
-        if (!sp.parse(ByteView{rs->output}).has_value()) {
-            fail("streamed output does not re-parse");
-            return;
-        }
+if (!sp.parse(ByteView{rs->output}).has_value()) {
+fail("streamed output does not re-parse");
+return;
+}
+// Re-parse alone is not enough: a chunk-boundary reservoir flush could
+// silently change the layout on a second pass.
+Mp3Optimizer opt_s2{config_for(c, cfg, 1, false)};
+auto rs2 = opt_s2.optimize(ByteView{rs->output});
+if (!rs2.has_value() || rs2->output != rs->output) {
+    fail("streamed output is not idempotent");
+    return;
+}
+// Chunk boundaries flush the reservoir; verify the streamed
+// output against the decoder too, not just structurally.
+if (rep.pcm_ran) {
+auto sa = decode_mp3_to_pcm16(ByteView{c.input});
+auto sb = decode_mp3_to_pcm16(ByteView{rs->output});
+if (sa.has_value() && sb.has_value()
+&& !sa->samples.empty() && !sb->samples.empty()) {
+++rep.pcm_checked;
+if (sa->samples != sb->samples) {
+++rep.pcm_failed;
+fail("streamed PCM mismatch");
+return;
+}
+}
+}
     }
 
     if (rep.pcm_ran) {
@@ -862,8 +986,10 @@ void run_case(const Case& c, const Config& cfg, Report& rep)
                 const auto sb = ::mp3packer::core::pcm_samples_of(*b);
                 const auto pd = ::mp3packer::core::pcm_diff(
                     sa.data(), sa.size(), sb.data(), sb.size());
+                const unsigned spf =
+                    (a->sample_rate > 0 && a->sample_rate <= 24000) ? 576u : 1152u;
                 const std::size_t pn = ::mp3packer::core::format_pcm_diff(
-                    pd, ::mp3packer::core::pcm_channels_of(*a),
+                    pd, ::mp3packer::core::pcm_channels_of(*a), spf,
                     pbuf, sizeof pbuf);
                 if (const char* dmp = std::getenv("MP3PACKER_SELFTEST_DUMP_PCM");
                     dmp != nullptr && dmp[0] == '1') {
@@ -926,8 +1052,9 @@ void run_corpus_dir(const Config& cfg, Report& rep)
         if (rep.cases_failed > before_fail
             && rep.cases_passed == before_pass) {
             const auto& msg = rep.failures.back();
-            if (msg.find("parse:") != std::string::npos
-                || msg.find("optimize:") != std::string::npos) {
+            // Only a SOURCE parse failure means "broken input". An
+            // optimize failure on a cleanly parsed file is a real bug.
+            if (msg.find("parse:") != std::string::npos) {
                 --rep.cases_failed;
                 ++rep.cases_skipped;
                 rep.failures.pop_back();
@@ -983,7 +1110,9 @@ Check check_bit_io_buffered()
     BitReaderBuffered b{std::span<const u8>{src}};
     for (int i = 0; i < 40; ++i) {
         const u32 n = 1 + rng.below(32);
-        if (a.bits_remaining() < n || b.bits_remaining() < n) break;
+        if (a.bits_remaining() != b.bits_remaining())
+            return fail_check(kName, "bits_remaining divergence");
+        if (a.bits_remaining() < n) break;
         if (a.read(n) != b.read(n)) return fail_check(kName, "read divergence");
         if (a.bit_position() != b.bit_position())
             return fail_check(kName, "position divergence");
@@ -1219,6 +1348,25 @@ Check check_xing_wrapper_api()
         MutableByteView{buf2}, 0, false, 10, 4000, toc_span,
         ByteView{audio}, lc);
     if (!n2.has_value()) return fail_check(kName, "MusicCRC overload");
+    XingHeaderFull xr{};
+    xr.is_info     = false;
+    xr.has_frames  = lc.include_frame_count;
+    xr.has_bytes   = lc.include_byte_count;
+    xr.has_toc     = lc.include_toc;
+    xr.has_quality = lc.include_quality;
+    xr.frame_count = 10;
+    xr.byte_count  = 4000;
+    xr.lame = make_lame_tag(lc, 10, 4000);
+    xr.lame->music_crc = compute_music_crc(ByteView{audio});
+    finalize_lame_tag(*xr.lame);
+    std::array<u8, 512> ref2{};
+    auto m2 = write_xing_header(MutableByteView{ref2}, 0, xr, lc);
+    if (!m2.has_value() || *m2 != *n2
+        || !std::equal(buf2.begin(),
+                       buf2.begin() + static_cast<std::ptrdiff_t>(*n2),
+                       ref2.begin())) {
+        return fail_check(kName, "MusicCRC overload divergence");
+    }
     return ok_check(kName);
 }
 
@@ -1256,7 +1404,7 @@ Report run(const Config& cfg)
         // printed on stderr.
         const std::pair<const char*, Check (*)()> kInvariants[] = {
             {"huffman_tables", &check_huffman_tables},
-            {"huffman_tables", &check_huffman_escape_parity},
+            {"huffman_escape_parity", &check_huffman_escape_parity},
             {"crc",            &check_crc},
             {"bit_io",         &check_bit_io},
             {"sfb",            &check_sfb},

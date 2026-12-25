@@ -34,7 +34,11 @@ static void BM_HeaderRoundTrip(benchmark::State& state) {
     for (auto _ : state) {
         const auto word = h.to_u32();
         auto parsed = FrameHeader::from_u32(word);
-        benchmark::DoNotOptimize(parsed);
+        if (!parsed.has_value()) {
+            state.SkipWithError("header round-trip rejected a valid header");
+            return;
+        }
+        benchmark::DoNotOptimize(parsed->bitrate_idx);
     }
 }
 

@@ -38,10 +38,10 @@
 //  The parser is designed to work on a whole-file buffer. For very
 //  large files (>= 4 GiB) or streaming sources, use `parse_chunked()`:
 //  it emits frames in chunks and lets the caller bound peak memory.
-//  The sliding reservoir is O(1); the arena still keeps a few
-//  scalefactor bytes per parsed frame. A full
-//  `parse()` output is proportional to the input size (one
-//  DecodedFrame per audio frame).
+//  The sliding reservoir is O(1). Between non-final chunks the arena is
+//  reclaimed, so a caller that consumes each chunk inside the callback
+//  keeps peak memory O(chunk). A full `parse()` output is proportional
+//  to the input size (one DecodedFrame per audio frame).
 //
 //  Bit reservoir handling
 //  ----------------------
@@ -294,6 +294,11 @@ struct ParseConfig {
     /// If true, the parser also decodes scalefactors into their integer
     /// values. If false, only the raw scalefactor bits are kept.
     bool decode_scalefactors{true};
+    /// Header/side-info-only fast path for prescan passes: skips scalefactor
+    /// bit preservation, Huffman decode and CRC verify, but keeps side info
+    /// (part2_3_length) and reservoir continuity so measure_frame() stays
+    /// accurate. Frames produced this way are for measurement only.
+    bool lightweight{false};
     
     /// Optional atomic flag for mid-parse cancellation. If non-null,
     /// the parser checks it at every frame boundary and returns
@@ -307,7 +312,10 @@ struct ParseConfig {
 
 struct ParseStats {
     usize    frames_parsed{0};
-    usize    frames_skipped{0};      ///< e.g. XING/VBRI header frames
+    usize    frames_skipped{0};      ///< damaged frames skipped (tolerant mode)
+    /// XING/VBRI metadata frames consumed before the first audio frame.
+    /// Tracked separately so diagnostics do not report them as corruption.
+    usize    metadata_frames{0};
     /// Sum of audio frame_bytes() actually consumed (excludes ID3v2,
     /// trailing tags and skipped gaps).
     usize    bytes_consumed{0};
@@ -360,7 +368,7 @@ struct ParsedStream {
     /// XING / VBRI header frames are *not* included here (they are metadata).
     std::vector<DecodedFrame> frames;
     
-    /// Арена, владеющая данными всех кадров .
+    /// Арена, владеющая данными всех кадров.
     /// unique_ptr гарантирует стабильный адрес объекта арены при
     /// перемещении ParsedStream, поэтому ArenaRef и указатели в
     /// DecodedFrame остаются валидными.
@@ -437,9 +445,10 @@ std::optional<ApeTag>     ape;
     std::unique_ptr<FrameArena> arena;
 };
 
-/// Callback for Mp3Parser::parse_chunked(). Receives ownership of
-/// the chunk buffer (`frames` may be large; callers should move
-/// elements out or process in place). `is_last=true` is delivered
+/// Callback for Mp3Parser::parse_chunked(). Receives ownership of the
+/// chunk buffer. CONTRACT: the frames must be fully consumed BEFORE the
+/// callback returns — after a non-final chunk the parser reclaims the
+/// arena, so any retained DecodedFrame would dangle. `is_last=true` is delivered
 /// exactly once, at the end (possibly with an empty chunk when the
 /// final data frame landed exactly on a chunk boundary).
 /// Return `false` to abort parsing; parse_chunked will return

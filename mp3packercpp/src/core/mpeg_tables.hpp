@@ -125,8 +125,12 @@ frame_bytes(MpegVersion    v,
     // static_cast был useless. Оставляем явное расширение
     // только для 32-битных платформ через u64-промежуточное.
     const std::uint64_t base = num / sample_rate_hz;
-    if (base > static_cast<std::uint64_t>(
-            std::numeric_limits<std::size_t>::max())) return 0;
+    // -Wuseless-cast: on 64-bit targets size_t == uint64_t makes the
+    // cast a no-op; keep the overflow guard only where it can fire.
+    if constexpr (sizeof(std::size_t) < sizeof(std::uint64_t)) {
+        if (base > static_cast<std::uint64_t>(
+                std::numeric_limits<std::size_t>::max())) return 0;
+    }
     return static_cast<std::size_t>(base) + (padding ? 1u : 0u);
 }
 
@@ -136,9 +140,13 @@ frame_bytes(MpegVersion    v,
 [[nodiscard]] constexpr std::size_t
 frame_overhead_bytes(MpegVersion v, ChannelMode m) noexcept
 {
+    // Canonical side-info sizes (frame_packer.hpp) — no second copy of
+    // the 17/32/9/17 table here.
     const std::size_t si = (v == MpegVersion::Mpeg1)
-        ? ((m == ChannelMode::Mono) ? 17u : 32u)
-        : ((m == ChannelMode::Mono) ?  9u : 17u);
+        ? ((m == ChannelMode::Mono) ? kSideInfoBytesMpeg1Mono
+                                    : kSideInfoBytesMpeg1Stereo)
+        : ((m == ChannelMode::Mono) ? kSideInfoBytesMpeg2Mono
+                                    : kSideInfoBytesMpeg2Stereo);
     return 4u + si;
 }
 

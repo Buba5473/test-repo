@@ -3,48 +3,12 @@
 //  ---------------------------------------------------------------------------
 //  This translation unit implements the `mp3packer` executable.
 //
-//  Usage:
-//      mp3packer [options] input.mp3 [-o output.mp3]
-//      mp3packer [options] /music/library/ [-o /optimized/]
+//  Usage, modes, options and exit codes are documented in ONE place:
+//  the HelpText entry of cli/i18n.cpp (EN + RU), rendered by --help.
+//  This banner deliberately does not duplicate that text — the previous
+//  third copy drifted from the real option table (kOptionRules).
 //
-//  Modes (mutually exclusive):
-//      --optimize          Lossless optimize (default)
-//      --cbr <kbps>        Convert to CBR at the given bitrate
-//      --vbr               Convert to VBR (best-effort, smallest file)
-//      --recompress        Huffman-only recompression (no bitrate change)
-//      --analyze           Analyze and print statistics; no output written
-//      --estimate          Estimate savings without producing output
-//
-//  Common options:
-//      -o, --output PATH   Output file or directory
-//      -b, --min-bitrate N Enforce a minimum bitrate of N kbps
-//      -r                  Push data into previous frames (streamable)
-//      -R                  Push data into future frames (smallest)
-//      -f, --force         Overwrite output if it exists
-//      --skip-existing     Skip files whose output already exists
-//      --delete-input      Delete input file after successful processing
-//      --recursive         Recurse into subdirectories (default)
-//      --no-recursive      Only process files in the top directory
-//      --jobs N            Number of worker threads (batch mode)
-//      --threads N         Alias for --jobs
-//      -v, --verbose       Verbose output (per-frame stats at -vv)
-//      -q, --quiet         Suppress all non-error output
-//      --no-id3            Drop ID3v2 / ID3v1 tags from output
-//      --no-xing           Do not write a XING header for VBR output
-//      --dry-run           Same as --estimate
-//      --version           Print version and exit
-//      -h, --help          Print this help and exit
-//
-//  Exit codes:
-//      0   success
-//      1   invalid arguments
-//      2   input file error
-//      3   parse error
-//      4   optimization error
-//      5   output file error
-//      6   cancelled by user
-//      7   internal error
-//      8   partial failure (batch mode: some files failed)
+//  Exit-code constants: enum ExitCode below; --help prints their meaning.
 //
 //  License: MIT
 // ============================================================================
@@ -234,27 +198,21 @@ void print_version(int verbosity)
 [[nodiscard]] inline bool
 is_null_output_path(const fs::path& p) noexcept
 {
-    const std::string s = p.string();
-    auto ieq = [](const std::string& a, const char* b) {
-        if (a.size() != std::strlen(b)) return false;
-        for (std::size_t i = 0; i < a.size(); ++i) {
-            char c = a[i];
-            if (c >= 'A' && c <= 'Z')
-                c = static_cast<char>(c - 'A' + 'a');
-            if (c != b[i]) return false;
-        }
-        return true;
-    };
-    return ieq(s, "nul") || ieq(s, "nul:") || s == "/dev/null";
+    namespace upath = mp3packer::platform::upath;
+    const std::string s = upath::to_utf8_string(p);
+return upath::ascii_iequals(s, "nul")
+    || upath::ascii_iequals(s, "nul:")
+    || s == "/dev/null";
 }
 
 [[nodiscard]] inline mp3packer::core::file_io::WriteResult
-write_file(const fs::path& path, ByteView data, bool overwrite)
+write_file(const fs::path& path, ByteView data, bool overwrite,
+           bool sync_data = true)
 {
     if (is_null_output_path(path)) {
         return mp3packer::core::file_io::WriteResult{true, {}};
     }
-    return mp3packer::core::file_io::write_file_bytes(path, data, overwrite);
+    return mp3packer::core::file_io::write_file_bytes(path, data, overwrite, sync_data);
 }
 
 // ============================================================================
@@ -267,6 +225,25 @@ default_output_path(const fs::path& input)
     // Shared with DirProcessor::compute_output_path().
 return mp3packer::platform::upath::replace_extension(
 input, kDefaultOutputSuffix);
+}
+
+/// ONE output-path resolution for the single-file driver: pick the
+/// requested (or default) path, then validate/sanitize it. Shared by
+/// the early --skip-existing probe and the actual write, so the two
+/// can never disagree about which file they mean.
+[[nodiscard]] fs::path
+resolve_single_output_path(const CliOptions& cli)
+{
+    fs::path out = cli.output_path.has_value()
+        ? *cli.output_path
+        : default_output_path(cli.input_path);
+    if (auto vrc = mp3packer::platform::upath::validate_for_creation(out);
+        !vrc.has_value())
+    {
+        if (auto san = mp3packer::platform::upath::sanitize_path(out);
+            san.has_value()) out = *san;
+    }
+    return out;
 }
 
 // ============================================================================
@@ -350,7 +327,6 @@ private:
             std::print("[{}] {}/{} frames, ratio {:.3f}, {:.1f}s",
                        info.stage, info.frame_index, info.frame_count,
                        info.compression_ratio, elapsed_s);
-            // Byte counters were populated but never rendered.
             if (verbosity_ >= 2) {
                 std::print(", in {} B, out {} B",
                            info.input_bytes_consumed,
@@ -461,10 +437,9 @@ build_optimizer_config(const CliOptions& cli)
     cfg.enable_huffman_recompression = (cli.mode != CliMode::Analyze);
     cfg.enable_frame_shrinking = cli.shrink_frames
     && (cli.mode == CliMode::Optimize || cli.mode == CliMode::Estimate);
-    cfg.huffman.brute_force          = true;
     cfg.huffman.use_simd             = true;
     cfg.huffman.min_savings          = 8;
-    // --max-candidates revives the pruned candidate path
+    // --max-candidates selects the pruned candidate path
     // (candidate_tables_for + RecompressionConfig::max_candidates).
     cfg.huffman.brute_force    = (cli.huffman_max_candidates == 0);
     cfg.huffman.max_candidates = cli.huffman_max_candidates;
@@ -483,7 +458,9 @@ build_optimizer_config(const CliOptions& cli)
     cfg.parse.decode_huffman      = true;
     // -vv decodes scalefactor values so --verify compares them instead of
     // trivially matching two empty arrays.
-    cfg.parse.decode_scalefactors = (cli.verbosity >= 2);
+    // --verify must compare real scalefactor values, not two empty
+// arrays: enable decoding for verification regardless of -vv.
+cfg.parse.decode_scalefactors = (cli.verbosity >= 2) || cli.verify_round_trip;
     cfg.parse.tolerate_bad_frames =
         cli.tolerate_bad_frames
         || cli.repair
@@ -590,6 +567,27 @@ build_optimizer_config(const CliOptions& cli)
     }
 
     return cfg;
+}
+
+// ============================================================================
+//  Batch config assembly (shared by --optimize and --estimate)
+// ============================================================================
+//  Both directory drivers previously open-coded the same traversal flags,
+//  optimizer config and cancellation wiring. Inner (frame-level) threading
+//  starts disabled: the batch already parallelises across files, and
+//  DirProcessor::run_parallel_workers raises it per-file when the batch
+//  holds fewer files than cores.
+[[nodiscard]] DirProcessorConfig
+base_dir_config(const CliOptions& cli)
+{
+    DirProcessorConfig dcfg;
+    dcfg.recursive         = cli.recursive;
+    dcfg.follow_symlinks   = cli.follow_symlinks;
+    dcfg.include_hidden    = cli.include_hidden;
+    dcfg.optimizer         = build_optimizer_config(cli);
+    dcfg.optimizer.threads = 1;
+    dcfg.cancel_flag       = &g_cancel_requested;
+    return dcfg;
 }
 
 // ============================================================================
@@ -1065,11 +1063,11 @@ run_seek_toc(const CliOptions& cli, ByteView input)
 
     if (!parsed_rc->xing.has_value()) {
         print_error(i18n::tr(i18n::Str::ErrSeekTocNoXing));
-        return kExitUsage;
+        return kExitInputError;
     }
     if (!parsed_rc->xing->has_toc) {
         print_error(i18n::tr(i18n::Str::ErrSeekTocNoToc));
-        return kExitUsage;
+        return kExitInputError;
     }
 
     const std::span<const u8, kSeekTocSize> toc{parsed_rc->xing->toc};
@@ -1149,10 +1147,12 @@ run_verify_xing(const CliOptions& cli, ByteView input)
     // No XING found: report VBRI or LAME presence before giving up.
     for (usize i = 0; i + 4 <= limit; ++i) {
         if (is_vbri_at(input, i)) {
-            if (cli.verbosity >= 0) {
-                std::print("VBRI @ offset {}: (Fraunhofer, not XING)\n", i);
-            }
-            return kExitOk;
+if (cli.verbosity >= 0) {
+std::print("VBRI @ offset {}: (Fraunhofer, not XING)\n", i);
+}
+// --verify-xing asserts a XING/Info header specifically;
+// VBRI is not a substitute success.
+return kExitInputError;
         }
     }
     for (usize i = 0; i + 4 <= limit; ++i) {
@@ -1213,12 +1213,9 @@ run_validate(const CliOptions& cli, ByteView input)
     const ParsedStream& meta = has_parse_error ? *tolerant : *strict_rc;
 
     const usize total_frames = meta.frames.size();
-    // frames_skipped also counts XING/VBRI metadata frames — not corruption.
-    const usize meta_frames = (meta.xing.has_value() ? 1u : 0u)
-                            + (meta.vbri.has_value() ? 1u : 0u);
-    const usize skipped_raw = meta.stats.frames_skipped;
-    const usize corrupted =
-        skipped_raw > meta_frames ? skipped_raw - meta_frames : 0u;
+    // ParseStats::frames_skipped counts only damaged frames; XING/VBRI
+    // metadata frames are tracked separately (ParseStats::metadata_frames).
+    const usize corrupted = meta.stats.frames_skipped;
     const usize skipped_bytes    = meta.stats.bytes_skipped_bad;
     const usize trailing_garbage = meta.stats.trailing_garbage_bytes;
     // Shared CBR/ABR/VBR classifier: ParseStats::is_cbr is a coarse
@@ -1249,7 +1246,8 @@ run_validate(const CliOptions& cli, ByteView input)
         const u64 spf = (meta.stats.version == MpegVersion::Mpeg1) ? 1152ull : 576ull;
             const u64 samples = static_cast<u64>(total_frames) * spf;
             avg_kbps = static_cast<u32>(
-                (audio_bytes * 8ull * static_cast<u64>(meta.stats.sample_rate_hz))
+                (audio_bytes * 8ull * static_cast<u64>(meta.stats.sample_rate_hz)
+                 + samples * 500ull)
                 / (samples * 1000ull));
     }
     const u32 dur_total = static_cast<u32>(duration_s);
@@ -1261,8 +1259,7 @@ run_validate(const CliOptions& cli, ByteView input)
     if (cli.verbosity >= 0) {
         std::print("{}\n", i18n::trf(
             i18n::Str::MsgValidateTitle, display_path(cli.input_path)));
-        std::print("{}\n", i18n::trf(
-            i18n::Str::MsgValidateFrames, total_frames));
+        std::print("{}\n", i18n::trf(i18n::Str::MsgValidateFrames, total_frames + corrupted));
         std::print("{}\n", i18n::trf(
             i18n::Str::MsgValidateValidFrames, total_frames));
         std::print("{}\n", i18n::trf(
@@ -1330,9 +1327,25 @@ run_validate(const CliOptions& cli, ByteView input)
 }
 
 [[nodiscard]] int
-run_optimize_single(const CliOptions& cli, ByteView input)
+run_optimize_single(const CliOptions& cli, ByteView input,
+                    file_io::MappedFile* mapped = nullptr)
 {
     auto cfg = build_optimizer_config(cli);
+
+    // --skip-existing: check BEFORE running the pipeline (the batch path
+    // already does this). Previously the whole optimize ran and its result
+    // was thrown away. Semantics unchanged: only when --force is absent.
+    if (cli.skip_existing && !cli.force_overwrite) {
+        const fs::path probe = resolve_single_output_path(cli);
+        std::error_code skip_ec;
+        if (fs::exists(probe, skip_ec) && !skip_ec) {
+            if (cli.verbosity >= 0) {
+                std::print("{}\n", i18n::trf(
+                    i18n::Str::MsgBatchSkipped, display_path(probe)));
+            }
+            return kExitOk;
+        }
+    }
 
     ProgressPrinter printer{cli.verbosity};
 
@@ -1391,6 +1404,12 @@ run_optimize_single(const CliOptions& cli, ByteView input)
     }
 
     auto& result = *result_rc;
+    if (cli.verbosity >= 2 && result.written_xing.has_value()) {
+        std::print("{}\n", i18n::trf(i18n::Str::MsgStreamXing,
+            result.written_xing->is_info ? "Info" : "Xing",
+            result.written_xing->frame_count,
+            result.written_xing->byte_count));
+    }
     // Full pipeline ran; report but never touch the filesystem.
     if (cli.dry_run) {
         if (cli.verbosity >= 0) {
@@ -1402,49 +1421,22 @@ run_optimize_single(const CliOptions& cli, ByteView input)
     }
 
     // ---- Determine output path -------------------------------------------
-    fs::path out_path = cli.output_path.has_value()
-        ? *cli.output_path
-        : default_output_path(cli.input_path);
+    fs::path out_path = resolve_single_output_path(cli);
 
     // Lexical case-insensitive pre-check (handles Windows / macOS
     // filesystems where "foo.mp3" and "FOO.mp3" alias the same file).
     // fs::equivalent below catches hard links and symlinks; this catches
     // the cheaper case first.
-    if (cli.verbosity >= 0
+    if (cli.verbosity >= 0 && !cli.force_overwrite
         && mp3packer::platform::upath::paths_equal(out_path, cli.input_path))
     {
         std::print(stderr, "{}\n",
                    i18n::tr(i18n::Str::WarnOutputEqualsInput));
     }
 
-    // Validate/sanitize against the current platform. On failure we
-    // keep the original path and let write_file report the error;
-    // sanitization only kicks in when the path is structurally
-    // invalid (reserved names on Windows, invalid UTF-8, etc.).
-    if (auto vrc = mp3packer::platform::upath::validate_for_creation(
-            out_path);
-        !vrc.has_value())
-    {
-        auto san = mp3packer::platform::upath::sanitize_path(out_path);
-        if (san.has_value()) out_path = *san;
-    }
-
-    // ---- single-file --skip-existing ------------------------------
-    //  Same semantics as batch: only when --force is absent.
-    //  Reuses MsgBatchSkipped for the report.
-    if (cli.skip_existing && !cli.force_overwrite) {
-        std::error_code skip_ec;
-        if (fs::exists(out_path, skip_ec) && !skip_ec) {
-            if (cli.verbosity >= 0) {
-                std::print("{}\n", i18n::trf(
-                    i18n::Str::MsgBatchSkipped, display_path(out_path)));
-            }
-            return kExitOk;
-        }
-    }
-
     // ---- Write output ----------------------------------------------------
-    auto write_rc = write_file(out_path, result.output, cli.force_overwrite);
+    auto write_rc = write_file(out_path, result.output, cli.force_overwrite,
+                               cli.delete_input_on_success);
     if (!write_rc.ok) {
         print_error_fmt(i18n::Str::ErrGeneric, write_rc.error);
         return kExitOutputError;
@@ -1466,8 +1458,14 @@ run_optimize_single(const CliOptions& cli, ByteView input)
         if (cli.delete_input_on_success && !is_null_output
             && safe_to_delete)
         {
+            // Windows: an open mapping blocks DeleteFile even with
+            // FILE_SHARE_DELETE, so release it before removing the input.
+            if (mapped != nullptr) mapped->close();
             std::error_code del_ec;
-            fs::remove(cli.input_path, del_ec);
+            if (!fs::remove(cli.input_path, del_ec) && cli.verbosity >= 0) {
+                std::print(stderr, "warning: cannot delete input: {}\n",
+                           del_ec.message());
+            }
         }
     }
 
@@ -1489,27 +1487,20 @@ run_optimize_single(const CliOptions& cli, ByteView input)
 [[nodiscard]] int
 run_optimize_directory(const CliOptions& cli)
 {
-    DirProcessorConfig dcfg;
-    dcfg.recursive           = cli.recursive;
-    dcfg.follow_symlinks     = cli.follow_symlinks;
-    dcfg.include_hidden      = cli.include_hidden;
-    dcfg.overwrite           = cli.force_overwrite;
-    dcfg.skip_existing       = cli.skip_existing;
-    dcfg.delete_input_on_success = cli.delete_input_on_success;
-    dcfg.threads             = cli.jobs;
-    dcfg.sort_by_size_desc   = true;
-    dcfg.serialize_progress  = true;
-    dcfg.continue_on_error   = true;
-    dcfg.cancel_flag         = &g_cancel_requested;
-    dcfg.optimizer           = build_optimizer_config(cli);
-    dcfg.dry_run             = cli.dry_run;
+    DirProcessorConfig dcfg = base_dir_config(cli);
+dcfg.overwrite           = cli.force_overwrite;
+dcfg.skip_existing       = cli.skip_existing;
+dcfg.delete_input_on_success = cli.delete_input_on_success;
+dcfg.threads             = cli.jobs;
+dcfg.sort_by_size_desc   = true;
+dcfg.serialize_progress  = true;
+dcfg.continue_on_error   = true;
+dcfg.dry_run             = cli.dry_run;
     // Start with inner (frame-level) threading disabled: the batch
     // already parallelises across files, and jobs x hw_concurrency
     // would oversubscribe the CPU. DirProcessor::run_parallel_workers
     // raises this per-file when the batch holds fewer files than
     // cores, so a handful of large files still saturates the machine.
-    dcfg.optimizer.threads = 1;
-
     if (cli.output_path.has_value()) {
         // In batch mode --output must name a directory. Rejecting
         // a regular file up front yields a clearer error than the
@@ -1543,8 +1534,7 @@ run_optimize_directory(const CliOptions& cli)
     proc.set_progress_callback([&](const BatchProgress& bp) -> bool {
         // Monotonic: file_index is the SCHEDULING index and jumps
         // backwards across workers; the atomic counters do not.
-        const usize done = bp.files_succeeded + bp.files_failed
-                         + bp.files_skipped;
+        const usize done = bp.completed();
         if (cli.verbosity < 0) return true;
         if (g_cancel_requested.load(std::memory_order_relaxed)) {
             return false;
@@ -1588,7 +1578,9 @@ run_optimize_directory(const CliOptions& cli)
     auto files_rc = proc.enumerate(cli.input_path);
     if (!files_rc.has_value()) {
         print_error(to_string(files_rc.error()));
-        return kExitInputError;
+        // Cancellation during the scan is a user abort, not an input error.
+        return files_rc.error() == BatchError::Cancelled
+            ? kExitCancelled : kExitInputError;
     }
     if (cli.verbosity >= 0) {
         std::print("{}\n", i18n::trf(
@@ -1610,8 +1602,9 @@ run_optimize_directory(const CliOptions& cli)
             case BatchError::RootNotDirectory:
                 return kExitInputError;
             case BatchError::Cancelled:
-                // Unreachable in practice: cancellation surfaces via
-                // BatchResult::was_cancelled, handled above.
+                // Reachable: enumerate() returns Cancelled when the flag is set
+                // during the directory scan. In-flight cancellation surfaces
+                // via BatchResult::was_cancelled instead.
                 return kExitCancelled;
             default:
                 return kExitInternal;
@@ -1670,15 +1663,16 @@ run_optimize_directory(const CliOptions& cli)
     }
 
     // ---- Per-file failures at -v -----------------------------------------
-    if (cli.verbosity >= 1 && batch.has_failures()) {
+    if (cli.verbosity >= 1
+&& (batch.has_failures() || batch.files_collision > 0)) {
         std::print("{}\n", i18n::tr(i18n::Str::MsgSectionFailures));
         usize count = 0;
         for (const auto& fr : batch.files) {
-            if (!fr.failed()) continue;
+            if (!fr.failed() && fr.status != FileStatus::OutputCollision) continue;
             ++count;
             if (count > 20) {
                 std::print("{}\n", i18n::trf(i18n::Str::MsgBatchMore,
-                                               batch.files_failed - 20));
+                                               (batch.files_failed + batch.files_collision) - 20));
                 break;
             }
             std::print("{}\n", i18n::trf(i18n::Str::MsgBatchFailureLine,
@@ -1692,10 +1686,15 @@ run_optimize_directory(const CliOptions& cli)
     if (batch.was_cancelled) {
         return kExitCancelled;
     }
-    if (batch.has_failures()) {
-    return kExitPartialFailure;
-    }
-    return kExitOk;
+    if (batch.files_collision > 0) {
+std::print(stderr, "output path collisions: {}\n",
+batch.files_collision);
+return kExitUsage;
+}
+if (batch.has_failures()) {
+return kExitPartialFailure;
+}
+return kExitOk;
 }
 
 // ============================================================================
@@ -1705,22 +1704,28 @@ run_optimize_directory(const CliOptions& cli)
 [[nodiscard]] int
 run_estimate_directory(const CliOptions& cli)
 {
-    DirProcessorConfig dcfg;
-    dcfg.recursive       = cli.recursive;
-    dcfg.follow_symlinks = cli.follow_symlinks;
-    dcfg.include_hidden  = cli.include_hidden;
-    dcfg.optimizer       = build_optimizer_config(cli);
-    // Sequential file iteration — inner threading only wastes
-    // worker spawns.
-    dcfg.optimizer.threads = 1;
-
-    dcfg.cancel_flag = &g_cancel_requested;
+    // Sequential file iteration — inner threading only wastes worker
+// spawns; base_dir_config() already pins optimizer.threads to 1.
+DirProcessorConfig dcfg = base_dir_config(cli);
     DirProcessor proc{std::move(dcfg)};
 
     auto files_rc = proc.enumerate(cli.input_path);
     if (!files_rc.has_value()) {
         print_error(to_string(files_rc.error()));
-        return kExitInputError;
+        // Cancellation during the scan is a user abort, not an input error.
+        return files_rc.error() == BatchError::Cancelled
+            ? kExitCancelled : kExitInputError;
+    }
+    if (cli.verbosity >= 0) {
+        // ONE tree walk: enumerate() already recorded every accepted
+        // file's size. total_mp3_bytes() would re-walk the tree AND
+        // ignore cfg_.filter, disagreeing with the file list below.
+        const u64 vol_bytes = proc.enumerated_total_bytes();
+        if (vol_bytes > 0) {
+            std::print("{}\n", i18n::trf(
+                i18n::Str::MsgBatchTotalInputPreflight,
+                format_bytes_human(vol_bytes)));
+        }
     }
     const auto& files = *files_rc;
 
@@ -1742,11 +1747,19 @@ run_estimate_directory(const CliOptions& cli)
 if (g_cancel_requested.load(std::memory_order_relaxed)) {
 return kExitCancelled;
 }
-        auto read_rc = mp3packer::core::file_io::read_file_bytes(f);
-        if (!read_rc.ok) { ++files_err; continue; }
-
-        auto stats_rc = estimate_savings(
-            ByteView{read_rc.data}, opt_cfg);
+        // Same zero-copy mapping as the single-file path; fall back to
+// read_file_bytes when mapping is unavailable.
+auto mapped = mp3packer::core::file_io::MappedFile::open(f);
+mp3packer::core::file_io::ReadResult read_rc;
+ByteView input_bytes;
+if (mapped.valid()) {
+input_bytes = mapped.view();
+} else {
+read_rc = mp3packer::core::file_io::read_file_bytes(f);
+if (!read_rc.ok) { ++files_err; continue; }
+input_bytes = ByteView{read_rc.data};
+}
+auto stats_rc = estimate_savings(input_bytes, opt_cfg);
         if (!stats_rc.has_value()) {
             ++files_err;
             if (cli.verbosity >= 1) {
@@ -1791,7 +1804,7 @@ return kExitCancelled;
 // ============================================================================
 //
 //  Renders selftest::Report through i18n. The engine itself is localization
-//  free so it stays unit-testable (tests/cli/test_self_test.cpp).
+//  free so it stays unit-testable without a CLI frontend.
 //
 [[nodiscard]] int
 run_self_test(const CliOptions& cli)
@@ -1853,7 +1866,12 @@ run_self_test(const CliOptions& cli)
         }
         std::print("{}\n", i18n::trf(i18n::Str::MsgSelfTestCorpusStats,
                                      rep.cases_total, rep.cases_passed,
-                                     rep.cases_failed));
+                                         rep.cases_failed));
+                                     // Surface skipped corpus files (broken sources are not regressions).
+                                     if (rep.cases_skipped > 0) {
+                                         std::print("{}\n", i18n::trf(
+                                             i18n::Str::MsgBatchSkipped, rep.cases_skipped));
+                                     }
 
         std::print("\n{}\n", i18n::tr(i18n::Str::MsgSelfTestSectionPcm));
         if (rep.pcm_ran) {
@@ -1894,10 +1912,18 @@ run_self_test(const CliOptions& cli)
 [[nodiscard]] int
 run_single_file_mode(const CliOptions& cli)
 {
-    auto read_rc = mp3packer::core::file_io::read_file_bytes(cli.input_path);
-    if (!read_rc.ok) {
-        print_error(read_rc.error);
-        return kExitInputError;
+    auto mapped = mp3packer::core::file_io::MappedFile::open(cli.input_path);
+    mp3packer::core::file_io::ReadResult read_rc;
+    ByteView input_bytes;
+    if (mapped.valid()) {
+        input_bytes = mapped.view();
+    } else {
+        read_rc = mp3packer::core::file_io::read_file_bytes(cli.input_path);
+        if (!read_rc.ok) {
+            print_error(read_rc.error);
+            return kExitInputError;
+        }
+        input_bytes = ByteView{read_rc.data.data(), read_rc.data.size()};
     }
 
     // Проверка looks_like_mp3(): быстрая диагностика
@@ -1905,7 +1931,7 @@ run_single_file_mode(const CliOptions& cli)
     // предупреждает при -v, чтобы пользователь понимал, почему
     // парсер может не найти sync.
     if (cli.verbosity >= 1
-        && !looks_like_mp3(ByteView{read_rc.data}))
+        && !looks_like_mp3(input_bytes))
     {
         std::print(stderr, "{}\n",
                    i18n::trf(i18n::Str::WarnNotMpeg,
@@ -1914,17 +1940,17 @@ run_single_file_mode(const CliOptions& cli)
 
     switch (cli.mode) {
         case CliMode::Analyze:
-            return run_analyze(cli, read_rc.data);
+            return run_analyze(cli, input_bytes);
         case CliMode::Estimate:
-            return run_estimate(cli, read_rc.data);
+            return run_estimate(cli, input_bytes);
         case CliMode::SmallestCbr:
-            return run_smallest_cbr(cli, read_rc.data);
+            return run_smallest_cbr(cli, input_bytes);
         case CliMode::SeekToc:
-            return run_seek_toc(cli, read_rc.data);
+            return run_seek_toc(cli, input_bytes);
         case CliMode::Validate:
-            return run_validate(cli, read_rc.data);
+            return run_validate(cli, input_bytes);
         case CliMode::VerifyXing:
-            return run_verify_xing(cli, read_rc.data);
+            return run_verify_xing(cli, input_bytes);
         case CliMode::SelfTest:
             return kExitInternal;  // dispatched in main() before file I/O
         case CliMode::Optimize:
@@ -1933,7 +1959,7 @@ run_single_file_mode(const CliOptions& cli)
         case CliMode::Abr:
         case CliMode::Recompress:
         case CliMode::LayoutOnly:
-            return run_optimize_single(cli, read_rc.data);
+            return run_optimize_single(cli, input_bytes, &mapped);
     }
     return kExitInternal;
 }
@@ -1987,10 +2013,13 @@ int main(int argc, char** argv)
                     ++i;
                 }
             } else if (a.starts_with("--lang=")) {
-                const auto parsed = i18n::parse_lang_code(
-                    a.substr(std::string_view{"--lang="}.size()));
-                if (parsed.has_value()) requested = *parsed;
-            }
+const auto parsed = i18n::parse_lang_code(
+a.substr(std::string_view{"--lang="}.size()));
+if (parsed.has_value()) requested = *parsed;
+} else if (a.starts_with("-L") && a.size() > 2) {
+const auto parsed = i18n::parse_lang_code(a.substr(2));
+if (parsed.has_value()) requested = *parsed;
+}
         }
         i18n::set_language(requested);
     }
@@ -2038,6 +2067,11 @@ int main(int argc, char** argv)
     if (cli.fill_reservoir && !cli.push_forward && cli.verbosity >= 0) {
         std::print(stderr, "{}\n",
                    i18n::tr(i18n::Str::WarnFillReservoirNoop));
+                   }
+
+                   if (cli.skip_existing && cli.force_overwrite && cli.verbosity >= 0) {
+                       std::print(stderr, "{}\n",
+                                 i18n::tr(i18n::Str::WarnSkipExistingNoEffect));
     }
     
     if (cli.max_frames != 0 && cli.delete_input_on_success) {
@@ -2085,6 +2119,9 @@ int main(int argc, char** argv)
     } catch (const std::bad_alloc&) {
         print_error(i18n::tr(i18n::Str::ErrOutOfMemory));
         return kExitInternal;
+    } catch (const std::ios_base::failure& e) {
+        print_error_fmt(i18n::Str::ErrGeneric, e.what());
+        return kExitOutputError;
     } catch (const std::exception& e) {
         print_error_fmt(i18n::Str::ErrUnexpectedException, e.what());
         return kExitInternal;

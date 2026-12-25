@@ -210,7 +210,7 @@ FrameHeader::from_u32(std::uint32_t word) noexcept
 {
     // ---- Sync word: 11 bits, all ones ------------------------------------
     if (kMaskSync.get(word) != kMpegSyncWord) {
-        return std::unexpected(FrameError::InvalidSync);  // Descriptive error
+        return std::unexpected(FrameError::InvalidSync);
     }
 
     FrameHeader h;
@@ -226,11 +226,11 @@ FrameHeader::from_u32(std::uint32_t word) noexcept
             break;
         case 0x1:
             // Reserved — reject.
-            return std::unexpected(FrameError::InvalidVersion);  // Descriptive error
+            return std::unexpected(FrameError::InvalidVersion);
         case 0x0:
         default:
             // MPEG-2.5 (informal extension). Currently unsupported.
-            return std::unexpected(FrameError::InvalidVersion);  // Descriptive error
+            return std::unexpected(FrameError::InvalidVersion);
     }
 
     // ---- Layer (bits 18..17) ---------------------------------------------
@@ -247,12 +247,12 @@ FrameHeader::from_u32(std::uint32_t word) noexcept
             break;
         case 0x0:
         default:
-            return std::unexpected(FrameError::InvalidLayer);  // Descriptive error
+            return std::unexpected(FrameError::InvalidLayer);
     }
 
     // This codebase only supports Layer III.
     if (h.layer != MpegLayer::Layer3) {
-        return std::unexpected(FrameError::InvalidLayer);  // Descriptive error
+        return std::unexpected(FrameError::InvalidLayer);
     }
 
     // ---- Protection bit (bit 16) -----------------------------------------
@@ -264,11 +264,11 @@ FrameHeader::from_u32(std::uint32_t word) noexcept
     const std::uint32_t br_idx = kMaskBitrateIndex.get(word);
     if (br_idx == 0x0) {
         // Free-format bitrate — not supported.
-        return std::unexpected(FrameError::UnsupportedFeature);  // Descriptive error
+        return std::unexpected(FrameError::UnsupportedFeature);
     }
     if (!mpeg_tables::is_valid_bitrate_index(
             static_cast<std::uint8_t>(br_idx))) {
-        return std::unexpected(FrameError::InvalidBitrate);  // Descriptive error
+        return std::unexpected(FrameError::InvalidBitrate);
     }
     h.bitrate_idx = mask_to<std::uint8_t, 4>(br_idx);
 
@@ -276,7 +276,7 @@ FrameHeader::from_u32(std::uint32_t word) noexcept
     const std::uint32_t sr_idx = kMaskSampleRateIdx.get(word);
     if (!mpeg_tables::is_valid_samplerate_index(
             static_cast<std::uint8_t>(sr_idx))) {
-        return std::unexpected(FrameError::InvalidSampleRate);  // Descriptive error
+        return std::unexpected(FrameError::InvalidSampleRate);
     }
     h.samplerate_idx = mask_to<std::uint8_t, 2>(sr_idx);
 
@@ -307,13 +307,13 @@ FrameHeader::from_u32(std::uint32_t word) noexcept
     // ---- Emphasis (bits 1..0) --------------------------------------------
     const std::uint32_t emph_bits = kMaskEmphasis.get(word);
     if (emph_bits == 0x2) {
-        return std::unexpected(FrameError::InvalidEmphasis);  // Descriptive error
+        return std::unexpected(FrameError::InvalidEmphasis);
     }
     h.emphasis = static_cast<Emphasis>(emph_bits);
 
     // ---- Sanity: frame size must be non-zero -----------------------------
     if (h.frame_bytes() == 0) {
-        return std::unexpected(FrameError::InvalidBitrate);  // Descriptive error
+        return std::unexpected(FrameError::InvalidBitrate);
     }
 
     return h;
@@ -402,14 +402,14 @@ FramePacker::pack_frame(const DecodedFrame&           frame,
     // ---- Compute frame size ----------------------------------------------
     const std::size_t frame_bytes = h.frame_bytes();
     if (output.size() < frame_bytes) {
-        return std::unexpected(FrameError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(FrameError::OutputBufferTooSmall);
     }
 
     // Single-pass mode cannot honour a non-zero main_data_begin:
     // the borrowed prefix must be stitched from the previous frames'
     // audio, which only the two-pass preencoded_audio path can do.
     if (preencoded_audio.empty() && main_data_begin != 0) {
-        return std::unexpected(FrameError::ReservoirViolation);  // Descriptive error
+        return std::unexpected(FrameError::ReservoirViolation);
     }
 
     // Streamable output must be self-contained: a non-zero borrow
@@ -437,22 +437,22 @@ FramePacker::pack_frame(const DecodedFrame&           frame,
         // solver output) instead of the source side-info value.
         SideInfo si_out = frame.side_info;
         if (cfg_.streamable) {
-            // API extension activation: force main_data_begin = 0
-            // on every frame so a decoder can start at any frame
-            // boundary without buffering the preceding reservoir.
+            // --streamable: force main_data_begin = 0 on every frame so a
+        // decoder can start at any frame boundary without buffering
+        // the preceding reservoir.
             si_out.main_data_begin = 0;
         } else if (cfg_.rewrite_main_data_begin) {
             si_out.main_data_begin =
                 mask_to<std::uint16_t, 9>(main_data_begin);
         }
-        BitWriter sw{output.subspan(write_pos, h.side_info_bytes())};
+        BitWriterBuffered sw{output.subspan(write_pos, h.side_info_bytes())};
         auto rc = write_side_info(sw, si_out, h);
         if (!rc.has_value()) {
             return std::unexpected(rc.error());
         }
         sw.align_to_byte();
         if (!sw.ok()) {
-            return std::unexpected(FrameError::OutputBufferTooSmall);  // Descriptive error
+            return std::unexpected(FrameError::OutputBufferTooSmall);
         }
     }
     write_pos += h.side_info_bytes();
@@ -462,7 +462,7 @@ FramePacker::pack_frame(const DecodedFrame&           frame,
     if (!preencoded_audio.empty()) {
         // Two-pass reservoir packing: copy caller-supplied bytes.
         if (preencoded_audio.size() > main_data_bytes) {
-            return std::unexpected(FrameError::MainDataTruncated);  // Descriptive error
+            return std::unexpected(FrameError::MainDataTruncated);
         }
         std::memcpy(output.data() + write_pos,
                     preencoded_audio.data(),
@@ -482,11 +482,11 @@ FramePacker::pack_frame(const DecodedFrame&           frame,
         }
         mw.align_to_byte();
         if (!mw.ok()) {
-            return std::unexpected(FrameError::OutputBufferTooSmall);  // Descriptive error
+            return std::unexpected(FrameError::OutputBufferTooSmall);
         }
         const std::size_t actual_main_bytes = mw.byte_position();
         if (actual_main_bytes > main_data_bytes) {
-            return std::unexpected(FrameError::MainDataTruncated);  // Descriptive error
+            return std::unexpected(FrameError::MainDataTruncated);
         }
         if (actual_main_bytes < main_data_bytes) {
             std::memset(output.data() + write_pos + actual_main_bytes,
@@ -562,13 +562,13 @@ FramePacker::pack_stream(std::span<const DecodedFrame> frames,
                          std::span<std::uint8_t>        output) noexcept
 {
     if (frames.size() != main_data_begins.size()) {
-        return std::unexpected(FrameError::HeaderMismatch);  // Descriptive error
+        return std::unexpected(FrameError::HeaderMismatch);
     }
 
     std::size_t offset = 0;
     for (std::size_t i = 0; i < frames.size(); ++i) {
         if (offset >= output.size()) {
-            return std::unexpected(FrameError::OutputBufferTooSmall);  // Descriptive error
+            return std::unexpected(FrameError::OutputBufferTooSmall);
         }
 
         auto rc = pack_frame(frames[i], main_data_begins[i],
@@ -586,7 +586,7 @@ FramePacker::pack_stream(std::span<const DecodedFrame> frames,
 // ============================================================================
 
 std::expected<void, FrameError>
-FramePacker::write_side_info(BitWriter&         w,
+FramePacker::write_side_info(BitWriterBuffered& w,
                              const SideInfo&    si,
                              const FrameHeader& h) const noexcept
 {
@@ -624,7 +624,7 @@ FramePacker::write_side_info(BitWriter&         w,
     }
 
     if (!w.ok()) {
-        return std::unexpected(FrameError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(FrameError::OutputBufferTooSmall);
     }
     return {};
 }
@@ -634,93 +634,46 @@ FramePacker::write_side_info(BitWriter&         w,
 // ============================================================================
 
 std::expected<void, FrameError>
-FramePacker::write_granule_channel(BitWriter&                    w,
+FramePacker::write_granule_channel(BitWriterBuffered&                    w,
                                    const GranuleChannelSideInfo& gc,
                                    const FrameHeader&            h) const noexcept
 {
-    // ---- part2_3_length : 12 bits ----------------------------------------
+    // MPEG-1 and MPEG-2 LSF differ ONLY in the scalefac_compress width
+    // (4 vs 9 bits) and the presence of preflag. Everything else is
+    // bit-identical, so it is emitted once (parse_side_info is symmetric).
+    const bool mpeg1 = (h.version == MpegVersion::Mpeg1);
+
     w.write(gc.part2_3_length, 12);
-
-    // ---- big_values : 9 bits ---------------------------------------------
     w.write(gc.big_values, 9);
-
-    // ---- global_gain : 8 bits --------------------------------------------
     w.write(gc.global_gain, 8);
+    w.write(gc.scalefac_compress, mpeg1 ? 4u : 9u);
+    w.write_bit(gc.window_switching ? 1u : 0u);
 
-    if (h.version == MpegVersion::Mpeg1) {
-        // ---- scalefac_compress : 4 bits ----------------------------------
-        w.write(gc.scalefac_compress, 4);
-
-        // ---- window_switching_flag : 1 bit -------------------------------
-        w.write_bit(gc.window_switching ? 1u : 0u);
-
-        if (gc.window_switching) {
-            // ---- block_type : 2 bits ------------------------------------
-            w.write(gc.block_type, 2);
-
-            // ---- mixed_block_flag : 1 bit -------------------------------
-            w.write_bit(gc.mixed_block_flag);
-
-            // ---- table_select : 5 bits × 2 ------------------------------
-            //  Short blocks carry two independent tables: region 0 and
-            //  region 1 of the big_values split.
-            w.write(gc.table_select,   5);
-            w.write(gc.table_select_b, 5);
-
-            // ---- subblock_gain : 3 bits × 3 -----------------------------
-            for (int i = 0; i < 3; ++i) {
-                w.write((gc.subblock_gain >> ((2 - i) * 3)) & 0x7u, 3);
-            }
-        } else {
-            // ---- table_select : 5 bits × 3 ------------------------------
-            w.write(gc.table_select,   5);
-            w.write(gc.table_select_b, 5);
-            w.write(gc.table_select_c, 5);
-
-            // ---- region0_count : 4 bits, region1_count : 3 bits ---------
-            w.write(gc.region0_count, 4);
-            w.write(gc.region1_count, 3);
+    if (gc.window_switching) {
+        w.write(gc.block_type, 2);
+        w.write_bit(gc.mixed_block_flag);
+        w.write(gc.table_select,   5);
+        w.write(gc.table_select_b, 5);
+        for (int i = 0; i < 3; ++i) {
+            w.write((gc.subblock_gain >> ((2 - i) * 3)) & 0x7u, 3);
         }
-
-        // ---- preflag : 1 bit --------------------------------------------
-        w.write_bit(gc.preflag ? 1u : 0u);
-
-        // ---- scalefac_scale : 1 bit -------------------------------------
-        w.write_bit(gc.scalefac_scale);
-
-        // ---- count1table_select : 1 bit ---------------------------------
-        w.write_bit(gc.count1table_select ? 1u : 0u);
-
     } else {
-        // ---- MPEG-2 LSF: simplified side info ---------------------------
-        w.write(gc.scalefac_compress, 9);   // 9 bits in MPEG-2
-        w.write_bit(gc.window_switching ? 1u : 0u);
-
-        if (gc.window_switching) {
-            w.write(gc.block_type, 2);
-            w.write_bit(gc.mixed_block_flag);
-            w.write(gc.table_select,   5);
-            w.write(gc.table_select_b, 5);
-            for (int i = 0; i < 3; ++i) {
-                w.write((gc.subblock_gain >> ((2 - i) * 3)) & 0x7u, 3);
-            }
-        } else {
-            w.write(gc.table_select,   5);
-            w.write(gc.table_select_b, 5);
-            w.write(gc.table_select_c, 5);
-            w.write(gc.region0_count, 4);
-            w.write(gc.region1_count, 3);
-        }
-        w.write_bit(gc.scalefac_scale);
-        w.write_bit(gc.count1table_select ? 1u : 0u);
+        w.write(gc.table_select,   5);
+        w.write(gc.table_select_b, 5);
+        w.write(gc.table_select_c, 5);
+        w.write(gc.region0_count, 4);
+        w.write(gc.region1_count, 3);
     }
 
+    if (mpeg1) w.write_bit(gc.preflag ? 1u : 0u);
+    w.write_bit(gc.scalefac_scale);
+    w.write_bit(gc.count1table_select ? 1u : 0u);
+
     if (!w.ok()) {
-        return std::unexpected(FrameError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(FrameError::OutputBufferTooSmall);
     }
     return {};
 }
-
 // ============================================================================
 //  FramePacker::write_main_data
 // ============================================================================
@@ -742,18 +695,26 @@ FramePacker::write_main_data(BitWriter&          w,
             const auto sf_bits = frame.scalefac_bits_view(gr, ch);
             const std::uint16_t sf_total =
                 frame.scalefac_bit_count[gr][ch];
-            std::uint16_t bits_left = sf_total;
-            for (std::size_t bi = 0;
-                 bi < sf_bits.size() && bits_left > 0; ++bi)
-            {
-                const std::uint16_t n =
-                    (bits_left >= 8u) ? std::uint16_t{8} : bits_left;
-                const std::uint32_t v = (n == 8u)
-                    ? static_cast<std::uint32_t>(sf_bits[bi])
-                    : static_cast<std::uint32_t>(
-                          sf_bits[bi] >> (8u - n));
-                w.write(v, n);
-                bits_left = static_cast<std::uint16_t>(bits_left - n);
+            // 32 bits per write instead of 8 — mirrors the parser's chunked
+            // scalefactor read. The Huffman stage is already batched by
+            // encode_big_values_batched()'s 32-bit accumulator, so this was the
+            // last unbuffered small-write loop in main data.
+            std::uint32_t sf_done = 0;
+            std::size_t   sf_bi   = 0;
+            while (sf_done < sf_total) {
+                const std::uint32_t take = std::min<std::uint32_t>(
+                    32u, static_cast<std::uint32_t>(sf_total) - sf_done);
+                const std::size_t nbytes = (take + 7u) / 8u;
+                std::uint32_t v = 0;
+                for (std::size_t k = 0; k < nbytes; ++k) {
+                    const std::uint32_t byte =
+                        (sf_bi + k < sf_bits.size())
+                            ? static_cast<std::uint32_t>(sf_bits[sf_bi + k]) : 0u;
+                    v = (v << 8) | byte;
+                }
+                w.write(v >> (nbytes * 8u - take), take);
+                sf_bi   += nbytes;
+                sf_done += take;
             }
 
             // ---- 2. Huffman data (part 3): big_values --------------------
@@ -774,7 +735,7 @@ FramePacker::write_main_data(BitWriter&          w,
 
             auto rc = encode_big_values_regions(w, regs, bv);
             if (!rc.has_value()) {
-                return std::unexpected(FrameError::MainDataTruncated);  // Descriptive error
+                return std::unexpected(FrameError::MainDataTruncated);
             }
 
             // ---- 3. Huffman data (part 3): count1 ------------------------
@@ -782,14 +743,14 @@ FramePacker::write_main_data(BitWriter&          w,
             if (!c1.empty()) {
                 rc = encode_count1(w, gc.count1table_select, c1);
                 if (!rc.has_value()) {
-                    return std::unexpected(FrameError::MainDataTruncated);  // Descriptive error
+                    return std::unexpected(FrameError::MainDataTruncated);
                 }
             }
         }
     }
 
     if (!w.ok()) {
-        return std::unexpected(FrameError::OutputBufferTooSmall);  // Descriptive error
+        return std::unexpected(FrameError::OutputBufferTooSmall);
     }
     return {};
 }
@@ -817,7 +778,7 @@ FramePacker::verify_packed_frame(std::span<const std::uint8_t> frame,
                                  std::uint16_t expected_mdb) const noexcept
 {
     if (frame.size() < 4) {
-        return std::unexpected(FrameError::MainDataTruncated);  // Descriptive error
+        return std::unexpected(FrameError::MainDataTruncated);
     }
 
     // ---- Re-parse header --------------------------------------------------
@@ -827,7 +788,7 @@ FramePacker::verify_packed_frame(std::span<const std::uint8_t> frame,
     }
 
     if (hdr->frame_bytes() != frame.size()) {
-        return std::unexpected(FrameError::PaddingViolation);  // Descriptive error
+        return std::unexpected(FrameError::PaddingViolation);
     }
 
     // ---- Read back main_data_begin ----------------------------------------
@@ -836,7 +797,7 @@ FramePacker::verify_packed_frame(std::span<const std::uint8_t> frame,
     //
     const std::size_t mdb_pos = 4 + (hdr->has_crc ? 2 : 0);
     if (mdb_pos + 2 > frame.size()) {
-        return std::unexpected(FrameError::SideInfoTruncated);  // Descriptive error
+        return std::unexpected(FrameError::SideInfoTruncated);
     }
 
     // MPEG-1: 9 bits (byte[mdb_pos] + high bit of the next byte).
@@ -849,7 +810,7 @@ FramePacker::verify_packed_frame(std::span<const std::uint8_t> frame,
             : static_cast<std::uint16_t>(frame[mdb_pos]);
 
     if (mdb != expected_mdb) {
-        return std::unexpected(FrameError::ReservoirViolation);  // Descriptive error
+        return std::unexpected(FrameError::ReservoirViolation);
     }
 
     // ---- CRC verification (MPEG-1 only) ---------------------------------
@@ -858,7 +819,7 @@ FramePacker::verify_packed_frame(std::span<const std::uint8_t> frame,
     //  corrupted CRC silently passes round-trip verification.
     if (hdr->has_crc && hdr->version == MpegVersion::Mpeg1) {
         if (frame.size() < 6) {
-            return std::unexpected(FrameError::TruncatedHeader);  // Descriptive error
+            return std::unexpected(FrameError::TruncatedHeader);
         }
         const std::uint16_t expected_crc =
             static_cast<std::uint16_t>(
@@ -867,13 +828,13 @@ FramePacker::verify_packed_frame(std::span<const std::uint8_t> frame,
 
         const std::size_t si_size = hdr->side_info_bytes();
         if (6 + si_size > frame.size()) {
-            return std::unexpected(FrameError::SideInfoTruncated);  // Descriptive error
+            return std::unexpected(FrameError::SideInfoTruncated);
         }
 
         const std::uint16_t computed =
             crc16::frame_crc(frame.data(), frame.data() + 6, si_size);
         if (computed != expected_crc) {
-            return std::unexpected(FrameError::CrcMismatch);  // Descriptive error
+            return std::unexpected(FrameError::CrcMismatch);
         }
     }
 
@@ -962,7 +923,7 @@ parse_frame_header(std::span<const std::uint8_t> data,
                    std::size_t                   offset) noexcept
 {
     if (offset + 4 > data.size()) {
-        return std::unexpected(FrameError::TruncatedHeader);  // Descriptive error
+        return std::unexpected(FrameError::TruncatedHeader);
     }
 
     // Build a fixed-extent span from the raw bytes.
@@ -1009,16 +970,22 @@ find_next_sync(std::span<const std::uint8_t> data,
                 auto nh = parse_frame_header(data, next);
                 if (nh.has_value()) return i;
             }
-            const ByteView tail{data.data() + next, data.size() - next};
-                const auto starts = [&](const auto& magic) noexcept {
-                    return tail.size() >= magic.size()
-                        && std::memcmp(tail.data(), magic.data(),
-                                       magic.size()) == 0;
+            // Tolerate up to 3 junk bytes before a trailing tag so a damaged
+            // tail does not demote the true last frame below a false in-data sync.
+            constexpr usize kSyncTailSlack = 3;
+            for (usize slack = 0; slack <= kSyncTailSlack; ++slack) {
+                if (next + slack > data.size()) break;
+                const ByteView t{data.data() + next + slack,
+                                 data.size() - next - slack};
+                const auto at = [&](const auto& magic) noexcept {
+                    return t.size() >= magic.size()
+                        && std::memcmp(t.data(), magic.data(), magic.size()) == 0;
                 };
-                if (starts(kId3v1Magic) || starts(kId3v2Magic)
-                    || starts(kApeMagic) || starts(kLyricsBegin)) {
+                if (at(kId3v1Magic) || at(kId3v2Magic)
+                    || at(kApeMagic) || at(kLyricsBegin)) {
                     return i;
                 }
+            }
         }
         ++i;
     }

@@ -25,6 +25,10 @@ namespace mp3packer::cli::args {
 using u8  = mp3packer::u8;
 using u32 = mp3packer::u32;
 
+/// Default corpus seed. ONE value shared by CliOptions and the
+/// --dry-run mode inference in args.cpp.
+inline constexpr std::uint64_t kDefaultSelfTestSeed = 42;
+
 // ============================================================================
 //  CLI mode
 // ============================================================================
@@ -136,15 +140,16 @@ struct CliOptions {
     bool dry_run{false};
     bool show_help{false};
     bool show_version{false};
+    bool self_test_requested{false};
 
     // ---- Self-test (--self-test) --------------------------------
     /// 0 = quick, 1 = full. Set by --depth / --self-test-depth.
     std::uint8_t self_test_depth{0};
     /// Deterministic corpus seed (--seed).
-    std::uint64_t self_test_seed{42};
+    std::uint64_t self_test_seed{kDefaultSelfTestSeed};
     /// Garbage-input iterations (--fuzz-lite); 0 = disabled.
     std::size_t self_test_fuzz_iters{0};
-    // ---- Revived library knobs ----------------------------------
+    // ---- Library configuration knobs ------------------------------
     /// Cap on candidate Huffman tables per region (0 = exhaustive).
     u32 huffman_max_candidates{0};
     /// 0 = preserve source padding, 1 = byte-aligned, 2 = two-byte-aligned.

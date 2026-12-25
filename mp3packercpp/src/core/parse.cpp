@@ -326,7 +326,7 @@ compute_scalefactor_bits(const GranuleChannelSideInfo& gc,
 
 /// Parse the side info block for one frame.
 [[nodiscard]] std::expected<SideInfo, ParseError>
-parse_side_info(BitReader& reader, const FrameHeader& h) noexcept
+parse_side_info(BitReaderBuffered& reader, const FrameHeader& h) noexcept
 {
     SideInfo si{};
 
@@ -412,7 +412,7 @@ parse_side_info(BitReader& reader, const FrameHeader& h) noexcept
             gc.count1table_select = reader.read_bit() != 0;
 
             if (!reader.ok()) {
-                return std::unexpected(ParseError::TruncatedSideInfo);  // Descriptive error
+                return std::unexpected(ParseError::TruncatedSideInfo);
             }
         }
     }
@@ -461,7 +461,7 @@ struct ParseContext {
     std::array<u8, 64> side_info_buf{};
 
     std::vector<u8> main_data_scratch;
-    /// Арена для данных всех кадров .
+    /// Арена для данных всех кадров.
     std::unique_ptr<FrameArena> arena;
 };
 
@@ -507,6 +507,21 @@ append_to_reservoir(ParseContext& ctx,
         ctx.reservoir_head = (ctx.reservoir_head + overflow)
                            % kReservoirCapacity;
         ctx.reservoir_size = kReservoirCapacity;
+    }
+}
+
+// Keep the reservoir byte-aligned across a TOLERATED skip: the skipped
+// frame's main-data bytes physically exist and later frames' main_data_begin
+// counts them. Appending (instead of resetting) avoids a ReservoirUnderflow
+// cascade after a single damaged frame.
+void
+append_skipped_frame_main_data(ParseContext& ctx, ByteView data,
+                               const FrameHeader& h) noexcept
+{
+    const usize md_off = ctx.cursor + main_data_offset(h);
+    const usize md_end = ctx.cursor + h.frame_bytes();
+    if (md_off < md_end && md_end <= data.size()) {
+        append_to_reservoir(ctx, data.data() + md_off, md_end - md_off);
     }
 }
 
@@ -569,7 +584,7 @@ decode_frame(ParseContext&         ctx,
     const usize frame_start = ctx.cursor;
     const usize frame_size  = header.frame_bytes();
     if (frame_start + frame_size > data.size()) {
-        return std::unexpected(ParseError::TruncatedMainData);  // Descriptive error
+        return std::unexpected(ParseError::TruncatedMainData);
     }
 
     const usize side_info_offset = frame_start + 4 + (header.has_crc ? 2 : 0);
@@ -580,7 +595,7 @@ decode_frame(ParseContext&         ctx,
         frame_start + mp3packer::core::main_data_offset(header);
 
     if (main_data_pos > frame_start + frame_size) {
-        return std::unexpected(ParseError::TruncatedSideInfo);  // Descriptive error
+        return std::unexpected(ParseError::TruncatedSideInfo);
     }
 
     // ---- Parse side info via a bit reader over the side-info block -------
@@ -588,7 +603,7 @@ decode_frame(ParseContext&         ctx,
                 data.data() + side_info_offset,
                 header.side_info_bytes());
 
-    BitReader si_reader{
+    BitReaderBuffered si_reader{
         std::span<const u8>{ ctx.side_info_buf.data(),
                              header.side_info_bytes() } };
 
@@ -606,7 +621,19 @@ decode_frame(ParseContext&         ctx,
 
     // ---- Validate main_data_begin ----------------------------------------
     if (frame.side_info.main_data_begin > ctx.reservoir_size) {
-        return std::unexpected(ParseError::ReservoirUnderflow);  // Descriptive error
+        return std::unexpected(ParseError::ReservoirUnderflow);
+    }
+    // Lightweight prescan: side info parsed, reservoir kept continuous,
+    // nothing else decoded. No arena reservations happen before this point.
+    if (cfg.lightweight) {
+        const usize md_pos = frame_start + main_data_offset(header);
+        const usize md_end = frame_start + frame_size;
+        ctx.reservoir_head_prev = ctx.reservoir_head;
+        ctx.reservoir_size_prev = ctx.reservoir_size;
+        if (md_pos < md_end) {
+            append_to_reservoir(ctx, data.data() + md_pos, md_end - md_pos);
+        }
+        return frame;
     }
 
     // ---- Assemble the main-data bitstream --------------------------------
@@ -617,7 +644,7 @@ decode_frame(ParseContext&         ctx,
     try {
         main_data.resize(borrowed + current_main);
     } catch (...) {
-        return std::unexpected(ParseError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(ParseError::OutputTooLarge);
     }
 
     if (borrowed > 0) {
@@ -666,14 +693,14 @@ decode_frame(ParseContext&         ctx,
             auto sf_bits_count = compute_scalefactor_bits(
                 gc, header, gr, scfsi_for_ch);
             if (!sf_bits_count.has_value()) {
-                return std::unexpected(ParseError::ScalefactorDecodeFailed);  // Descriptive error
+                return std::unexpected(ParseError::ScalefactorDecodeFailed);
             }
 
             const u32 sf_total_bits = *sf_bits_count;
             const u32 part2_3 = gc.part2_3_length;
 
             if (sf_total_bits > part2_3) {
-                return std::unexpected(ParseError::ScalefactorDecodeFailed);  // Descriptive error
+                return std::unexpected(ParseError::ScalefactorDecodeFailed);
             }
 
             frame.scalefac_bit_count[gr][ch] =
@@ -686,7 +713,7 @@ decode_frame(ParseContext&         ctx,
                 sf_ref = res.first;
                 sf_span = res.second;
             } catch (...) {
-                return std::unexpected(ParseError::OutputTooLarge);  // Descriptive error
+                return std::unexpected(ParseError::OutputTooLarge);
             }
 
                 // 32 bits per read instead of 8: ~4x fewer BitReader
@@ -705,7 +732,6 @@ decode_frame(ParseContext&         ctx,
                         done += take;
                     }
                     if (!mr.ok()) {
-                        arena_guard.rollback();   // scalefactor bits truncated
                         return std::unexpected(ParseError::TruncatedMainData);
                     }
                 }
@@ -766,7 +792,7 @@ decode_frame(ParseContext&         ctx,
                     n_big_pairs, kMaxBigValues,
                     ctx.stats.frames_parsed, gr, ch);
             }
-                    return std::unexpected(ParseError::HuffmanDecodeFailed);  // Descriptive error
+                    return std::unexpected(ParseError::HuffmanDecodeFailed);
                 }
                 }
                 if (gc.table_select >= kNumHuffmanTables) {
@@ -779,7 +805,7 @@ decode_frame(ParseContext&         ctx,
                     gc.table_select_b, gc.table_select_c,
                     ctx.stats.frames_parsed, gr, ch);
             }
-                    return std::unexpected(ParseError::HuffmanDecodeFailed);  // Descriptive error
+                    return std::unexpected(ParseError::HuffmanDecodeFailed);
                 }
                 }
 
@@ -807,7 +833,6 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
                 ptrace("bv-res", gr, ch, bv_span.size());
                 auto bv_rc = decode_big_values_regions_into(mr, regs, bv_span);
                 if (!bv_rc.has_value()) {
-                    arena_guard.rollback();   // big_values decode failed
                     {
                         if (cfg.debug_parse) {
                 const auto _err_view = to_string(bv_rc.error());
@@ -827,7 +852,7 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
                     if (bv_rc.error() == HuffmanError::BitstreamTruncated) {
                         ++ctx.stats.frames_truncated;
                     }
-                    return std::unexpected(ParseError::HuffmanDecodeFailed);  // Descriptive error
+                    return std::unexpected(ParseError::HuffmanDecodeFailed);
                 }
                 }
                 frame.big_values[gr][ch] = bv_ref;
@@ -853,7 +878,7 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
                         c1_ref = res.first;
                         c1_span = res.second;
                     } catch (...) {
-                        return std::unexpected(ParseError::OutputTooLarge);  // Descriptive error
+                        return std::unexpected(ParseError::OutputTooLarge);
                     }
 
                     // Batched multi-symbol decode with a strict
@@ -868,11 +893,11 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
 
                     if (c1_span.data() == nullptr) {
                     return std::unexpected(
-                        ParseError::OutputTooLarge);  // Descriptive error
+                        ParseError::OutputTooLarge);
                 }
 #if defined(MP3PACKER_SELFTEST_TRACE) && MP3PACKER_SELFTEST_TRACE
-            // Diagnostic: pin the arena / span state at the exact
-            // call site of the historical SIGSEGV (out._M_ptr == 0x63).
+            // Diagnostic: pin the arena / span state at the count1 decode
+            // call site (crash localisation under trace builds).
             std::fprintf(stderr,
                 "[parse] c1: arena=%p c1data=%p c1size=%zu "
                 "span=%p spanlen=%zu quads=%u bits=%u\n",
@@ -902,11 +927,21 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
                         // granule/channel: count1, big_values, scalefac.
                         // Each vector returns to its own pre-reserve size,
                         // so earlier granules stay intact.
-                        arena_guard.rollback();   // count1 decode failed
                         return std::unexpected(
                             ParseError::HuffmanDecodeFailed);
                     }
                     c1_ref.count = static_cast<std::uint32_t>(*batch_rc);
+                    // --repair diagnostic: count1 filled the whole spectrum at the declared
+                    // budget (no rzero left). Auto-extending is unsafe on conformant frames,
+                    // so surface it instead of silently dropping the tail.
+                    if (cfg.repair_part2_3 && cfg.debug_parse
+                        && c1_ref.count == max_quads && remaining_bits != 0) {
+                        std::fprintf(stderr,
+                            "[parse] repair: count1 filled spectrum at declared budget "
+                            "(%u quads) frame=%zu off=0x%zX - possible under-reported "
+                            "part2_3_length\n",
+                            c1_ref.count, ctx.frame_index, ctx.cursor);
+                    }
                     ptrace("c1-ok", gr, ch, c1_ref.count);
                 }
             }
@@ -967,8 +1002,12 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
                 if (!mr.ok()) {
                     // mr.error() returns HuffmanError; the enclosing
                     // function yields ParseError — map explicitly.
-                    return std::unexpected(ParseError::HuffmanDecodeFailed);  // Descriptive error
+                    return std::unexpected(ParseError::HuffmanDecodeFailed);
                 }
+            }
+            if (gr + 1 == granules && ch + 1 == channels) {
+                frame.trailing_padding_bits =
+                    static_cast<std::uint8_t>(std::min<u32>(trailing, 255u));
             }
 
         }
@@ -989,7 +1028,7 @@ ptrace("bv-alloc", gr, ch, regs.total_pairs);
         const usize side_sz  = header.side_info_bytes();
 
         if (side_off + side_sz > data.size()) {
-            return std::unexpected(ParseError::TruncatedCrc);  // Descriptive error
+            return std::unexpected(ParseError::TruncatedCrc);
         }
 
         // Bounds-checked helper: a corrupt frame could push crc_off past EOF.
@@ -1002,7 +1041,7 @@ const u16 expected = *expected_rc;
         const u16 computed = crc16::frame_crc(
             data.data() + frame_start, data.data() + side_off, side_sz);
         if (computed != expected) {
-            return std::unexpected(ParseError::CrcMismatch);  // Descriptive error
+            return std::unexpected(ParseError::CrcMismatch);
         }
     }
 
@@ -1123,7 +1162,7 @@ Mp3Parser::find_first_sync(ByteView data,
                            usize*   out_id3_size) noexcept
 {
     if (data.empty()) {
-        return std::unexpected(ParseError::EmptyInput);  // Descriptive error
+        return std::unexpected(ParseError::EmptyInput);
     }
 
     usize cursor = 0;
@@ -1148,7 +1187,7 @@ cursor = total;
     // implementation, identical false-positive filtering.
     const usize sync = find_next_sync(data, cursor);
     if (sync >= data.size()) {
-        return std::unexpected(ParseError::NoSyncFound);  // Descriptive error
+        return std::unexpected(ParseError::NoSyncFound);
     }
     return sync;
 }
@@ -1167,12 +1206,12 @@ Mp3Parser::probe_first_frame(ByteView data) noexcept
     const usize offset = *sync_rc;
 
     if (offset + 4 > data.size()) {
-        return std::unexpected(ParseError::TruncatedHeader);  // Descriptive error
+        return std::unexpected(ParseError::TruncatedHeader);
     }
 
     auto hdr_rc = parse_frame_header(data, offset);
     if (!hdr_rc.has_value()) {
-        return std::unexpected(ParseError::InvalidHeader);  // Descriptive error
+        return std::unexpected(ParseError::InvalidHeader);
     }
     return *hdr_rc;
 }
@@ -1182,7 +1221,7 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
                          const ChunkCallback& callback) noexcept
 {
     if (data.empty()) {
-        return std::unexpected(ParseError::EmptyInput);  // Descriptive error
+        return std::unexpected(ParseError::EmptyInput);
     }
     if (chunk_frames == 0) {
         chunk_frames = std::numeric_limits<usize>::max();
@@ -1252,8 +1291,8 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
     auto first_hdr_rc = FrameHeader::from_bytes(
         std::span<const u8, 4>{ data.data() + ctx.cursor, 4 });
     if (!first_hdr_rc.has_value()) {
-        return std::unexpected(ParseError::InvalidHeader);  // Descriptive error
-    }
+return std::unexpected(map_header_error(first_hdr_rc.error()));
+}
     const FrameHeader& first_hdr = *first_hdr_rc;
 
     ctx.version         = first_hdr.version;
@@ -1271,6 +1310,7 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
 
     // ---- Main loop --------------------------------------------------------
     bool seen_audio_frame  = false;
+bool mode_pending      = false;
     u8   first_idx         = first_hdr.bitrate_idx;
     bool seen_non_matching = false;
 
@@ -1279,6 +1319,14 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
     auto flush_chunk = [&](bool is_last) -> bool {
         bool ok = callback(std::move(chunk), is_last, ctx.stats);
         chunk = std::vector<DecodedFrame>{};
+        // The callback consumes the chunk synchronously. Reclaim the arena
+        // so peak memory stays O(chunk), not O(whole stream). Frames must
+        // not outlive the callback; parse() uses one last chunk and keeps it.
+        if (ok && !is_last && ctx.arena) {
+            ctx.arena->truncate_big_values(0);
+            ctx.arena->truncate_count1(0);
+            ctx.arena->truncate_scalefac_bits(0);
+        }
         return ok;
     };
     // Shared bad-frame handler for the sync-mismatch and bad-header paths
@@ -1339,9 +1387,11 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
                                kId3v2Magic.data(), 3) == 0)
             {
                 if (auto nested = try_read_id3v2(
-                        data.subspan(ctx.cursor),
-                        cfg_.max_id3v2_size))
-                {
+                    data.subspan(ctx.cursor),
+                    cfg_.max_id3v2_size);
+                nested
+                && ctx.cursor + nested->total_size() <= meta.audio_end_offset)
+            {
                     if (cfg_.debug_parse) {
                         std::fprintf(stderr,
                             "[parse] skipping nested ID3v2 "
@@ -1351,8 +1401,12 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
                             ctx.stats.frames_parsed);
                     }
                     ctx.stats.bytes_skipped_id3v2 += nested->total_size();
-                    ctx.cursor += nested->total_size();
-                    continue;
+ctx.cursor += nested->total_size();
+// A nested ID3v2 marks a concatenation boundary: the next
+// file's frames must not borrow the previous file's bytes.
+ctx.reservoir_head = 0;
+ctx.reservoir_size = 0;
+continue;
                 }
             }
         if (cfg_.max_frames != 0
@@ -1361,7 +1415,7 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
         if (cfg_.cancel_flag
             && cfg_.cancel_flag->load(std::memory_order_relaxed))
         {
-            return std::unexpected(ParseError::Cancelled);  // Descriptive error
+            return std::unexpected(ParseError::Cancelled);
         }
 
         if (data[ctx.cursor] != 0xFF
@@ -1388,10 +1442,11 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
             || h.sample_rate_hz() != ctx.sample_rate_hz)
         {
             if (!cfg_.tolerate_bad_frames) {
-                return std::unexpected(ParseError::InconsistentStream);  // Descriptive error
+                return std::unexpected(ParseError::InconsistentStream);
             }
             ctx.stats.frames_skipped++;
             ctx.stats.bytes_skipped_bad += h.frame_bytes();
+            append_skipped_frame_main_data(ctx, data, h);
             ctx.cursor += h.frame_bytes();
             continue;
         }
@@ -1401,18 +1456,18 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
             const bool cm = (h.mode == ChannelMode::Mono);
             if (pm != cm) {
                 if (!cfg_.tolerate_bad_frames) {
-                    return std::unexpected(ParseError::InconsistentStream);  // Descriptive error
+                    return std::unexpected(ParseError::InconsistentStream);
                 }
                 ctx.stats.frames_skipped++;
                 // The reference mode must NOT follow a SKIPPED frame: adopting a corrupt
                 // Mono header would make every following valid Stereo frame mismatch
                 // again, skipping alternate frames to end of file.
                 ctx.stats.bytes_skipped_bad += h.frame_bytes();
+                append_skipped_frame_main_data(ctx, data, h);
                 ctx.cursor += h.frame_bytes();
                 continue;
             }
-            ctx.channel_mode = h.mode;
-            ctx.stats.channel_mode = h.mode;
+            mode_pending = true;   // committed after decode_frame succeeds
         }
 
         if (ctx.cursor + h.frame_bytes() > meta.audio_end_offset) break;
@@ -1427,6 +1482,7 @@ Mp3Parser::parse_chunked(ByteView data, usize chunk_frames,
                 }
 ctx.stats.frames_skipped++;
                 ctx.stats.bytes_skipped_bad += h.frame_bytes();
+                append_skipped_frame_main_data(ctx, data, h);
                 ctx.cursor += h.frame_bytes();
                 continue;
             }
@@ -1434,8 +1490,13 @@ ctx.stats.frames_skipped++;
         }
 
         DecodedFrame df = std::move(*frame_rc);
+        if (mode_pending) {
+            ctx.channel_mode = h.mode;
+            ctx.stats.channel_mode = h.mode;
+            mode_pending = false;
+        }
 
-        if (!seen_audio_frame) {  // metadata probe until first REAL audio frame
+        if (!seen_audio_frame && total_main_data_bits(df) == 0) {  // metadata probe: zero-payload frames only
                 const std::span<const u8> first_md{ctx.main_data_scratch};
 
             if (cfg_.parse_xing) {
@@ -1445,7 +1506,7 @@ ctx.stats.frames_skipped++;
                         meta.xing = xh;
                         if (xing->lame.has_value()) meta.lame_tag = *xing->lame;
                     ctx.stats.has_xing = true;
-                    ctx.stats.frames_skipped++;
+                    ctx.stats.metadata_frames++;
                     rollback_reservoir_for_metadata(ctx, h);
                     ctx.cursor += h.frame_bytes();
                     continue;
@@ -1455,7 +1516,7 @@ ctx.stats.frames_skipped++;
                 if (auto vbri = parse_vbri_header(first_md)) {
                     meta.vbri = *vbri;
                     ctx.stats.has_vbri = true;
-                    ctx.stats.frames_skipped++;
+                    ctx.stats.metadata_frames++;
                     rollback_reservoir_for_metadata(ctx, h);
                     ctx.cursor += h.frame_bytes();
                     continue;
@@ -1483,13 +1544,13 @@ ctx.stats.frames_skipped++;
 
         if (chunk.size() >= chunk_frames) {
             if (!flush_chunk(false)) {
-                return std::unexpected(ParseError::Cancelled);  // Descriptive error
+                return std::unexpected(ParseError::Cancelled);
             }
         }
     }
 
     if (!flush_chunk(true)) {
-        return std::unexpected(ParseError::Cancelled);  // Descriptive error
+        return std::unexpected(ParseError::Cancelled);
     }
 
     ctx.stats.is_cbr = !seen_non_matching;
@@ -1598,7 +1659,7 @@ parse_vbri_header(std::span<const u8> raw_main_data) noexcept
 {
     // VBRI lives at kVbriMainDataOffset (32) bytes into main data.
     constexpr usize kVbriOffset = mp3packer::core::kVbriMainDataOffset;
-    if (raw_main_data.size() < kVbriOffset + 26) {
+    if (raw_main_data.size() < kVbriOffset + kVbriHeaderMinSize) {
         return std::nullopt;
     }
 
@@ -1625,8 +1686,8 @@ parse_vbri_header(std::span<const u8> raw_main_data) noexcept
 //  Compile-time sanity checks
 // ============================================================================
 
-static_assert(kReservoirCapacity >= kMaxMainDataBegin + 32,
-    "Reservoir must hold 511 borrowed bytes plus a small working margin");
+static_assert(kReservoirCapacity >= kMaxMainDataBegin + kMaxFrameBytes,
+"Reservoir must hold 511 borrowed bytes plus one full frame of main data");
 static_assert(kMaxPart2_3Length == 0xFFFu,
 "part2_3_length is a 12-bit side-info field");
 

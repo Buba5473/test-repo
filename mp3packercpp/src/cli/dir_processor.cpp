@@ -156,6 +156,84 @@ resolve_thread_count(u32 requested) noexcept
 //  Range splitting lives in core/range_split.hpp, shared with the
 //  optimizer's parallel Huffman recompression. The batch loop itself
 //  uses run_parallel_indexed() for dynamic work-stealing.
+// ---------------------------------------------------------------------------
+//  ONE directory traversal shared by enumerate() and the extension-only
+//  counters. Handles recursion, symlink policy and cycle detection; the
+//  caller supplies the per-file policy. visit_entry(entry) returns false to
+//  stop the walk early; keep_going() is polled for cancellation.
+// ---------------------------------------------------------------------------
+[[nodiscard]] bool
+path_is_under(const fs::path& child, const fs::path& parent) noexcept
+{
+    const fs::path c =
+        mp3packer::platform::upath::normalize_for_comparison(child);
+    auto pi = parent.begin();
+    for (auto ci = c.begin(); ci != c.end(); ++ci, ++pi) {
+        if (pi == parent.end()) return true;
+        if (*ci != *pi) return false;
+    }
+    return pi == parent.end();
+}
+
+template <typename VisitEntry, typename KeepGoing>
+std::expected<void, BatchError>
+walk_tree(const fs::path& root, bool recursive, bool follow_symlinks,
+          VisitEntry&& visit_entry, KeepGoing&& keep_going) noexcept
+{
+    std::error_code ec;
+    const auto opts = follow_symlinks
+        ? fs::directory_options::follow_directory_symlink
+        : fs::directory_options::none;
+    try {
+        if (!recursive) {
+            fs::directory_iterator it{root, opts, ec};
+            if (ec) return std::unexpected(BatchError::RootNotAccessible);
+            for (const auto& entry : it) {
+                if (!keep_going()) return {};
+                if (!visit_entry(entry)) return {};
+            }
+            return {};
+        }
+        std::vector<fs::path> pending;
+        std::unordered_set<fs::path> visited;
+        pending.push_back(root);
+        bool first = true;
+        while (!pending.empty()) {
+            if (!keep_going()) return {};
+            const fs::path dir = std::move(pending.back());
+            pending.pop_back();
+            if (follow_symlinks) {
+                std::error_code cec;
+                const fs::path canon = fs::canonical(dir, cec);
+                if (cec) continue;
+                if (!visited.insert(canon).second) continue;
+            }
+            fs::directory_iterator it{dir, opts, ec};
+            if (ec) {
+                if (first) return std::unexpected(BatchError::RootNotAccessible);
+                ec.clear();
+                continue;
+            }
+            first = false;
+            for (const auto& entry : it) {
+                if (!keep_going()) return {};
+                std::error_code dec;
+                if (entry.is_directory(dec) && !dec) {
+                    if (!follow_symlinks) {
+                        std::error_code lec;
+                        if (entry.is_symlink(lec) && !lec) continue;
+                    }
+                    pending.push_back(entry.path());
+                } else if (!visit_entry(entry)) {
+                    return {};
+                }
+            }
+        }
+    } catch (...) {
+        return std::unexpected(BatchError::InternalError);
+    }
+    return {};
+}
 
 } // anonymous namespace
 
@@ -231,16 +309,7 @@ exclude_suffix(std::string_view suffix)
     return [sfx](const fs::path& p, u64) -> bool {
         const std::string name =
             mp3packer::platform::upath::to_utf8_string(p.filename());
-        if (name.size() < sfx.size()) return true;
-        const std::size_t off = name.size() - sfx.size();
-        auto lo = [](unsigned char c) -> unsigned char {
-            return (c >= 'A' && c <= 'Z')
-                ? static_cast<unsigned char>(c - 'A' + 'a') : c;
-        };
-        for (std::size_t i = 0; i < sfx.size(); ++i)
-            if (lo(static_cast<unsigned char>(name[off + i]))
-                != lo(static_cast<unsigned char>(sfx[i]))) return true;
-        return false;
+        return !mp3packer::platform::upath::ascii_iends_with(name, sfx);
     };
 }
 
@@ -272,6 +341,9 @@ DirProcessor::set_config(DirProcessorConfig cfg) noexcept
         filters::exclude_suffix(kDefaultOutputSuffix));
     }
     cfg.threads = resolve_thread_count(cfg.threads);
+    // Sizes were recorded for the previous configuration/root; keeping
+    // them would let the sort pass use stale volumes.
+    size_cache_.clear();
     cfg_ = std::move(cfg);
 }
 
@@ -287,18 +359,18 @@ DirProcessor::validate_paths(const fs::path& root,
 
     // ---- Root must exist --------------------------------------------------
     if (!fs::exists(root, ec)) {
-        return std::unexpected(BatchError::RootNotFound);  // Descriptive error
+        return std::unexpected(BatchError::RootNotFound);
     }
     if (ec) {
-        return std::unexpected(BatchError::RootNotAccessible);  // Descriptive error
+        return std::unexpected(BatchError::RootNotAccessible);
     }
 
     // ---- Root must be a directory ----------------------------------------
     if (!fs::is_directory(root, ec)) {
-        return std::unexpected(BatchError::RootNotDirectory);  // Descriptive error
+        return std::unexpected(BatchError::RootNotDirectory);
     }
     if (ec) {
-        return std::unexpected(BatchError::RootNotAccessible);  // Descriptive error
+        return std::unexpected(BatchError::RootNotAccessible);
     }
 
     // ---- Create output_dir only when explicitly requested -----------------
@@ -307,7 +379,7 @@ DirProcessor::validate_paths(const fs::path& root,
     //  выставлен (вызывается из `process()`).
     if (create_dirs && !cfg_.output_dir.empty()) {
         if (!ensure_directory(cfg_.output_dir, cfg_.create_output_dir)) {
-            return std::unexpected(BatchError::OutputDirCreationFailed);  // Descriptive error
+            return std::unexpected(BatchError::OutputDirCreationFailed);
         }
     }
 
@@ -319,7 +391,8 @@ DirProcessor::validate_paths(const fs::path& root,
 // ============================================================================
 
 std::optional<u64>
-DirProcessor::accept_file(const fs::path& path) const noexcept
+DirProcessor::accept_file(const fs::path& path,
+                          std::optional<u64> known_size) const noexcept
 {
     // ---- Must be a regular file (not dir, symlink target, etc.) ----------
     std::error_code ec;
@@ -347,11 +420,20 @@ DirProcessor::accept_file(const fs::path& path) const noexcept
         }
     }
 
-    if (!mp3packer::platform::upath::is_valid_utf8_path(path)) {
-        return std::nullopt;
-    }
+    #if MP3PACKER_PLATFORM_WINDOWS
+        // Windows paths are UTF-16: an unpaired surrogate can neither be
+        // converted nor displayed, so reject it here.
+        if (!mp3packer::platform::upath::is_valid_utf8_path(path)) {
+            return std::nullopt;
+        }
+    #else
+        // POSIX paths are byte strings. Rejecting non-UTF-8 names here would
+        // silently DROP valid files; the output name is sanitized downstream
+        // (validate_for_creation -> sanitize_path) and display is escaped.
+    #endif
     // ---- Size ------------------------------------------------------------
-    const auto size = fs::file_size(path, ec);
+    const auto size = known_size.has_value() ? *known_size
+                                             : fs::file_size(path, ec);
     if (ec) return std::nullopt;
     // Best-effort cache: allocation must not escape noexcept.
     try { size_cache_[path] = size; } catch (...) {}
@@ -371,81 +453,47 @@ DirProcessor::accept_file(const fs::path& path) const noexcept
 std::expected<std::vector<fs::path>, BatchError>
 DirProcessor::enumerate(const fs::path& root) const noexcept
 {
-    // std::filesystem does NOT detect symlink cycles when
-    // follow_directory_symlink is set: explicit stack + visited set of
-    // canonical directories. Also polls cancellation and resets the cache.
     auto vrc = validate_paths(root, /*create_dirs=*/false);
     if (!vrc.has_value()) return std::unexpected(vrc.error());
+
     std::vector<fs::path> files;
     bool hit_max_files = false;
-    try {
-        size_cache_.clear();
-        auto process_entry = [&](const fs::path& p) -> bool {
-            if (accept_file(p).has_value()) {
-                files.push_back(p);
-                if (cfg_.max_files != 0 && files.size() > cfg_.max_files) {
-                    hit_max_files = true;
-                    return false;
-                }
-            }
-            return true;
-        };
-        std::error_code ec;
-        const auto opts = cfg_.follow_symlinks
-            ? fs::directory_options::follow_directory_symlink
-            : fs::directory_options::none;
-        if (cfg_.recursive) {
-            std::vector<fs::path> pending;
-            std::unordered_set<fs::path> visited;
-            pending.push_back(root);
-            bool first = true;
-            while (!pending.empty() && !hit_max_files) {
-                if (should_cancel())
-                    return std::unexpected(BatchError::Cancelled);
-                const fs::path dir = std::move(pending.back());
-                pending.pop_back();
-                if (cfg_.follow_symlinks) {
-                    std::error_code cec;
-                    const fs::path canon = fs::canonical(dir, cec);
-                    if (!cec && !visited.insert(canon).second) continue;
-                }
-                fs::directory_iterator it{dir, opts, ec};
-                if (ec) {
-                    if (first)
-                        return std::unexpected(BatchError::RootNotAccessible);
-                    ec.clear();
-                    continue;
-                }
-                first = false;
-                for (const auto& entry : it) {
-                    if (should_cancel())
-                        return std::unexpected(BatchError::Cancelled);
-                    std::error_code dec;
-                    if (entry.is_directory(dec) && !dec) {
-                        if (!cfg_.follow_symlinks) {
-                            std::error_code lec;
-                            if (entry.is_symlink(lec) && !lec) continue;
-                        }
-                        pending.push_back(entry.path());
-                    } else if (!process_entry(entry.path())) {
-                        break;
-                    }
-                }
-            }
-        } else {
-            fs::directory_iterator it{root, opts, ec};
-            if (ec) return std::unexpected(BatchError::RootNotAccessible);
-            for (const auto& entry : it) {
-                if (should_cancel())
-                    return std::unexpected(BatchError::Cancelled);
-                if (!process_entry(entry.path())) break;
+    bool cancelled = false;
+    size_cache_.clear();
+
+    // Never re-ingest our own output tree (mp3packer /music -o /music/opt).
+    const fs::path out_norm = cfg_.output_dir.empty()
+        ? fs::path{}
+        : mp3packer::platform::upath::normalize_for_comparison(cfg_.output_dir);
+
+    const auto keep_going = [&]() noexcept {
+        if (should_cancel()) { cancelled = true; return false; }
+        return true;
+    };
+    const auto visit = [&](const fs::directory_entry& entry) -> bool {
+        const fs::path p = entry.path();
+        if (!out_norm.empty() && path_is_under(p, out_norm)) return true;
+        std::error_code sec;
+        const auto sz = entry.file_size(sec);   // reuse the iterator's stat
+        const std::optional<u64> known = sec
+            ? std::optional<u64>{}
+            : std::optional<u64>{static_cast<u64>(sz)};
+        if (accept_file(p, known).has_value()) {
+            files.push_back(p);
+            if (cfg_.max_files != 0 && files.size() >= cfg_.max_files) {
+                hit_max_files = true;
+                return false;
             }
         }
-    } catch (...) {
-        return std::unexpected(BatchError::InternalError);
-    }
-    if (hit_max_files) return std::unexpected(BatchError::TooManyFiles);
-    if (files.empty()) return std::unexpected(BatchError::NoFilesFound);
+        return true;
+    };
+
+    auto wrc = walk_tree(root, cfg_.recursive, cfg_.follow_symlinks,
+                         visit, keep_going);
+    if (cancelled)        return std::unexpected(BatchError::Cancelled);
+    if (!wrc.has_value()) return std::unexpected(wrc.error());
+    if (hit_max_files)    return std::unexpected(BatchError::TooManyFiles);
+    if (files.empty())    return std::unexpected(BatchError::NoFilesFound);
     return files;
 }
 
@@ -530,14 +578,19 @@ DirProcessor::emit_progress(const BatchProgress& info) noexcept
         atomic_cancelled_.store(true, std::memory_order_relaxed);
         if (cfg_.cancel_flag) {
             cfg_.cancel_flag->store(true, std::memory_order_relaxed);
-            external_cancel_latched_ = true;
+            external_cancel_latched_.store(true, std::memory_order_relaxed);
         }
     };
 
     // ONE call site: the mutex is taken only when serialization is requested.
         std::unique_lock lock{progress_mutex_, std::defer_lock};
         if (cfg_.serialize_progress) lock.lock();
-        if (!progress_cb_(info)) request_cancel();
+        try {
+            if (!progress_cb_(info)) request_cancel();
+        } catch (...) {
+            // A throwing callback must not terminate a noexcept boundary.
+            request_cancel();
+        }
 }
 
 // ============================================================================
@@ -605,12 +658,19 @@ DirProcessor::process_one(const fs::path& input,
     }
 
     // ---- Read input -------------------------------------------------------
-    auto read_rc = read_file_bytes(input);
-    if (!read_rc.ok) {
-        return finish(FileStatus::IoError, std::move(read_rc.error));
+    auto mapped = mp3packer::core::file_io::MappedFile::open(input);
+    mp3packer::core::file_io::ReadResult read_rc;
+    ByteView input_bytes;
+    if (mapped.valid()) {
+        input_bytes = mapped.view();
+    } else {
+        read_rc = read_file_bytes(input);
+        if (!read_rc.ok) {
+            return finish(FileStatus::IoError, std::move(read_rc.error));
+        }
+        input_bytes = ByteView{read_rc.data.data(), read_rc.data.size()};
     }
-
-    result.input_bytes = read_rc.reported_size;
+    result.input_bytes = mapped.valid() ? mapped.size() : input_bytes.size();
 
     // ---- Run optimizer ----------------------------------------------------
     //  The batch's own atomic_cancelled_ is polled at file
@@ -628,7 +688,7 @@ DirProcessor::process_one(const fs::path& input,
 
     Mp3Optimizer opt{opt_cfg};
 
-    auto opt_rc = opt.optimize(ByteView{read_rc.data});
+    auto opt_rc = opt.optimize(input_bytes);
     if (!opt_rc.has_value()) {
         const auto err = opt_rc.error();
         if (err == OptimizeError::Cancelled) {
@@ -669,7 +729,8 @@ DirProcessor::process_one(const fs::path& input,
     auto write_rc = write_file_bytes(
         result.output_path,
         ByteView{opt_result.output},
-        cfg_.overwrite);
+        cfg_.overwrite,
+        /*sync_data=*/cfg_.delete_input_on_success);
     if (!write_rc.ok) {
         return finish(FileStatus::IoError, std::move(write_rc.error));
     }
@@ -679,9 +740,10 @@ DirProcessor::process_one(const fs::path& input,
         && mp3packer::core::file_io::is_input_safe_to_delete(
                input, result.output_path))
     {
+        mapped.close();   // Windows: an open mapping blocks DeleteFile.
         std::error_code del_ec;
         fs::remove(input, del_ec);
-        // Ignore deletion errors — output was written successfully.
+        // Deletion failure is non-fatal: the output was written.
     }
 
     // ---- Populate final result --------------------------------------------
@@ -717,7 +779,7 @@ DirProcessor::run_parallel_workers(std::vector<fs::path> files,
                                    const fs::path&       root) noexcept
 {
     if (files.empty()) {
-        return std::unexpected(BatchError::NoFilesFound);  // Descriptive error
+        return std::unexpected(BatchError::NoFilesFound);
     }
 
     const auto t_start = Clock::now();
@@ -727,15 +789,17 @@ DirProcessor::run_parallel_workers(std::vector<fs::path> files,
     atomic_files_succeeded_.store(0, std::memory_order_relaxed);
     atomic_files_failed_.store(0, std::memory_order_relaxed);
     atomic_files_skipped_.store(0, std::memory_order_relaxed);
+atomic_files_collision_.store(0, std::memory_order_relaxed);
     atomic_bytes_saved_.store(0, std::memory_order_relaxed);
     atomic_consecutive_failures_.store(0, std::memory_order_relaxed);
     atomic_cancelled_.store(false, std::memory_order_relaxed);
     // A previous batch's progress callback may have latched the caller's
     // flag. Reset only what WE set, so this batch is not born cancelled.
-    if (external_cancel_latched_ && cfg_.cancel_flag) {
+    if (external_cancel_latched_.load(std::memory_order_relaxed)
+        && cfg_.cancel_flag) {
         cfg_.cancel_flag->store(false, std::memory_order_relaxed);
     }
-    external_cancel_latched_ = false;
+    external_cancel_latched_.store(false, std::memory_order_relaxed);
 
     // ---- Sort by size descending if requested ----------------------------
     //  This improves tail-latency: large files start first, so by the time
@@ -746,7 +810,7 @@ DirProcessor::run_parallel_workers(std::vector<fs::path> files,
         try {
             sizes.reserve(files.size());
         } catch (...) {
-            return std::unexpected(BatchError::InternalError);  // Descriptive error
+            return std::unexpected(BatchError::InternalError);
         }
 
         for (usize i = 0; i < files.size(); ++i) {
@@ -771,7 +835,7 @@ DirProcessor::run_parallel_workers(std::vector<fs::path> files,
         try {
             sorted.reserve(files.size());
         } catch (...) {
-            return std::unexpected(BatchError::InternalError);  // Descriptive error
+            return std::unexpected(BatchError::InternalError);
         }
         for (const auto& [sz, idx] : sizes) {
             sorted.push_back(std::move(files[idx]));
@@ -785,7 +849,7 @@ DirProcessor::run_parallel_workers(std::vector<fs::path> files,
     try {
         results.resize(n);
     } catch (...) {
-        return std::unexpected(BatchError::InternalError);  // Descriptive error
+        return std::unexpected(BatchError::InternalError);
     }
 
     // ---- Flatten collision guard ------------------------------------
@@ -802,7 +866,7 @@ compute_output_path(files[i], root));
 const auto [it, inserted] = first_owner.emplace(std::move(key), i);
 if (!inserted) {
 results[i].input_path = files[i];
-results[i].status = FileStatus::IoError;
+results[i].status = FileStatus::OutputCollision;
 results[i].error_message =
 mp3packer::core::file_io::detail::safe_format(
 "output path collision",
@@ -829,19 +893,22 @@ return std::unexpected(BatchError::InternalError);
             if (self != nullptr) self->cfg_.optimizer.threads = saved;
         }
     } inner_budget_guard{this, cfg_.optimizer.threads};
-    if (cfg_.optimizer.threads <= 1 && n > 0) {
+    if (n > 0) {
         const u32 hw = std::thread::hardware_concurrency();
         const u32 active_file_threads =
             (thread_count < static_cast<u32>(n))
                 ? thread_count : static_cast<u32>(n);
-        if (hw > active_file_threads && active_file_threads > 0) {
+        // thread_count == 1 means an explicit --serial / --jobs 1 (or a
+        // single-core host). Boosting there would silently reintroduce the
+        // per-file parallelism the user asked to disable.
+        if (thread_count > 1 && hw > active_file_threads && active_file_threads > 0) {
             // hw / active_file_threads is already <= hw; the ceiling
             // only guards against absurd values on high-core hosts.
             // Capping at 8 starved the single-large-file case, which
             // is exactly what this budget exists for.
             u32 per_file = hw / active_file_threads;
             if (per_file > 32u) per_file = 32u;
-            if (per_file > 1u) cfg_.optimizer.threads = per_file;
+            if (per_file > cfg_.optimizer.threads) cfg_.optimizer.threads = per_file;
         }
     }
 
@@ -859,19 +926,23 @@ return std::unexpected(BatchError::InternalError);
         p.files_succeeded = atomic_files_succeeded_.load(std::memory_order_relaxed);
         p.files_failed    = atomic_files_failed_.load(std::memory_order_relaxed);
         p.files_skipped   = atomic_files_skipped_.load(std::memory_order_relaxed);
+p.files_collision = atomic_files_collision_.load(std::memory_order_relaxed);
         p.bytes_saved     = static_cast<isize>(std::clamp<i64>(
             atomic_bytes_saved_.load(std::memory_order_relaxed),
             std::numeric_limits<isize>::min(),
             std::numeric_limits<isize>::max()));
         p.elapsed = std::chrono::duration_cast<Ms>(Clock::now() - batch_start_time_);
-        if (p.files_succeeded > 0) {
-            const auto elapsed_ms = p.elapsed.count();
-            const usize done = p.files_succeeded + p.files_failed + p.files_skipped;
-            const auto per_file = elapsed_ms / static_cast<i64>(done > 0 ? done : 1);
+        // ONE denominator for ETA and throughput: every terminal state
+        // (success / failure / skip / collision) consumes wall time.
+        const usize done = p.completed();
+        const auto elapsed_ms = p.elapsed.count();
+        if (done > 0 && elapsed_ms > 0) {
+            const auto per_file = elapsed_ms / static_cast<i64>(done);
             p.eta = Ms{static_cast<i64>(n > done ? n - done : 0) * per_file};
         }
-        const f64 seconds = static_cast<f64>(p.elapsed.count()) / 1000.0;
-        if (seconds > 0.0) p.files_per_second = static_cast<f64>(p.files_succeeded) / seconds;
+        const f64 seconds = static_cast<f64>(elapsed_ms) / 1000.0;
+        if (seconds > 0.0)
+            p.files_per_second = static_cast<f64>(done) / seconds;
         emit_progress(p);
     };
 
@@ -888,8 +959,8 @@ return std::unexpected(BatchError::InternalError);
         bool expected = false;
         if (!drain_done.compare_exchange_strong(expected, true)) return;
         for (usize j = 0; j < n; ++j) {
-            // Collision slots stay for the workers: they count as failures.
-            if (results[j].status == FileStatus::IoError) continue;
+            // Collision slots stay for the workers: counted separately, not failures.
+            if (results[j].status == FileStatus::OutputCollision) continue;
             bool e = false;
             if (claimed[j].compare_exchange_strong(e, true)) {
                 results[j].input_path = files[j];
@@ -911,12 +982,14 @@ return std::unexpected(BatchError::InternalError);
     auto worker = [&](usize i, usize) {
         bool e = false;
         if (!claimed[i].compare_exchange_strong(e, true)) return;
-        if (results[i].status == FileStatus::IoError) {   // flatten collision
-            note_failure();
-            emit_for(i);
-            if (should_cancel()) drain();
-            return;
-        }
+        if (results[i].status == FileStatus::OutputCollision) {
+// Configuration error, not a processing failure: count separately,
+// do not trip the consecutive-failure breaker.
+atomic_files_collision_.fetch_add(1, std::memory_order_relaxed);
+emit_for(i);
+if (should_cancel()) drain();
+return;
+}
         if (should_cancel()) {
             results[i].input_path = files[i];
             results[i].status = FileStatus::Cancelled;
@@ -966,7 +1039,7 @@ return std::unexpected(BatchError::InternalError);
     try {
         batch.files = std::move(results);
     } catch (...) {
-        return std::unexpected(BatchError::InternalError);  // Descriptive error
+        return std::unexpected(BatchError::InternalError);
     }
 
     // ---- Aggregate counters ----------------------------------------------
@@ -975,7 +1048,9 @@ return std::unexpected(BatchError::InternalError);
     batch.files_failed =
         atomic_files_failed_.load(std::memory_order_relaxed);
     batch.files_skipped =
-        atomic_files_skipped_.load(std::memory_order_relaxed);
+atomic_files_skipped_.load(std::memory_order_relaxed);
+batch.files_collision =
+atomic_files_collision_.load(std::memory_order_relaxed);
 
     // ---- Aggregate bytes / timings ---------------------------------------
     // Savings are aggregated over *successful* files only: failed,
@@ -1059,6 +1134,7 @@ return std::unexpected(BatchError::InternalError);
 std::expected<BatchResult, BatchError>
 DirProcessor::process_files(std::vector<fs::path> files) noexcept
 {
+    for (const auto& p : files) (void)accept_file(p);   // fill size_cache_
     return run_parallel_workers(std::move(files), fs::path{});
 }
 
@@ -1127,56 +1203,34 @@ for_each_mp3_file(const fs::path& root, bool recursive,
                   Fn&& fn) noexcept
 {
     std::error_code ec;
-    if (!fs::exists(root, ec)) {
-        return std::unexpected(BatchError::RootNotFound);
-    }
-    if (ec) {
-        return std::unexpected(BatchError::RootNotAccessible);
-    }
-    if (!fs::is_directory(root, ec)) {
-        return std::unexpected(BatchError::RootNotDirectory);
-    }
-    if (ec) {
-        return std::unexpected(BatchError::RootNotAccessible);
-    }
-    try {
-        auto visit = [&](const fs::path& p) {
-            std::error_code file_ec;
-            if (!fs::is_regular_file(p, file_ec) || file_ec) return;
-            // Same default policy as DirProcessor::accept_file(), so the
-            // pre-flight count cannot disagree with enumerate() about hidden
-            // files or symlinked entries.
-            if (!follow_symlinks) {
-                std::error_code link_ec;
-                if (fs::is_symlink(p, link_ec) && !link_ec) return;
-            }
-            if (!include_hidden) {
-                const std::u8string name =
-                    mp3packer::platform::upath::basename_utf8(p);
-                if (!name.empty() && name[0] == u8'.') return;
-            }
-            if (!has_extension(p, kDefaultExtension)) return;
-            const auto sz = fs::file_size(p, file_ec);
-            if (file_ec) return;
-            fn(p, static_cast<u64>(sz));
-        };
-        if (recursive) {
-            fs::recursive_directory_iterator it{root, ec};
-            if (ec) {
-                return std::unexpected(BatchError::RootNotAccessible);
-            }
-            for (const auto& entry : it) visit(entry.path());
-        } else {
-            fs::directory_iterator it{root, ec};
-            if (ec) {
-                return std::unexpected(BatchError::RootNotAccessible);
-            }
-            for (const auto& entry : it) visit(entry.path());
+    if (!fs::exists(root, ec)) return std::unexpected(BatchError::RootNotFound);
+    if (ec) return std::unexpected(BatchError::RootNotAccessible);
+    if (!fs::is_directory(root, ec)) return std::unexpected(BatchError::RootNotDirectory);
+    if (ec) return std::unexpected(BatchError::RootNotAccessible);
+
+    const auto visit = [&](const fs::directory_entry& entry) -> bool {
+        const fs::path p = entry.path();
+        std::error_code fec;
+        if (!fs::is_regular_file(p, fec) || fec) return true;
+        if (!follow_symlinks) {
+            std::error_code lec;
+            if (fs::is_symlink(p, lec) && !lec) return true;
         }
-    } catch (...) {
-        return std::unexpected(BatchError::InternalError);
-    }
-    return {};
+        if (!include_hidden) {
+            const std::u8string name =
+                mp3packer::platform::upath::basename_utf8(p);
+            if (!name.empty() && name[0] == u8'.') return true;
+        }
+        if (!has_extension(p, kDefaultExtension)) return true;
+        const auto sz = entry.file_size(fec);
+        if (fec) return true;
+        fn(p, static_cast<u64>(sz));
+        return true;
+    };
+    // Same traversal as enumerate(): symlink policy and cycle detection
+    // can no longer diverge between the counters and the file list.
+    return walk_tree(root, recursive, follow_symlinks, visit,
+                     []() noexcept { return true; });
 }
 
 std::expected<usize, BatchError>

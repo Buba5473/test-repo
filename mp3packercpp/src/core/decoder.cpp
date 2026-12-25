@@ -9,6 +9,8 @@
 // ============================================================================
 
 #include "core/decoder.hpp"
+#include <algorithm>
+#include <limits>
 
 #if defined(MP3PACKER_HAVE_MINIMP3) && MP3PACKER_HAVE_MINIMP3
 
@@ -18,8 +20,16 @@
 // library; tests use decode_mp3_to_pcm16() instead of including minimp3.h
 // directly.
 #define MINIMP3_IMPLEMENTATION
-#define MINIMP3_FLOAT_OUTPUT 0
+// NOTE: minimp3 picks the sample type by DEFINEDNESS of
+// MINIMP3_FLOAT_OUTPUT (defined => float, undefined => int16_t),
+// NOT by its value. The historical "#define MINIMP3_FLOAT_OUTPUT 0"
+// therefore requested float output and broke mp3dec_decode_frame()
+// (cannot convert short int* to float*). Leave it undefined to keep
+// int16_t samples, matching DecodedPcm::samples.
 #include "minimp3.h"
+// Loud guard against upstream semantics drift.
+static_assert(std::is_same_v<mp3d_sample_t, std::int16_t>,
+    "minimp3 must provide int16 samples; do not define MINIMP3_FLOAT_OUTPUT");
 
 namespace mp3packer::core {
 
@@ -29,7 +39,7 @@ std::expected<DecodedPcm, DecodeError>
 decode_mp3_to_pcm16(ByteView mp3_bytes) noexcept
 {
     if (mp3_bytes.empty()) {
-        return std::unexpected(DecodeError::EmptyInput);  // Descriptive error
+        return std::unexpected(DecodeError::EmptyInput);
     }
 
     mp3dec_t dec;
@@ -40,7 +50,7 @@ decode_mp3_to_pcm16(ByteView mp3_bytes) noexcept
     try {
         frame.resize(kFrameMax);
     } catch (...) {
-        return std::unexpected(DecodeError::OutOfMemory);  // Descriptive error
+        return std::unexpected(DecodeError::OutOfMemory);
     }
 
     DecodedPcm out;
@@ -53,7 +63,9 @@ decode_mp3_to_pcm16(ByteView mp3_bytes) noexcept
             const int samples = mp3dec_decode_frame(
                 &dec,
                 mp3_bytes.data() + offset,
-                static_cast<int>(mp3_bytes.size() - offset),
+                static_cast<int>(std::min<std::size_t>(
+    mp3_bytes.size() - offset,
+    static_cast<std::size_t>(std::numeric_limits<int>::max()))),
                 frame.data(),
                 &info);
             if (info.frame_bytes == 0) break;
@@ -69,10 +81,10 @@ decode_mp3_to_pcm16(ByteView mp3_bytes) noexcept
             }
         }
     } catch (...) {
-        return std::unexpected(DecodeError::OutOfMemory);  // Descriptive error
+        return std::unexpected(DecodeError::OutOfMemory);
     }
 
-    if (!any) return std::unexpected(DecodeError::NoFramesDecoded);  // Descriptive error
+    if (!any) return std::unexpected(DecodeError::NoFramesDecoded);
     return out;
 }
 
@@ -89,7 +101,7 @@ bool decoder_available() noexcept { return false; }
 std::expected<DecodedPcm, DecodeError>
 decode_mp3_to_pcm16(ByteView /*mp3_bytes*/) noexcept
 {
-    return std::unexpected(DecodeError::Unsupported);  // Descriptive error
+    return std::unexpected(DecodeError::Unsupported);
 }
 
 } // namespace mp3packer::core

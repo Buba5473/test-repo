@@ -206,9 +206,9 @@ if(MP3PACKER_GCC_LIKE)
     add_compile_options($<$<CONFIG:Release>:-O3>)
     add_compile_options($<$<CONFIG:Release>:-fno-math-errno>)
     add_compile_options($<$<CONFIG:Release>:-fno-trapping-math>)
-    add_compile_options($<$<CONFIG:Release>:-funroll-loops>)
     add_compile_options($<$<CONFIG:Release>:-fstrict-aliasing>)
     add_compile_options($<$<CONFIG:Release>:-fno-plt>)
+add_compile_options($<$<CONFIG:Release>:-fno-semantic-interposition>)
     add_compile_options($<$<CONFIG:Release>:-fvisibility=hidden>)
     add_compile_options($<$<CONFIG:Release>:-fvisibility-inlines-hidden>)
 
@@ -288,8 +288,12 @@ endif()
 # ============================================================================
 #  PGO (Profile-Guided Optimization)
 # ============================================================================
+set(MP3PACKER_PGO_MODE "auto" CACHE STRING "PGO stage: generate|use|auto")
 if(MP3PACKER_ENABLE_PGO AND MP3PACKER_GCC_LIKE)
-    if(EXISTS "${CMAKE_BINARY_DIR}/pgo-data")
+    if(MP3PACKER_PGO_MODE STREQUAL "use" AND NOT EXISTS "${CMAKE_BINARY_DIR}/pgo-data")
+        message(FATAL_ERROR "MP3PACKER_PGO_MODE=use but pgo-data is missing")
+    endif()
+    if(EXISTS "${CMAKE_BINARY_DIR}/pgo-data" AND NOT MP3PACKER_PGO_MODE STREQUAL "generate")
         add_compile_options(-fprofile-use=${CMAKE_BINARY_DIR}/pgo-data)
         add_compile_options(-fprofile-correction)
         add_link_options(-fprofile-use=${CMAKE_BINARY_DIR}/pgo-data)
@@ -421,6 +425,12 @@ if(MP3PACKER_BUILD_BENCHMARKS)
     )
     set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
     FetchContent_MakeAvailable(benchmark)
+    # Third-party warnings are not actionable under -Werror.
+    foreach(tgt benchmark benchmark_main)
+    if(TARGET ${tgt})
+    target_compile_options(${tgt} PRIVATE -w)
+    endif()
+    endforeach()
 endif()
 
 # ============================================================================
@@ -510,6 +520,7 @@ if(MP3PACKER_HAVE_MINIMP3)
 endif()
 
 target_compile_features(mp3packercore PUBLIC cxx_std_23)
+target_compile_options(mp3packercore PRIVATE $<$<CONFIG:Release>:-funroll-loops>)
 
 # ---- Per-source SIMD flags -------------------------------------------------
 #  These files use intrinsics and MUST be compiled with matching flags.
@@ -648,8 +659,7 @@ endif()
 # ============================================================================
 if(MP3PACKER_BUILD_TESTS)
     enable_testing()
-    # Hoisted: gtest_discover_tests must be available even when the
-    # unit-test GLOB is empty and that block is skipped.
+    # GoogleTest discovery helper (used by every test target below).
     include(GoogleTest)
 
     # --- Unit tests (core) -------------------------------------------------
@@ -659,7 +669,7 @@ if(MP3PACKER_BUILD_TESTS)
         add_executable(mp3packer_tests ${MP3PACKER_UNIT_TEST_SOURCES})
         target_link_libraries(mp3packer_tests
             PRIVATE mp3packer::core GTest::gtest_main)
-        gtest_discover_tests(mp3packer_tests PROPERTIES LABELS "unit")
+        gtest_discover_tests(mp3packer_tests PROPERTIES LABELS "unit" DISCOVERY_TIMEOUT 120)
     else()
         message(STATUS "mp3packercpp: tests/unit empty — mp3packer_tests skipped")
     endif()
@@ -686,8 +696,7 @@ if(MP3PACKER_BUILD_TESTS)
                 PRIVATE ${STDCXXEXP_LIBRARY})
         endif()
         gtest_discover_tests(mp3packer_cli_tests
-            PROPERTIES LABELS "cli"
-        )
+            PROPERTIES LABELS "cli" DISCOVERY_TIMEOUT 120)
     endif()
 
     # --- Golden / regression tests ----------------------------------------
@@ -697,7 +706,7 @@ if(MP3PACKER_BUILD_TESTS)
         add_executable(mp3packer_golden ${MP3PACKER_GOLDEN_TEST_SOURCES})
         target_link_libraries(mp3packer_golden
             PRIVATE mp3packer::core GTest::gtest_main)
-        gtest_discover_tests(mp3packer_golden PROPERTIES LABELS "golden")
+        gtest_discover_tests(mp3packer_golden PROPERTIES LABELS "golden" DISCOVERY_TIMEOUT 120)
     else()
         message(STATUS "mp3packercpp: tests/golden empty — mp3packer_golden skipped")
     endif()
@@ -805,11 +814,16 @@ if(MP3PACKER_INSTALL_HEADERS)
     # headers. They are installed for embedders that compile self_test.cpp
     # themselves; the symbols live in the CLI, NOT in mp3packercore.
     install(DIRECTORY src/core src/simd src/platform src/cli
-    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
-    COMPONENT Development
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+        COMPONENT Development
         FILES_MATCHING
-            PATTERN "*.hpp"
-            PATTERN "*.h"
+        PATTERN "*.hpp"
+        PATTERN "*.h"
+        PATTERN "self_test*" EXCLUDE
+    )
+    install(FILES src/cli/self_test.hpp src/cli/self_test_corpus.hpp
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cli
+        COMPONENT TestDev
     )
 endif()
 
@@ -903,6 +917,11 @@ include(CPack)
 #  CI-friendly targets
 # ============================================================================
 
+# Built-in regression battery as a ctest entry (label: core).
+if(MP3PACKER_BUILD_TESTS AND MP3PACKER_BUILD_CLI AND TARGET mp3packer)
+add_test(NAME self-test COMMAND mp3packer --self-test --depth quick)
+set_tests_properties(self-test PROPERTIES LABELS "core")
+endif()
 if(MP3PACKER_BUILD_TESTS AND UNIX AND MP3PACKER_BUILD_CLI)
     # Integration scripts (require lame/ffmpeg/mpg123/mp3val;
     # each script self-skips if its external tools are missing).
@@ -999,7 +1018,7 @@ endif()
 
 
 # ============================================================================
-#  AddressSanitizer from LLVM sources (cmake/BuildAsan.cmake)
+#  Sanitizers via system toolchain runtimes (cmake/BuildAsan.cmake)
 # ============================================================================
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/BuildAsan.cmake")
 
@@ -1018,7 +1037,8 @@ message(STATUS "  Baseline -march : ${MP3PACKER_BASELINE_MARCH}")
 message(STATUS "  SSE4.1          : ${MP3PACKER_ENABLE_SSE41}")
 message(STATUS "  AVX2            : ${MP3PACKER_ENABLE_AVX2}")
 message(STATUS "  AVX-512         : ${MP3PACKER_ENABLE_AVX512}")
-message(STATUS "  ASan (source)   : ${MP3PACKER_ASAN_STATUS}")
+message(STATUS "  ASan            : ${MP3PACKER_ASAN_STATUS}")
+message(STATUS "  UBSan           : ${MP3PACKER_UBSAN_STATUS}")
 message(STATUS "  PGO             : ${MP3PACKER_ENABLE_PGO}")
 message(STATUS "  Static runtime  : ${MP3PACKER_STATIC_RUNTIME}")
 message(STATUS "  Build CLI       : ${MP3PACKER_BUILD_CLI}")

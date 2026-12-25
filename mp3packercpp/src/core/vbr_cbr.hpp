@@ -165,6 +165,15 @@ struct FrameMeasurement {
     /// Channel mode of the source stream.
     ChannelMode channel_mode{ChannelMode::Stereo};
 
+    /// Audio-critical header fields that MUST survive VBR<->CBR conversion:
+    /// mode_ext carries the per-frame MS-stereo flag; emphasis drives the
+    /// decoder's de-emphasis filter. Packed into the existing tail padding
+    /// so sizeof(FrameMeasurement) stays <= 24.
+    std::uint8_t mode_ext : 2 = 0;
+    Emphasis     emphasis : 2 = Emphasis::None;
+    bool         copyright : 1 = false;
+    bool         original  : 1 = true;
+    bool         is_private : 1 = false;
     /// Sample rate in Hz.
     std::uint32_t sample_rate_hz{0};
 
@@ -199,11 +208,9 @@ struct BitrateAnalysis {
 
     std::vector<FrameMeasurement> frames;
 
-    // Public API (external use only): convenience classifiers. The in-tree
-    // pipeline compares BitrateMode directly; these accessors
-    // are exercised by the test suite and useful for external
-    // callers that want a single boolean.
-[[nodiscard]] constexpr bool is_vbr() const noexcept {
+    // is_cbr() is used by optimize_streamed's prescan reclassification
+    // gate; is_vbr() remains an external convenience classifier.
+[[nodiscard]] MP3PACKER_API_EXTENSION constexpr bool is_vbr() const noexcept {
         return mode == BitrateMode::VBR || mode == BitrateMode::ABR;
     }
     [[nodiscard]] constexpr bool is_cbr() const noexcept {
@@ -488,16 +495,14 @@ build_headers_from_plan(
         h.samplerate_idx = mask_to<u8, 2>(mpeg_tables::samplerate_index(
             analysis.version, analysis.sample_rate_hz));
         h.padding        = padding_per_frame[i] != 0;
-        h.is_private     = false;
-        // Preserve per-frame ChannelMode. Mode switching between
-        // Stereo/JointStereo/DualChannel is legal MP3 and must
-        // survive lossless VBR<->CBR conversion unchanged, since
-        // side-info layout depends on it.
+        h.is_private     = measurements[i].is_private;
+        // Preserve ChannelMode AND mode_ext: the MS-stereo flag lives in
+        // mode_ext and is audio-critical for joint stereo.
         h.mode           = measurements[i].channel_mode;
-        h.mode_ext       = 0;
-        h.copyright      = false;
-        h.original       = true;
-        h.emphasis       = Emphasis::None;
+        h.mode_ext       = measurements[i].mode_ext;
+        h.copyright      = measurements[i].copyright;
+        h.original       = measurements[i].original;
+        h.emphasis       = measurements[i].emphasis;
         out_headers[i]   = h;
     }
 }
@@ -705,7 +710,7 @@ class BitrateAnalysisAccumulator {
 public:
     BitrateAnalysisAccumulator() noexcept { reset(); }
 
-    void reset() noexcept {
+    MP3PACKER_API_EXTENSION void reset() noexcept {
         hist_.fill(0);
         min_kbps_ = std::numeric_limits<std::uint32_t>::max();
         max_kbps_ = 0;

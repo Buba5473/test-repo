@@ -43,6 +43,14 @@ namespace detail {
 
 static_assert(simd::kImpossibleCost == core::kImpossibleCost,
               "cost sentinels must agree across core and SIMD");
+// Pin the dispatcher's batch capacities to the per-ISA constants:
+// two spellings of the same numbers must not drift apart.
+static_assert(max_tables_per_batch(Isa::Avx512) == kAvx512BatchTables,
+              "AVX-512 batch capacity must match the kernel constant");
+static_assert(max_tables_per_batch(Isa::Avx2) == kAvx2BatchTables,
+              "AVX2 batch capacity must match the kernel constant");
+static_assert(max_tables_per_batch(Isa::Sse41) == kSse41BatchTables,
+              "SSE4.1 batch capacity must match the kernel constant");
 
 // ---------------------------------------------------------------------------
 //  compute_region_cost
@@ -68,17 +76,23 @@ compute_region_cost(std::span<const core::QuantPair> pairs,
     // Linbits tables (16..31): the SIMD kernels handle the extended
     // range — index clamped to max_x/max_y, escape cost read from
     // HuffmanEncodeEntry::linbits (the same quantity bit_cost() uses).
-    switch (detail::current_isa()) {
-    case Isa::Avx512:
-        return avx512::compute_region_cost(pairs, table);
-    case Isa::Avx2:
-        return avx2::compute_region_cost(pairs, table);
-    case Isa::Sse41:
-        return sse41::compute_region_cost(pairs, table);
-    case Isa::Scalar:
-    default:
-        return core::compute_region_cost_scalar(pairs, table);
-    }
+    // Size-aware cascade: a 16-30-pair region on an AVX-512 host must not
+    // fall to scalar just because it is below the AVX-512 vector width.
+    const Isa isa = detail::current_isa();
+    const std::size_t n = pairs.size();
+#if MP3PACKER_COMPILED_AVX512
+    if (isa == Isa::Avx512 && n >= kAvx512MinPairs)
+        return compute_region_cost_avx512(pairs, table);
+#endif
+#if MP3PACKER_COMPILED_AVX2
+    if (isa >= Isa::Avx2 && n >= kAvx2MinPairs)
+        return compute_region_cost_avx2(pairs, table);
+#endif
+#if MP3PACKER_COMPILED_SSE41
+    if (isa >= Isa::Sse41 && n >= kSse41MinPairs)
+        return compute_region_cost_sse41(pairs, table);
+#endif
+    return core::compute_region_cost_scalar(pairs, table);
 }
 
 // ---------------------------------------------------------------------------
@@ -119,7 +133,8 @@ compute_region_cost_batch(std::span<const core::QuantPair>     pairs,
     // Linbits tables: batch cost uses the SIMD kernels too — every
     // kernel extracts the per-entry escape cost from
     // HuffmanEncodeEntry::linbits, so mixed batches stay consistent
-    // across ISAs (locked in by tests/unit/test_simd_linbits.cpp).
+    // across ISAs (locked in by the --self-test invariants "simd_active"
+// and "simd_cross", plus tests/fuzz/fuzz_huffman_vs_exhaustive.cpp).
     switch (detail::current_isa()) {
     case Isa::Avx512:
         return avx512::compute_region_cost_batch(pairs, tables, out_costs);

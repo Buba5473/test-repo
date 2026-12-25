@@ -157,8 +157,9 @@ enum class FileStatus : u8 {
     Skipped,
     Success,
     OptimizeFailed,
-    IoError,
-    Cancelled,
+IoError,
+OutputCollision,
+Cancelled,
 };
 
 [[nodiscard]] constexpr std::string_view
@@ -169,7 +170,8 @@ to_string(FileStatus s) noexcept
         case FileStatus::Skipped:         return "skipped";
         case FileStatus::Success:         return "success";
         case FileStatus::OptimizeFailed:  return "optimize-failed";
-        case FileStatus::IoError:         return "io-error";
+        case FileStatus::IoError:        return "io-error";
+case FileStatus::OutputCollision: return "output-collision";
         case FileStatus::Cancelled:       return "cancelled";
     }
     return "?";
@@ -244,8 +246,16 @@ struct FileResult {
 // construct it with an rvalue, or move an lvalue:
 //     DirProcessor proc{std::move(cfg)};
 //
+#if defined(__cpp_lib_move_only_function)
 using FileFilter = std::move_only_function<
-    bool(const fs::path&, u64) const>;
+bool(const fs::path&, u64) const>;
+#else
+// libc++ toolchains without std::move_only_function (feature-test macro
+// absent): fall back to std::function. Its operator() is const, so
+// const-context invocation (DirProcessor::accept_file) still works;
+// the cost is one heap allocation + virtual dispatch per call.
+using FileFilter = std::function<bool(const fs::path&, u64)>;
+#endif
 
 /// Built-in filter factories.
 namespace filters {
@@ -425,7 +435,13 @@ struct BatchProgress {
     usize files_succeeded{0};
     usize files_failed{0};
     usize files_skipped{0};
-
+    /// Inputs rejected because their output path was already claimed.
+    usize files_collision{0};
+    /// Files no longer pending. ONE definition shared by the batch
+    /// emitter and the CLI progress callback.
+    [[nodiscard]] constexpr usize completed() const noexcept {
+        return files_succeeded + files_failed + files_skipped + files_collision;
+    }
     /// Cumulative bytes saved across all successful files so far.
     isize bytes_saved{0};
 
@@ -442,6 +458,9 @@ struct BatchProgress {
 /// Callback invoked after each file is processed. Return `false` to
 /// request cancellation: sets the internal flag AND `cancel_flag`
 /// (when provided), interrupting the in-flight optimizer too.
+/// CONTRACT: with serialize_progress the callback runs while
+/// progress_mutex_ is held. It must not call back into DirProcessor
+/// methods that take that mutex (deadlock).
 using BatchProgressCallback = std::function<bool(const BatchProgress&)>;
 
 // ============================================================================
@@ -460,8 +479,10 @@ struct BatchResult {
     usize files_succeeded{0};
     usize files_failed{0};
     usize files_skipped{0};
-
-    // ---- Byte counters -----------------------------------------------------
+/// Inputs mapped to an already-claimed output path (flatten layout).
+/// Configuration error, not a processing failure.
+usize files_collision{0};
+// ---- Byte counters -----------------------------------------------------
     u64 total_input_bytes{0};
     u64 total_output_bytes{0};
     isize total_bytes_saved{0};
@@ -481,8 +502,9 @@ struct BatchResult {
 
     [[nodiscard]] MP3PACKER_API_EXTENSION constexpr bool all_succeeded() const noexcept {
         return fatal_error == BatchError::Ok
-            && files_failed == 0
-            && files_total > 0;
+&& files_failed == 0
+&& files_collision == 0
+&& files_total > 0;
     }
 
     [[nodiscard]] constexpr bool has_failures() const noexcept {
@@ -596,7 +618,8 @@ private:
     /// Decide whether a given file passes `cfg_.filter` and other checks.
     /// Returns `std::nullopt` if rejected, or the file size on acceptance.
     [[nodiscard]] std::optional<u64>
-    accept_file(const fs::path& path) const noexcept;
+    accept_file(const fs::path& path,
+                std::optional<u64> known_size = std::nullopt) const noexcept;
 
     /// Process a single file. Called from worker threads.
     [[nodiscard]] FileResult
@@ -628,13 +651,14 @@ private:
     std::atomic<usize>       atomic_files_succeeded_{0};
     std::atomic<usize>       atomic_files_failed_{0};
     std::atomic<usize>       atomic_files_skipped_{0};
+std::atomic<usize>       atomic_files_collision_{0};
     std::atomic<i64>       atomic_bytes_saved_{0};
     std::atomic<usize>       atomic_consecutive_failures_{0};
     std::atomic<bool>        atomic_cancelled_{false};
     // True when WE latched the caller's cancel_flag from a progress
     // callback. Cleared (and the flag reset) at the next batch start so a
     // reused DirProcessor is not born cancelled.
-    bool external_cancel_latched_{false};
+    std::atomic<bool> external_cancel_latched_{false};
     std::chrono::steady_clock::time_point batch_start_time_{};
     // sizes recorded by accept_file(), reused by the sort pass.
     mutable std::unordered_map<fs::path, u64> size_cache_{};

@@ -1,5 +1,5 @@
 // ============================================================================
-// mp3packercpp — диагностика верификации (MP3PACKER_VERIFY_PATCH_V1)
+// mp3packercpp — диагностика верификации
 // Форматтеры написаны вручную: noexcept не допускает std::format.
 // License: MIT
 // ============================================================================
@@ -115,7 +115,8 @@ PcmDiff pcm_diff(const short* a, std::size_t na, const short* b, std::size_t nb)
 }
 
 std::size_t format_pcm_diff(const PcmDiff& d, unsigned channels,
-                            char* buf, std::size_t cap) noexcept {
+unsigned samples_per_frame,
+char* buf, std::size_t cap) noexcept {
     if (buf == nullptr || cap == 0) return 0;
     Appender a{buf, buf + cap - 1};
     const unsigned ch = channels != 0 ? channels : 1u;
@@ -125,7 +126,7 @@ std::size_t format_pcm_diff(const PcmDiff& d, unsigned channels,
     a.i(static_cast<std::int64_t>(d.n_b) - static_cast<std::int64_t>(d.n_a));
     a.sv(")");
     if (d.first != static_cast<std::size_t>(-1)) {
-        const std::size_t fs = 1152u * ch;
+        const std::size_t fs = static_cast<std::size_t>(samples_per_frame != 0 ? samples_per_frame : 1152u) * ch;
         a.sv("; first diff @ sample "); a.u(d.first);
         a.sv(" (frame "); a.u(d.first / fs);
         a.sv(", ch "); a.u(d.first % ch);

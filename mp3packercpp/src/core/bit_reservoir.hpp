@@ -103,6 +103,11 @@ namespace mp3packer::core {
 /// MPEG-1/2 Layer III hard limit on `main_data_begin` (9-bit field).
 inline constexpr std::uint16_t kMaxMainDataBegin = 511;
 
+/// Hard reservoir ceiling in BITS. ONE spelling of kMaxMainDataBegin*8,
+/// shared by the solver, the pre-flight walk and the failure diagnostics.
+inline constexpr std::uint32_t kMaxReservoirBits =
+    static_cast<std::uint32_t>(kMaxMainDataBegin) * 8u;
+
 /// Upper bound for the diagnostic prefix-sum buffers, chosen so
 /// the u32 accumulation cannot overflow. solve() itself has no
 /// window limit (single O(n) sweep); compute_prefix_sums() is
@@ -114,6 +119,19 @@ inline constexpr std::uint16_t kMaxMainDataBegin = 511;
 //   full frame size, NOT kMaxMainDataBegin*8 — see the static_assert
 //   at the bottom of this header.
 inline constexpr std::size_t kMaxWindowFrames = 262144;
+/// Per-thread work required to amortise one worker spawn, plus the
+/// absolute floor. ONE source: the solver AND the self-test parity check
+/// both derive the effective threshold from these.
+inline constexpr std::size_t kThreadedPrefixSumPerThread = 16384;
+inline constexpr std::size_t kThreadedPrefixSumMinFrames = 32768;
+[[nodiscard]] constexpr std::size_t
+threaded_prefix_sum_threshold(std::size_t nthreads) noexcept
+{
+    const std::size_t scaled =
+        kThreadedPrefixSumPerThread * (nthreads != 0 ? nthreads : 1);
+    return scaled > kThreadedPrefixSumMinFrames
+        ? scaled : kThreadedPrefixSumMinFrames;
+}
 
 // ============================================================================
 //  Strong types
@@ -173,7 +191,8 @@ struct ByteCount {
     /// Used in-tree by Mp3Optimizer::solve_reservoir_stream() and
     /// detail::build_reservoir_inputs() (vbr_cbr.hpp).
 [[nodiscard]] constexpr BitCount to_bits() const noexcept {
-        return BitCount{value << 3u};
+        const auto [v, ok] = checked_mul_u32(value, 8u);
+        return BitCount{ok ? v : std::numeric_limits<std::uint32_t>::max()};
     }
 };
 
@@ -283,8 +302,13 @@ struct FrameOutput {
     /// BitReservoirSolver::verify_round_trip(); also available to
     /// external callers as a cheap alignment probe.
     [[nodiscard]] constexpr bool is_aligned() const noexcept {
-        return (borrowed_bits.value & 7u) == 0;
+        return mp3packer::is_aligned(borrowed_bits.value, 8u);
     }
+    /// Member-wise equality. The self-test compares solver outputs
+    /// with std::equal; libstdc++ lowers that to memcmp for trivially
+    /// copyable types, libc++ requires a real operator==.
+    [[nodiscard]] constexpr bool
+    operator==(const FrameOutput&) const noexcept = default;
 };
 
 // ============================================================================
@@ -333,7 +357,7 @@ struct ReservoirConfig {
     /// of the original OCaml mp3packer's "minimize bit reservoir" mode.
     /// Unlike `prefer_immediate_flush`, this does not depend on the
     /// per-frame `forces_flush` hint.
-    /// API extension (external use only): not exposed by the CLI.
+    /// Exposed by the CLI as -z / --minimize-reservoir.
     bool minimize_reservoir{false};
 
     /// If true, verify_round_trip() re-derives the canonical pool
@@ -355,8 +379,8 @@ bool use_simd{true};
 
     /// If true, run the prefix sums across worker threads
     /// (block scan + serial block-prefix + offset add). Fires only
-    /// when the window has at least kThreadedPrefixSumMinFrames
-    /// (131072) entries — below that, thread-spawn overhead
+    /// when the window has at least the effective threshold
+    /// (kThreadedPrefixSumMinFrames = 32768, scaled per thread) — below that, thread-spawn overhead
     /// dominates and the SIMD/AVX2 single-threaded kernel wins.
     ///
     /// Enabled by the optimizer when threads > 1 and verify_round_trip
@@ -529,8 +553,8 @@ reservoir_step(const FrameInput& f, const FrameInput* next,
                bool flush, bool minimize) noexcept
 {
     ReservoirStep s{};
-    s.cap  = f.slot_bits.value & ~7u;
-    s.need = (f.main_data_bits.value + 7u) & ~7u;
+    s.cap  = static_cast<u32>(align_down(f.slot_bits.value, 8u));
+    s.need = byte_aligned_bits(f.main_data_bits.value);
     s.hard = static_cast<u32>(f.max_main_data_begin) * 8u;
     s.mdb  = pool;
     if (s.need > s.cap) {
@@ -547,7 +571,11 @@ reservoir_step(const FrameInput& f, const FrameInput* next,
             ? static_cast<u32>(raw)
             : ((s.cap >= s.need) ? pool
                : ((pool >= s.borrow) ? (pool - s.borrow) : 0u));
-        carry = reservoir_clamp(base, soft, next);
+        // surplus_cap is the hard ceiling for the carry. Clamping BEFORE
+        // the hint arithmetic keeps `surplus_cap - carry` non-negative by
+        // construction, so the negative-hint branch cannot underflow.
+        const u32 surplus_cap = s.cap + s.mdb - s.need;
+        carry = std::min(reservoir_clamp(base, soft, next), surplus_cap);
         if (f.reservoir_hint != 0) {
             const u32 pad_avail = (s.cap >= s.need) ? (s.cap - s.need) : 0u;
             if (f.reservoir_hint > 0) {
@@ -556,18 +584,13 @@ reservoir_step(const FrameInput& f, const FrameInput* next,
             } else {
                 const u32 extra = static_cast<u32>(
                     -static_cast<std::int64_t>(f.reservoir_hint)) * 8u;
-                const u32 cur_pad = s.cap + s.mdb - s.need - carry;
+                const u32 cur_pad = surplus_cap - carry;
                 const u32 room = (pad_avail > cur_pad) ? (pad_avail - cur_pad) : 0u;
                 const u32 take = std::min(room, extra);
                 carry = (carry >= take) ? (carry - take) : 0u;
             }
             carry = reservoir_clamp(carry, soft, next);
         }
-        // Invariant: padding is computed as cap + mdb - need - carry in
-        // unsigned arithmetic, so the carry must never exceed the frame's
-        // true surplus. A positive hint on top of an already-maximal base
-        // would otherwise wrap s.padding around UINT32_MAX.
-        const u32 surplus_cap = s.cap + s.mdb - s.need;
         if (carry > surplus_cap) carry = surplus_cap;
         if (f.forces_flush) carry = 0;
     }
@@ -608,11 +631,14 @@ struct ReservoirPreflight {
     u32   pool_bits{0};
     u32   borrow_bits{0};
     u32   deficit_bits{0};
-    u32   hard_limit_bits{kMaxMainDataBegin * 8u};
+    u32   hard_limit_bits{kMaxReservoirBits};
 };
 [[nodiscard]] inline ReservoirPreflight
 reservoir_preflight(std::span<const FrameInput> input,
-                    u32 soft_limit_bits) noexcept
+                    u32 soft_limit_bits,
+                    bool maximize = true,
+                    bool flush = false,
+                    bool minimize = false) noexcept
 {
     ReservoirPreflight r{};
     if (input.empty()) { r.ok = false; return r; }
@@ -622,8 +648,7 @@ reservoir_preflight(std::span<const FrameInput> input,
         const FrameInput* nxt =
             (i + 1 < input.size()) ? &input[i + 1] : nullptr;
         const auto s = reservoir_step(
-            f, nxt, pool, soft_limit_bits,
-            /*maximize=*/true, /*flush=*/false, /*minimize=*/false);
+            f, nxt, pool, soft_limit_bits, maximize, flush, minimize);
         if (!s.ok) {
             r.ok              = false;
             r.frame_index     = i;
@@ -651,7 +676,7 @@ public:
         : cfg_(cfg)
         , soft_limit_bits_(cfg.soft_reservoir_limit.value != 0
                                ? cfg.soft_reservoir_limit
-                               : BitCount{kMaxMainDataBegin * 8u}) {}
+                               : BitCount{kMaxReservoirBits}) {}
 
     BitReservoirSolver(const BitReservoirSolver&)                 = delete;
     BitReservoirSolver& operator=(const BitReservoirSolver&)     = delete;
@@ -689,10 +714,11 @@ public:
     //  that want to reject obviously-infeasible streams before
     //  allocating output buffers.
     //
-    //  Unlike `forward_pass()`, this ignores `maximize_carryover` /
-    //  `prefer_immediate_flush` subtleties — the check is a *necessary*
-    //  condition, not a sufficient one. `solve()` remains the
-    //  authoritative entry point.
+    //  Models the SAME policy as forward_pass() (maximize_carryover,
+    //  prefer_immediate_flush, minimize_reservoir and the effective soft
+    //  limit), so a flush policy (-r / -z / --streamable) can no longer
+    //  pass the gate and then fail the solve. `solve()` remains the
+    //  authoritative entry point; this is the cheap O(1)-memory gate.
     //
     //  Called by Mp3Optimizer::solve_reservoir_stream() and by both
     //  VBR/CBR converters (detail::solve_and_fill) as a cheap
@@ -740,7 +766,7 @@ public:
         // (511 байт × 8 бит).
         soft_limit_bits_ = (cfg.soft_reservoir_limit.value != 0)
             ? cfg.soft_reservoir_limit
-            : BitCount{kMaxMainDataBegin * 8u};
+            : BitCount{kMaxReservoirBits};
     }
 
     // Fills `prefix_surplus_` and `prefix_need_` with running totals
@@ -810,37 +836,68 @@ solve_reservoir(std::span<const FrameInput> input,
 /// Materialises the range and delegates to the span-based solver.
 /// the FrameInputRange concept for external callers.
 template <FrameInputRange R>
-[[nodiscard]] inline std::expected<std::vector<FrameOutput>, ReservoirError>
+[[nodiscard]] inline MP3PACKER_API_EXTENSION std::expected<std::vector<FrameOutput>, ReservoirError>
 solve_reservoir_range(R&& range, ReservoirConfig cfg = {}) {
-    std::vector<FrameInput> materialised;
-    try {
-        materialised.assign(std::ranges::begin(range),
-                            std::ranges::end(range));
-    } catch (...) {
-        return std::unexpected(ReservoirError::OutOfMemory);
-    }
-    return solve_reservoir(std::span<const FrameInput>{materialised}, cfg);
+// Contiguous ranges (vector / array / span) are solved in place:
+// no materialisation copy. Only non-contiguous random-access
+// ranges need the temporary vector.
+if constexpr (std::ranges::contiguous_range<R>) {
+return solve_reservoir(std::span<const FrameInput>{
+std::ranges::data(range), std::ranges::size(range)}, cfg);
+} else {
+std::vector<FrameInput> materialised;
+try {
+materialised.assign(std::ranges::begin(range),
+std::ranges::end(range));
+} catch (...) {
+return std::unexpected(ReservoirError::OutOfMemory);
+}
+return solve_reservoir(std::span<const FrameInput>{materialised}, cfg);
+}
 }
 
-/// Generic in/out overload — revives FrameOutputRange.
+/// Generic in/out overload (FrameOutputRange). Exercised by the
+/// self-test reservoir invariant; callers may preallocate output.
 /// `out` must hold at least as many elements as `range`.
 template <FrameInputRange R, FrameOutputRange O>
-[[nodiscard]] inline std::expected<void, ReservoirError>
+[[nodiscard]] inline MP3PACKER_API_EXTENSION std::expected<void, ReservoirError>
 solve_reservoir_into(R&& range, O&& out, ReservoirConfig cfg = {}) {
-    std::vector<FrameInput> in;
-    try {
-        in.assign(std::ranges::begin(range), std::ranges::end(range));
-    } catch (...) {
-        return std::unexpected(ReservoirError::OutOfMemory);
-    }
-    if (static_cast<std::size_t>(std::ranges::distance(out)) < in.size()) {
-        return std::unexpected(ReservoirError::InconsistentCapacity);
-    }
-    auto rc = solve_reservoir(std::span<const FrameInput>{in}, cfg);
-    if (!rc.has_value()) return std::unexpected(rc.error());
-    auto it = std::ranges::begin(out);
-    for (const auto& o : *rc) { *it = o; ++it; }
-    return {};
+if constexpr (std::ranges::contiguous_range<R>) {
+const std::span<const FrameInput> in{
+std::ranges::data(range), std::ranges::size(range)};
+if (static_cast<std::size_t>(std::ranges::distance(out)) < in.size()) {
+return std::unexpected(ReservoirError::InconsistentCapacity);
+}
+if constexpr (std::ranges::contiguous_range<O>) {
+// Zero-allocation path: solve straight into the caller's buffer.
+BitReservoirSolver solver{cfg};
+auto rc = solver.solve(in, std::span<FrameOutput>{
+std::ranges::data(out), in.size()});
+if (!rc.has_value()) return std::unexpected(rc.error());
+return {};
+} else {
+auto rc = solve_reservoir(in, cfg);
+if (!rc.has_value()) return std::unexpected(rc.error());
+auto it = std::ranges::begin(out);
+for (const auto& o : *rc) { *it = o; ++it; }
+return {};
+}
+} else {
+std::vector<FrameInput> in;
+try {
+in.assign(std::ranges::begin(range), std::ranges::end(range));
+} catch (...) {
+return std::unexpected(ReservoirError::OutOfMemory);
+}
+if (static_cast<std::size_t>(std::ranges::distance(out)) < in.size()) {
+return std::unexpected(ReservoirError::InconsistentCapacity);
+}
+auto rc = solve_reservoir(std::span<const FrameInput>{in}, cfg);
+if (!rc.has_value()) return std::unexpected(rc.error());
+auto it = std::ranges::begin(out);
+for (const auto& o : *rc) { *it = o; ++it; }
+return {};
+}
 }
 
 
@@ -855,6 +912,15 @@ enum class ChannelMode : std::uint8_t;
 [[nodiscard]] ByteCount
 theoretical_minimum_size(std::span<const FrameInput> input,
 MpegVersion version, ChannelMode mode) noexcept;
+
+/// Geometry-aware lower bound from pre-aggregated totals (O(1)
+/// memory). Single source of truth shared by the span overload and
+/// the streaming optimizer.
+[[nodiscard]] ByteCount
+theoretical_minimum_size_from_totals(std::uint64_t total_main_data_bits,
+                                     usize frames,
+                                     MpegVersion version,
+                                     ChannelMode mode) noexcept;
 /// Compute the theoretical minimum output size (in bytes) achievable by
 /// *any* lossless re-packer, given the input frame data. This is a lower
 /// bound used by tests and by the CLI's `--dry-run` mode.
@@ -910,7 +976,8 @@ static_assert(std::is_trivially_copyable_v<ReservoirConfig>);
 //  that layering or force forward declarations for types the
 //  solver has no business knowing about. The inline location in
 //  optimizer.cpp keeps the dependency graph acyclic and is covered
-//  by tests/golden/test_roundtrip.cpp.
+//  by the --self-test invariants "two_phase_api" / "frame_packer_api"
+//  and scripts/test_regression.sh.
 //
 //  Callers who want reservoir-aware packing should use
 //  `Mp3Optimizer::optimize()` — not construct a ReservoirPacker.

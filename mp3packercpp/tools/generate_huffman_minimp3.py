@@ -117,7 +117,10 @@ FFMPEG_URL = (
     "libavcodec/mpegaudiodec_common.c"
 )
 
-MAX_CODE_BITS = 32
+# ISO 11172-3 Tables B.7/B.9 cap codewords at 19 bits, and
+# decode_pair()'s long-code fallback only handles length <= 19.
+# Accepting 32 here would emit tables the decoder cannot read.
+MAX_CODE_BITS = 19
 
 # Output (ISO) table id -> (raw index, max_x, max_y, linbits).
 BIG_TABLE_MAP: dict[int, tuple[int, int, int, int]] = {
@@ -310,16 +313,20 @@ def _check_max_code_len(lens: list[int], desc: str) -> None:
 
 
 def _check_kraft(lens: list[int], desc: str) -> None:
-    """Verify Kraft inequality (necessary for prefix-free codes)."""
+    """Verify Kraft EQUALITY — the same strictness self-test applies.
+
+    An incomplete code (sum < 1) is not a valid ISO table; accepting it
+    here would emit data that check_huffman_tables() later rejects.
+    """
     if not lens:
         return
     max_len = max(lens)
     used = sum(1 << (max_len - l) for l in lens if l > 0)
     total = 1 << max_len
-    if used > total:
+    if used != total:
         raise ValueError(
-            f"{desc}: code lengths violate Kraft inequality "
-            f"(Σ 2^(−len) = {used}/{total} > 1); not a valid prefix code"
+            f"{desc}: Kraft equality violated "
+            f"(Σ 2^(−len) = {used}/{total} != 1); not a complete ISO code"
         )
 
 
@@ -679,6 +686,40 @@ auto t32 = make_tables_array(std::make_index_sequence<32>{});
 }();
 
 
+// ---- Compile-time per-pair cost LUTs (tables 0..31) ----
+// cost(cx,cy) = length + linbits + sign bits at clamped indices.
+template <std::uint8_t T>
+constexpr std::array<std::uint8_t, 256> _build_cost_lut() noexcept {
+    std::array<std::uint8_t, 256> lut{};
+    const auto& enc = std::get<T>(g_encode_all);
+    if constexpr (enc.size() != 0) {
+        const auto& m = mp3packer_mp3_huff_table_meta[T];
+        const std::size_t stride = static_cast<std::size_t>(m.max_y) + 1u;
+        for (std::size_t cx = 0; cx <= m.max_x; ++cx) {
+            for (std::size_t cy = 0; cy <= m.max_y; ++cy) {
+                const auto& e = enc[cx * stride + cy];
+                if (e.length == 0) continue;
+                const std::uint32_t cost = static_cast<std::uint32_t>(e.length)
+                    + e.linbits + (cx != 0 ? 1u : 0u) + (cy != 0 ? 1u : 0u);
+                lut[cx * 16 + cy] = static_cast<std::uint8_t>(cost);
+            }
+        }
+    }
+    return lut;
+}
+template <std::size_t... Is>
+constexpr auto make_cost_luts(std::index_sequence<Is...>) noexcept {
+    return std::array<std::array<std::uint8_t, 256>, 32>{{
+        _build_cost_lut<Is>()...
+    }};
+}
+inline constexpr auto g_cost_luts =
+    make_cost_luts(std::make_index_sequence<32>{});
+static_assert(g_cost_luts[1][0] == 1,
+              "table1 (0,0): 1-bit code, no sign bits");
+static_assert(g_cost_luts[1][1 * 16 + 1] == 3 + 2,
+              "table1 (1,1): 3-bit code + 2 sign bits (ISO B.7)");
+
 [[nodiscard]] const HuffmanTable& _missing_table() noexcept {
     static constexpr HuffmanTable empty{};
     return empty;
@@ -689,6 +730,18 @@ auto t32 = make_tables_array(std::make_index_sequence<32>{});
 const HuffmanTable& get_huffman_table(std::uint8_t index) noexcept {
     if (index >= kNumHuffmanTables) return _missing_table();
     return g_tables[index];
+}
+
+const std::array<std::uint8_t, 256>*
+huffman_cost_lut(const HuffmanTable& table) noexcept {
+    // Pointer identity against the canonical array: well-defined ==
+    // comparison, no address-range arithmetic on unrelated objects.
+    // 32 entries, found early for the hot tables; count1 / external
+    // tables fall through and return nullptr.
+    for (std::size_t i = 0; i < 32; ++i) {
+        if (&table == &g_tables[i]) return &g_cost_luts[i];
+    }
+    return nullptr;
 }
 
 // Count1 A[15] = (0x0001, 6): Kraft=1.0, prefix-free, FFmpeg master.

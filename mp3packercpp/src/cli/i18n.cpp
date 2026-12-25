@@ -8,6 +8,7 @@
 // ============================================================================
 
 #include "cli/i18n.hpp"
+#include "platform/unicode_path.hpp"
 
 #include <array>
 #include <cstdlib>
@@ -16,6 +17,9 @@
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
 #  endif
 #  include <windows.h>
 #endif
@@ -122,6 +126,10 @@ Directory traversal (when the input is a directory):
   --threads N         Alias for --jobs.
   --serial            Single-threaded processing (same as --jobs 1).
     --max-frames N      Process at most N frames per file (0 = unlimited).
+--chunk-frames N    Pack frames in chunks of N (0 = whole stream,
+                    'auto' = 1000). Bounds packing memory, not the
+                    input buffer. Forces a reservoir flush at each
+                    chunk boundary (<0.5% size cost for N >= 500).
     --dry-run           Modifier: run the selected mode without writing
                         output (alone: same as --estimate).
 
@@ -413,6 +421,7 @@ Exit codes:
         "  Padding           : {}",
         "  VBR header        : {}",
         "  SIMD ISA          : {}",
+        "warning: --skip-existing has no effect together with --force",
 }};
 
 // ---------------------------------------------------------------------------
@@ -507,6 +516,10 @@ constexpr std::array<std::string_view, kStrCount> kRu = {{
   --threads N         Синоним --jobs.
   --serial            Один поток (эквивалентно --jobs 1).
     --max-frames N      Обработать не более N кадров на файл (0 = без лимита).
+--chunk-frames N    Упаковывать кадры чанками по N (0 = весь поток,
+                    'auto' = 1000). Ограничивает память упаковки,
+                    но не входной буфер. Сбрасывает резервуар на
+                    границе чанка (<0.5% размера при N >= 500).
     --dry-run           Модификатор: выбранный режим без записи результата
                         (сам по себе: как --estimate).
 
@@ -798,10 +811,32 @@ constexpr std::array<std::string_view, kStrCount> kRu = {{
         "  Padding           : {}",
         "  VBR-заголовок     : {}",
         "  SIMD ISA          : {}",
+        "предупреждение: --skip-existing не действует вместе с --force",
 }};
 
 static_assert(kEn.size() == kStrCount);
 static_assert(kRu.size() == kStrCount);
+// Compile-time EN/RU parity: identical placeholder counts per key, so
+// trf() cannot silently degrade on one language.
+constexpr usize count_placeholders(std::string_view s) noexcept {
+    usize n = 0;
+    for (usize i = 0; i < s.size(); ++i) {
+        if (s[i] == '{') {
+            if (i + 1 < s.size() && s[i + 1] == '{') { ++i; }
+            else { ++n; }
+        }
+    }
+    return n;
+}
+constexpr bool tables_placeholder_parity() noexcept {
+    for (usize i = 0; i < kStrCount; ++i) {
+        if (count_placeholders(kEn[i]) != count_placeholders(kRu[i]))
+            return false;
+    }
+    return true;
+}
+static_assert(tables_placeholder_parity(),
+              "EN/RU string tables differ in placeholder count");
 
 std::atomic<Lang> g_current{Lang::English};
 
@@ -847,10 +882,7 @@ std::optional<Lang> parse_lang_code(std::string_view code) noexcept
     const std::size_t n = code.size() < sizeof(buf) - 1
         ? code.size() : sizeof(buf) - 1;
     for (std::size_t i = 0; i < n; ++i) {
-        const char c = code[i];
-        buf[i] = (c >= 'A' && c <= 'Z')
-            ? static_cast<char>(c - 'A' + 'a')
-            : c;
+        buf[i] = mp3packer::platform::upath::ascii_tolower_char(code[i]);
     }
 
     // A prefix matches only when followed by end-of-string, '_' or '-', so
@@ -862,7 +894,7 @@ std::optional<Lang> parse_lang_code(std::string_view code) noexcept
         if (std::strncmp(buf, p, plen) != 0) return false;
         if (n == plen) return true;
         const char next = buf[plen];
-        return next == '\0' || next == '_' || next == '-';
+        return next == '\0' || next == '_' || next == '-' || next == ':';
     };
 
     if (n == 4 && std::strncmp(buf, "auto", 4) == 0) return Lang::Auto;
@@ -882,7 +914,19 @@ std::optional<Lang> parse_lang_code(std::string_view code) noexcept
     const bool ru_upper  = (c0 == 0xD0 && c1 == 0xA0 && c2 == 0xD0 && c3 == 0xA3);
     const bool ru_mixed1 = (c0 == 0xD0 && c1 == 0xA0 && c2 == 0xD1 && c3 == 0x83);
     const bool ru_mixed2 = (c0 == 0xD1 && c1 == 0x80 && c2 == 0xD0 && c3 == 0xA3);
-    if (ru_lower || ru_upper || ru_mixed1 || ru_mixed2) return Lang::Russian;
+    if (ru_lower || ru_upper || ru_mixed1 || ru_mixed2) {
+// Same prefix barrier as the ASCII branch: "руки" is not a locale.
+// Accept "ру"/"РУ" alone, with a locale separator, or the full word.
+if (code.size() == 4) return Lang::Russian;
+const char next = code[4];
+if (next == '_' || next == '-' || next == ':' || next == '.'
+|| next == ' ') return Lang::Russian;
+if (code.size() == 14
+&& (std::memcmp(code.data(), "русский", 14) == 0
+|| std::memcmp(code.data(), "Русский", 14) == 0))
+return Lang::Russian;
+return std::nullopt;
+}
 
     return std::nullopt;
 }
@@ -903,7 +947,7 @@ Lang detect_os_language() noexcept
     auto lang_prefix = [](const char* v, const char* code) -> bool {
         if (std::strncmp(v, code, 2) != 0) return false;
         const char next = v[2];
-        return next == '\0' || next == '_' || next == '-';
+        return next == '\0' || next == '_' || next == '-' || next == ':';
     };
     for (const char* name : vars) {
         const char* v = std::getenv(name);

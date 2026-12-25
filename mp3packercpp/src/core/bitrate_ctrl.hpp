@@ -225,8 +225,8 @@ struct BitrateCtrlConfig {
     /// padding schedule. Set to ByteAligned explicitly when a
     /// deterministic byte-aligned output is required (e.g. for
     /// CBR conversion, which sets it via VbrToCbrConverter).
-    /// API extension: only SlotDefault is reachable from the CLI.
-    /// ByteAligned / TwoByteAligned are library-only knobs.
+    /// All three values are reachable from the CLI via
+    /// --padding-granularity slot|byte|2byte.
     PaddingGranularity padding_granularity{PaddingGranularity::SlotDefault};
 
     /// If true, the padding decision is applied uniformly across the
@@ -259,8 +259,9 @@ struct BitrateCtrlConfig {
     // -------------------------------------------------------------------
     //  Verification
     // -------------------------------------------------------------------
-    /// If true, verify that bitrate floors were applied as expected.
-    /// Adds an O(n) pass, useful in tests.
+    /// If true, apply() re-reads the rewritten headers and confirms every
+    /// directive landed (bitrate_idx + padding). O(n) post-pass, opt-in
+    /// for tests / --verify; also forwarded to the reservoir config.
     bool verify_application{false};
 };
 
@@ -287,12 +288,9 @@ struct BitrateCtrlStats {
     /// callers; compute() records them but the optimizer does not read them.
     usize frames_too_large{0};
 
-    // Incremented by apply() when a directive lowers the header's
-    // bitrate index (either via FrameDirective::bitrate_lowered or by
-    // comparing indices). compute() never emits lowering directives
-    // today (shrink_frame_bitrates rewrites headers directly), so this
-    // stays zero in-tree; external callers can feed custom lowering
-    // directives through apply().
+    // Incremented by apply() when a directive lowers the header's bitrate
+// index. IN-TREE: shrink_frame_bitrates() commits its final layout
+// through apply(), so this counter is live on the --optimize path.
     usize frames_lowered{0};
 
     /// Placement policy actually applied (may differ from config if the

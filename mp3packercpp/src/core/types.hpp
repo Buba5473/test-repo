@@ -97,8 +97,11 @@
 #endif
 
 // ---- Builtin availability -------------------------------------------------
+// MP3PACKER_HAS_BUILTIN is an API-extension utility: no in-tree caller;
+// provided so embedders can probe builtins with the same spelling.
 #if defined(MP3PACKER_COMPILER_CLANG) || defined(MP3PACKER_COMPILER_GCC)
 #  define MP3PACKER_HAS_BUILTIN(x) __has_builtin(x)
+/* API extension: LIKELY unused in-tree; for embedders. */
 #  define MP3PACKER_LIKELY(x)      __builtin_expect(!!(x), 1)
 #  define MP3PACKER_UNLIKELY(x)    __builtin_expect(!!(x), 0)
 /* API extension: unused in-tree; provided for embedders. */
@@ -116,7 +119,7 @@
 #  define MP3PACKER_ASSUME_ALIGNED(p, a) (p)
 #endif
 
-// ---- Duplicated warning-suppression macro --------------------------------
+// ---- Warning-suppression macros (single source) ---------------------------
 //  Несколько TU'ов глушат -Wconversion / -Wsign-conversion из-за
 //  присваиваний в битовые поля структур (FrameHeader, SideInfo,
 //  GranuleChannelSideInfo). Значения маскируются через mask_to<>, но
@@ -248,7 +251,7 @@ using Result = std::expected<T, E>;
 
 /// An "unexpected" error value, for brevity.
 template <typename E>
-using Unexpected = std::unexpected<E>;
+using MP3PACKER_API_EXTENSION Unexpected = std::unexpected<E>;
 
 // ============================================================================
 //  CommonError — a fallback error enum
@@ -406,8 +409,8 @@ read_be64_at(ByteView data, usize offset) noexcept
 //  Alignment utilities
 // ============================================================================
 
-// Public API (external use only): exercised only by static_assert below;
-// retained as a general-purpose utility for external code.
+// align_up/align_down are used in-tree (byte_aligned_bits,
+// reservoir_step); the pointer overload remains an API extension.
 /// Round `value` up to the next multiple of `alignment`.
 /// `alignment` must be a non-zero power of two.
 [[nodiscard]] constexpr usize
@@ -527,12 +530,14 @@ mask_to(std::uint32_t v) noexcept
 // checked_* variants below are exercised by the static_asserts at
 // the bottom of this header and remain available to embedders.
 /// Saturating addition for unsigned integers.
+// Forward declaration: checked_add_u32 определён ниже, но используется saturating_add_u32.
+[[nodiscard]] constexpr std::pair<u32, bool>
+checked_add_u32(u32 a, u32 b) noexcept;
+
 [[nodiscard]] constexpr u32 saturating_add_u32(u32 a, u32 b) noexcept
 {
-    const u64 sum = static_cast<u64>(a) + static_cast<u64>(b);
-    return (sum > std::numeric_limits<u32>::max())
-        ? std::numeric_limits<u32>::max()
-        : static_cast<u32>(sum);
+    const auto [v, ok] = checked_add_u32(a, b);
+    return ok ? v : std::numeric_limits<u32>::max();
 }
 
 /// Saturating subtraction for unsigned integers (returns 0 on underflow).
@@ -544,10 +549,9 @@ mask_to(std::uint32_t v) noexcept
 /// Checked addition: returns `{value, true}` on success,
 /// `{0, false}` on overflow.
 ///
-/// Public API (external use only): not used by the in-tree pipeline (which works
-/// in u64 where these checks would be redundant). Retained for
-/// external callers and for future 32-bit-only code paths.
-[[nodiscard]] MP3PACKER_API_EXTENSION constexpr std::pair<u32, bool>
+/// IN-TREE: saturating_add_u32() delegates here, and the reservoir
+/// prefix sums (scalar, AVX2 and threaded) rely on that saturation.
+[[nodiscard]] constexpr std::pair<u32, bool>
 checked_add_u32(u32 a, u32 b) noexcept
 {
     const u64 sum = static_cast<u64>(a) + static_cast<u64>(b);
@@ -558,7 +562,9 @@ checked_add_u32(u32 a, u32 b) noexcept
 }
 
 /// Checked multiplication: returns `std::nullopt` on overflow.
-[[nodiscard]] MP3PACKER_API_EXTENSION constexpr std::pair<u32, bool>
+/// IN-TREE: ByteCount::to_bits() uses this to saturate instead of
+/// wrapping when a byte count would overflow the bit domain.
+[[nodiscard]] constexpr std::pair<u32, bool>
 checked_mul_u32(u32 a, u32 b) noexcept
 {
     const u64 prod = static_cast<u64>(a) * static_cast<u64>(b);
@@ -576,8 +582,8 @@ checked_mul_u32(u32 a, u32 b) noexcept
 inline constexpr u32 kMpegSyncWord     = 0x7FFu;
 
 /// Mask for the top 11 bits of a 32-bit header word.
-/// API extension (external use only): raw sync masks. In-tree code
-/// uses core/bit_mask.hpp::kMaskSync and kMpegSyncWord.
+/// IN-TREE: FrameHeader::from_u32() validates the sync with this mask;
+/// kMaskSync (core/bit_mask.hpp) is the field-writing counterpart.
 inline constexpr u32 kMpegSyncMask     = 0xFFE00000u;
 
 /// Full 16-bit sync prefix (11-bit sync + 5 bits of version/layer).
@@ -616,6 +622,8 @@ inline constexpr usize kMaxFrameBytes = 1441u;
 
 #include <format>
 
+// API extension: CommonError formatter for embedders; the in-tree
+// pipeline prints module-specific error enums instead.
 template <>
 struct std::formatter<mp3packer::CommonError, char> {
     constexpr auto parse(std::format_parse_context& ctx) {
@@ -682,6 +690,11 @@ static_assert(sign_extend(0x7FFFFFFFu, 31) == -1);
 static_assert(sign_extend(0x3FFFFFFFu, 31) == 0x3FFFFFFF);
 static_assert(sign_extend(0x3FFFFFFFu, 30) == -1);
 
+// Bit-iteration helpers must be correct at the boundaries.
+static_assert(lowest_set_bit(0u) == 0u);
+static_assert(lowest_set_bit(0b1010u) == 0b0010u);
+static_assert(clear_lowest_set_bit(0b1010u) == 0b1000u);
+static_assert(clear_lowest_set_bit(0u) == 0u);
 // Saturating arithmetic must clamp correctly.
 static_assert(saturating_add_u32(0xFFFFFFFFu, 1u) == 0xFFFFFFFFu);
 static_assert(saturating_sub_u32(0u, 1u)            == 0u);

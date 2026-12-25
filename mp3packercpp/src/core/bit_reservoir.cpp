@@ -161,6 +161,21 @@ void prefix_sum_u32_avx2(const std::uint32_t* in,
     }
 }
 
+MP3PACKER_TARGET_AVX2
+void add_constant_u32_avx2(std::uint32_t* data, std::size_t n,
+                           std::uint32_t add) noexcept
+{
+    const __m256i vadd = _mm256_set1_epi32(static_cast<int>(add));
+    std::size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i v = _mm256_loadu_si256(
+            reinterpret_cast<const __m256i*>(data + i));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(data + i),
+                            adds_epu32(v, vadd));
+    }
+    for (; i < n; ++i) data[i] = saturating_add_u32(data[i], add);
+}
+
 #endif // MP3PACKER_HAS_X86_INTRINSICS
 
 // ---------------------------------------------------------------------------
@@ -186,6 +201,25 @@ void prefix_sum_u32(const std::uint32_t* in,
     prefix_sum_u32_scalar(in, out, n, carry);
 }
 
+// Runtime-dispatched saturating constant add (phase 3).
+void add_constant_u32(std::uint32_t* data, std::size_t n,
+                      std::uint32_t add, bool use_simd) noexcept
+{
+    if (add == 0u) return;
+#if MP3PACKER_HAS_X86_INTRINSICS
+    if (n >= 64 && use_simd) {
+        const simd::Isa isa = simd::detail::dispatch_isa();
+        if ((isa == simd::Isa::Avx2 || isa == simd::Isa::Avx512)
+            && MP3PACKER_COMPILED_AVX2) {
+            add_constant_u32_avx2(data, n, add);
+            return;
+        }
+    }
+#endif
+    for (std::size_t i = 0; i < n; ++i)
+        data[i] = saturating_add_u32(data[i], add);
+}
+
 // -------------------------------------------------------------------
 //  Threaded prefix sum (block scan + serial block-prefix + block add)
 // -------------------------------------------------------------------
@@ -198,77 +232,80 @@ void prefix_sum_u32(const std::uint32_t* in,
 //  Chosen over Hillis-Steele because it needs only O(nthreads)
 //  cross-block communication and no double-buffering.
 //
-void prefix_sum_u32_threaded(std::uint32_t* data,
-                             std::size_t    n,
-                             std::uint32_t  carry,
-                             std::size_t    nthreads) noexcept
+// ONE thread pool per call serves BOTH phases AND both arrays
+// (surplus + need): 2 spawn/join cycles instead of 4. Worker bodies
+// are allocation-free and touch disjoint ranges; join() supplies the
+// happens-before edge between phases.
+void prefix_sum_u32_threaded_pair(std::uint32_t* a,
+                                  std::uint32_t* b,
+                                  std::size_t    n,
+                                  std::uint32_t  carry,
+                                  std::size_t    nthreads,
+                                  bool           use_simd) noexcept
 {
-    // ONE spawn-or-inline runner shared by phase 1 and phase 3.
     if (nthreads < 2 || n < 2) {
-        prefix_sum_u32_scalar(data, data, n, carry);
+        prefix_sum_u32_scalar(a, a, n, carry);
+        prefix_sum_u32_scalar(b, b, n, carry);
         return;
     }
     const std::size_t block = (n + nthreads - 1) / nthreads;
-    std::vector<std::uint32_t> block_sums;
-    try { block_sums.assign(nthreads, 0); }
-    catch (...) { prefix_sum_u32_scalar(data, data, n, carry); return; }
-
+    std::vector<std::uint32_t> sums_a, sums_b;
+    try { sums_a.assign(nthreads, 0); sums_b.assign(nthreads, 0); }
+    catch (...) {
+        prefix_sum_u32_scalar(a, a, n, carry);
+        prefix_sum_u32_scalar(b, b, n, carry);
+        return;
+    }
     auto run_blocks = [&](auto&& body) noexcept -> bool {
         std::vector<std::thread> workers;
         try { workers.reserve(nthreads); } catch (...) { return false; }
-        for (std::size_t b = 0; b < nthreads; ++b) {
-            const std::size_t start = b * block;
+        for (std::size_t bi = 0; bi < nthreads; ++bi) {
+            const std::size_t start = bi * block;
             const std::size_t end   = std::min(start + block, n);
-            if (start >= end) { block_sums[b] = 0; continue; }
+            if (start >= end) { sums_a[bi] = 0; sums_b[bi] = 0; continue; }
             bool spawned = false;
             try {
-                workers.emplace_back([body, b, start, end]() noexcept {
-                    body(b, start, end);
+                workers.emplace_back([body, bi, start, end]() noexcept {
+                    body(bi, start, end);
                 });
                 spawned = true;
             } catch (...) {}
-            if (!spawned) body(b, start, end);
+            if (!spawned) body(bi, start, end);
         }
         for (auto& t : workers) if (t.joinable()) t.join();
         return true;
     };
-
     const bool ok1 = run_blocks(
-        [&](std::size_t b, std::size_t s, std::size_t e) noexcept {
-            std::uint32_t sum = 0;
-            for (std::size_t i = s; i < e; ++i) {
-                sum = saturating_add_u32(sum, data[i]);
-                data[i] = sum;
-            }
-            block_sums[b] = sum;
+        [&](std::size_t bi, std::size_t s, std::size_t e) noexcept {
+            prefix_sum_u32(a + s, a + s, e - s, 0u, use_simd);
+            prefix_sum_u32(b + s, b + s, e - s, 0u, use_simd);
+            sums_a[bi] = (e > s) ? a[e - 1] : 0u;
+            sums_b[bi] = (e > s) ? b[e - 1] : 0u;
         });
-    if (!ok1) { prefix_sum_u32_scalar(data, data, n, carry); return; }
-
-    std::uint32_t running = carry;
-    for (std::size_t b = 0; b < nthreads; ++b) {
-        const std::uint32_t bs = block_sums[b];
-        block_sums[b] = running;
-        running = saturating_add_u32(running, bs);
+    if (!ok1) {
+        prefix_sum_u32_scalar(a, a, n, carry);
+        prefix_sum_u32_scalar(b, b, n, carry);
+        return;
     }
-
-    // ONE offset-add implementation for the threaded body and the inline
-    // fallback. Worker bodies are allocation-free and touch only disjoint
-    // data ranges plus their own block_sums slot; thread::join() supplies
-    // the happens-before edge between phases, so no atomics are needed.
-    auto add_offsets = [&](std::size_t b, std::size_t s,
-                         std::size_t e) noexcept {
-        const std::uint32_t off = block_sums[b];
-        for (std::size_t i = s; i < e; ++i)
-            data[i] = saturating_add_u32(data[i], off);
+    std::uint32_t run_a = carry, run_b = carry;
+    for (std::size_t bi = 0; bi < nthreads; ++bi) {
+        const std::uint32_t sa = sums_a[bi], sb = sums_b[bi];
+        sums_a[bi] = run_a; sums_b[bi] = run_b;
+        run_a = saturating_add_u32(run_a, sa);
+        run_b = saturating_add_u32(run_b, sb);
+    }
+    auto add_offsets = [&](std::size_t bi, std::size_t s,
+                           std::size_t e) noexcept {
+        add_constant_u32(a + s, e - s, sums_a[bi], use_simd);
+        add_constant_u32(b + s, e - s, sums_b[bi], use_simd);
     };
     const bool ok3 = run_blocks(add_offsets);
     if (!ok3) {
-        // run_blocks() returns false only BEFORE any block ran, so
-        // re-running every block inline cannot double-add offsets.
-        for (std::size_t b = 0; b < nthreads; ++b) {
-            const std::size_t start = b * block;
+        // run_blocks() returns false only BEFORE any block ran.
+        for (std::size_t bi = 0; bi < nthreads; ++bi) {
+            const std::size_t start = bi * block;
             const std::size_t end   = std::min(start + block, n);
-            add_offsets(b, start, end);
+            add_offsets(bi, start, end);
         }
     }
 }
@@ -281,16 +318,8 @@ void prefix_sum_u32_threaded(std::uint32_t* data,
 // Per-thread work required to amortise one spawn. nthreads is capped at 8
 // by the caller, so the effective threshold never exceeds 131072 (the
 // self-test parity check stays non-vacuous) and drops on small hosts.
-inline constexpr std::size_t kThreadedPrefixSumPerThread = 16384;
-inline constexpr std::size_t kThreadedPrefixSumMinFrames = 32768;
-[[nodiscard]] inline std::size_t
-threaded_prefix_sum_threshold(std::size_t nthreads) noexcept
-{
-    const std::size_t scaled =
-        kThreadedPrefixSumPerThread * (nthreads != 0 ? nthreads : 1);
-    return scaled > kThreadedPrefixSumMinFrames
-         ? scaled : kThreadedPrefixSumMinFrames;
-}
+// Threshold constants + threaded_prefix_sum_threshold() moved to
+// bit_reservoir.hpp so the self-test derives its window from them.
 
 } // anonymous namespace
 
@@ -327,6 +356,14 @@ void BitReservoirSolver::compute_prefix_sums(
 
     for (std::size_t i = 0; i < n; ++i) {
         const FrameInput& f = input[i];
+        // Per-frame bound for the u32 prefix accumulation (moved here
+        // from solve(): the solver itself has no such limit).
+        if (f.slot_bits.value > kMaxFrameBytes * 8u) {
+            prefix_sums_ok_ = false;
+            prefix_surplus_.clear();
+            prefix_need_.clear();
+            return;
+        }
         // FrameInput::surplus_bits() keeps the clamp logic in exactly one place.
         prefix_surplus_[i] = f.surplus_bits().value;
         prefix_need_[i]    = f.main_data_bits.value;
@@ -342,9 +379,10 @@ void BitReservoirSolver::compute_prefix_sums(
         threaded = n >= threaded_prefix_sum_threshold(nthreads);
     }
     if (threaded) {
-        prefix_sum_u32_threaded(prefix_surplus_.data(), n, 0u, nthreads);
-        prefix_sum_u32_threaded(prefix_need_.data(),    n, 0u, nthreads);
-    } else {
+prefix_sum_u32_threaded_pair(prefix_surplus_.data(),
+prefix_need_.data(), n, 0u, nthreads,
+cfg_.use_simd);
+} else {
         prefix_sum_u32(prefix_surplus_.data(), prefix_surplus_.data(), n, 0u,
                        cfg_.use_simd);
         prefix_sum_u32(prefix_need_.data(),    prefix_need_.data(),    n, 0u,
@@ -460,20 +498,14 @@ BitReservoirSolver::solve(
     std::span<FrameOutput>      output) noexcept
 {
     if (input.empty()) {
-        return std::unexpected(ReservoirError::EmptyInput);  // Descriptive error
+        return std::unexpected(ReservoirError::EmptyInput);
     }
     if (input.size() != output.size()) {
-        return std::unexpected(ReservoirError::InconsistentCapacity);  // Descriptive error
+        return std::unexpected(ReservoirError::InconsistentCapacity);
     }
-    // Validate slot_bits against the MPEG frame size limit.
-    // The prefix-sum accumulation (uint32_t) is sized for
-    // kMaxFrameBytes * 8 per frame; larger slot_bits would
-    // overflow the running total even within a single window.
-    for (const FrameInput& f : input) {
-        if (f.slot_bits.value > kMaxFrameBytes * 8u) {
-            return std::unexpected(ReservoirError::OverflowDetected);  // Descriptive error
-        }
-    }
+// NOTE: the per-frame slot bound now lives in compute_prefix_sums()
+// (diagnostic-only). forward_pass() accounts in u32/i64 without a
+// whole-file accumulation, so large synthetic slots are legal here.
     // No hard window limit: forward_pass() is a single O(n) sweep
     // with O(1) extra state, so arbitrarily long streams are
     // fine. kMaxWindowFrames only caps compute_prefix_sums(),
@@ -524,7 +556,7 @@ BitReservoirSolver::solve(std::span<const FrameInput> input) noexcept
     try {
         out.resize(input.size());
     } catch (...) {
-        return std::unexpected(ReservoirError::OutOfMemory);  // Descriptive error
+        return std::unexpected(ReservoirError::OutOfMemory);
     }
 
     auto rc = solve(input, std::span<FrameOutput>{out});
@@ -557,7 +589,11 @@ BitReservoirSolver::can_satisfy(std::span<const FrameInput> input) const noexcep
 {
     // Delegates to the shared walk: find_reservoir_failure() reads the
     // very same accounting, so diagnostics cannot drift.
-    return detail::reservoir_preflight(input, soft_limit_bits_.value).ok;
+    return detail::reservoir_preflight(
+        input, soft_limit_bits_.value,
+        cfg_.maximize_carryover,
+        cfg_.prefer_immediate_flush,
+        cfg_.minimize_reservoir).ok;
 }
 
 // ============================================================================
@@ -610,21 +646,34 @@ bytes, std::numeric_limits<std::uint32_t>::max()))};
 
 // Geometry-aware overload (see declaration in bit_reservoir.hpp).
 ByteCount
-theoretical_minimum_size(std::span<const FrameInput> input,
-MpegVersion version, ChannelMode mode) noexcept
+theoretical_minimum_size_from_totals(std::uint64_t total_main_data_bits,
+                                     usize frames,
+                                     MpegVersion version,
+                                     ChannelMode mode) noexcept
 {
-if (input.empty()) return ByteCount{0};
-std::uint64_t total_bits = 0;
-for (const FrameInput& f : input) total_bits += f.main_data_bits.value;
-// ONE overhead formula: mpeg_tables::frame_overhead_bytes() is the same
-// helper FrameHeader::side_info_bytes() feeds, so the three copies of the
-// 32/17/17/9 table cannot drift.
-const std::uint64_t overhead =
+    if (frames == 0) return ByteCount{0};
+    // ONE overhead formula: mpeg_tables::frame_overhead_bytes() is the
+    // same helper FrameHeader::side_info_bytes() feeds, so the copies
+    // of the 32/17/17/9 table cannot drift.
+    const std::uint64_t overhead =
         mpeg_tables::frame_overhead_bytes(version, mode);
-    total_bits += input.size() * overhead * 8ull;
-const std::uint64_t bytes = (total_bits + 7u) >> 3u;
-return ByteCount{static_cast<std::uint32_t>(
-std::min<std::uint64_t>(bytes,
-std::numeric_limits<std::uint32_t>::max()))};
+    const std::uint64_t bits =
+        total_main_data_bits + frames * overhead * 8ull;
+    const std::uint64_t bytes = (bits + 7u) >> 3u;
+    return ByteCount{static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(bytes,
+            std::numeric_limits<std::uint32_t>::max()))};
+}
+
+// Span overload: aggregates, then delegates to the shared bound.
+ByteCount
+theoretical_minimum_size(std::span<const FrameInput> input,
+                         MpegVersion version, ChannelMode mode) noexcept
+{
+    if (input.empty()) return ByteCount{0};
+    std::uint64_t total_bits = 0;
+    for (const FrameInput& f : input) total_bits += f.main_data_bits.value;
+    return theoretical_minimum_size_from_totals(
+        total_bits, input.size(), version, mode);
 }
 } // namespace mp3packer::core

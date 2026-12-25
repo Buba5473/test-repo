@@ -104,7 +104,7 @@ namespace mp3packer::simd {
 // ============================================================================
 
 inline constexpr usize kAvx2BatchPairs  = 8;
-inline constexpr usize kAvx2MinPairs    = 16;
+inline constexpr usize kAvx2MinPairs    = 8;
 inline constexpr usize kAvx2BatchTables = 4;
 
 // ============================================================================

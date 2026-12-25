@@ -433,10 +433,10 @@ CPUID-детект:
         ├── Isa::Avx512  →  simd::dispatch::compute_region_cost
         │                     (~10× vs scalar)
         │
-        ├── Isa::Avx2    →  simd::dispatch_avx2::compute_region_cost
+        ├── Isa::Avx2    →  simd::dispatch::avx2::compute_region_cost
         │                     (~5× vs scalar)
         │
-        ├── Isa::Sse41   →  simd::dispatch_sse41::compute_region_cost
+        ├── Isa::Sse41   →  simd::dispatch::sse41::compute_region_cost
         │                     (~2.6× vs scalar)
         │
         └── Isa::Scalar  →  core::compute_region_cost_scalar
@@ -481,7 +481,8 @@ Windows и VMs, где CPUID сообщает о поддержке AVX/AVX-512,
 | `MP3PACKER_ENABLE_SSE41` | ON | SSE4.1-ядра |
 | `MP3PACKER_ENABLE_AVX2` | ON | AVX2-ядра |
 | `MP3PACKER_ENABLE_AVX512` | ON | AVX-512-ядра |
-| `MP3PACKER_ENABLE_ASAN` | OFF | ASan-runtime из исходников LLVM (Clang, Linux/macOS) |
+| `MP3PACKER_ENABLE_ASAN` | OFF | ASan из системного тулчейна / пакетов MSYS2 |
+| `MP3PACKER_ENABLE_UBSAN` | OFF | UBSan из системного тулчейна / пакетов MSYS2 |
 | `MP3PACKER_ENABLE_PGO` | OFF | Profile-Guided Optimization |
 | `MP3PACKER_STATIC_RUNTIME` | OFF | Статическая линковка libstdc++ |
 | `MP3PACKER_WARNINGS_AS_ERRORS` | OFF | `-Werror` |
@@ -529,16 +530,18 @@ cmake -S . -B build-pgo -DCMAKE_BUILD_TYPE=Release -DMP3PACKER_ENABLE_PGO=ON
 cmake --build build-pgo --parallel
 ```
 
-**MSYS2 CLANG64 (Clang + libc++, ASan / trace):**
+**MSYS2 (среда определяется автоматически: UCRT64 = GCC, CLANG64 = Clang + libc++; ASan / trace):**
 
 ```bash
-./build_clang64.sh                 # Release        -> build-clang64
-./build_clang64.sh --trace         # trace          -> build-clang64-trace
-./build_clang64.sh --asan          # ASan           -> build-clang64-asan
-./build_clang64.sh --asan-trace    # ASan + trace   -> build-clang64-asan-trace
+./build_msys2.sh                 # Release        -> build-clang64
+./build_msys2.sh --trace         # trace          -> build-clang64-trace
+./build_msys2.sh --asan          # ASan           -> build-clang64-asan
+./build_msys2.sh --asan-trace    # ASan + trace   -> build-clang64-asan-trace
 ```
 
 > CI покрывает UCRT64 (GCC); CLANG64-сборка проверяется локально.
+> В UCRT64 каталоги сборки — `build-ucrt64` / `build-ucrt64-trace`; примеры выше показаны для CLANG64.
+> В UCRT64 `--asan` / `--asan-trace` отвергаются: ASan доступен только в CLANG64 (пакетный compiler-rt) либо на Linux/macOS через `cmake/BuildAsan.cmake`.
 > ASan на CLANG64 берётся из пакетного `compiler-rt` (динамический runtime).
 
 **Упаковка (DEB / RPM / TGZ):**
@@ -627,7 +630,7 @@ cmake -S . -B build-ucrt64 -G Ninja \
 
 ```bash
 rm -rf build-ucrt64
-./build_ucrt64.sh
+./build_msys2.sh
 ```
 
 Или точечно:
@@ -645,10 +648,10 @@ cmake -S . -B build-ucrt64 -USTDCXXEXP_LIBRARY
 
 ### Unit-тесты
 
-> **Статус покрытия:** каталоги `tests/unit`, `tests/cli`, `tests/golden`
-> в текущем дереве пусты — соответствующие таргеты не создаются.
+> **Статус покрытия:** `tests/unit`, `tests/cli`, `tests/golden` заполнены;
+> таргеты создаются автоматически через `file(GLOB ... CONFIGURE_DEPENDS)`.
 > Активный регрессионный слой: встроенная батарея `--self-test`
-> (16 инвариантов + синтетический корпус + PCM через minimp3 + fuzz-lite),
+> (17 инвариантов + синтетический корпус + PCM через minimp3 + fuzz-lite),
 > fuzz-таргеты и `scripts/test_*.sh`. CI запускает `--self-test --depth full`.
 
 > **Примечание:** все тестовые файлы из `tests/unit`, `tests/cli`,
@@ -803,8 +806,10 @@ cmake --build build-bench --parallel
 
 | Аспект | Поведение |
 | :--- | :--- |
-| Входной файл | Читается в память целиком (`read_file_bytes`). |
+| Входной файл | Read-only mmap (`MappedFile`), fallback на `read_file_bytes`. |
 | `--chunk-frames N` | Ограничивает структуры кадров/упаковки до O(N · frame_size), **не** входной буфер. |
+| Output buffer | `optimize_streamed()` аккумулирует весь вывод в RAM (`OptimizeResult::output`); chunking ограничивает структуры кадров/упаковки, но не выходной вектор. |
+| Авто-chunking | Входы > 256 МиБ при `chunk_frames == 0` прозрачно идут через `optimize_streamed()` (1000 кадров/чанк; байты могут отличаться от whole-stream на <0.5%). `--verify`/`--fill-reservoir` отключают авто-режим. Порог: `OptimizerConfig::auto_chunk_threshold_bytes` (0 = off). |
 | Fallback chunking | `--verify`, `--fill-reservoir` и переклассификация CBR→VBR отключают chunking; печатается предупреждение (`OptimizeStats::chunked_fallback`). |
 | `-R` | Максимизирующее размещение + гейт `--fill-reservoir`. Байтовая раскладка совпадает с дефолтом: при `maximize_carryover` подсказки резервуара нейтральны по построению. |
 | `-r`, `-z` | Сбрасывают резервуар на каждом кадре. |
@@ -814,12 +819,14 @@ cmake --build build-bench --parallel
 | `--seek-toc` | Смещение относительно начала аудио; прибавьте размер ID3v2. |
 | LAME-тег | По умолчанию `mp3packr`; «LAME…» — только по `synthesize_lame_identity`. |
 
-### Реанимированные ручки библиотеки
+### Ручки библиотеки
 
 `--max-candidates`, `--padding-granularity`, `-z/--minimize-reservoir`,
 `--vbr-keep-bitrate`, `--cbr max`, `-vv` → `decode_scalefactors`.
 Подсказки резервуара (`reservoir_hint`) потребляются солвером и значимы для
-внешних конфигураций с `maximize_carryover = false`.
+внешних конфигураций с `maximize_carryover = false`. Буферизованный `BitWriterBuffered` используется в `write_side_info`;
+`solve_reservoir_into` и алиасы `sfb_long_44k()`/`kSfbLong` закреплены
+инвариантами self-test; `theoretical_min_bytes` заполняется и в потоковом режиме.
 
 ---
 
@@ -846,7 +853,7 @@ cmake --build build-bench --parallel
 
 ---
 
-## ✅ Полнота верификации и размещения (stage 4)
+## ✅ Полнота верификации и размещения
 
 | Аспект | Поведение |
 | :--- | :--- |
@@ -867,23 +874,28 @@ cmake --build build-bench --parallel
 
 ---
 
-### AddressSanitizer из исходников LLVM
+### AddressSanitizer / UndefinedBehaviorSanitizer из системного тулчейна
 
-Старая встроенная сборка с санитайзерами удалена.
-ASan теперь собирается из исходников `llvm-project` через `cmake/BuildAsan.cmake`:
+Сборка санитайзеров из исходников LLVM удалена. Используются готовые рантаймы:
+
+- Linux (GCC): `libasan` / `libubsan` из пакета g++;
+- Linux / macOS (Clang): встроенный compiler-rt тулчейна;
+- Windows (MSYS2 CLANG64): пакет `mingw-w64-clang-x86_64-compiler-rt`
+  (ASan-DLL копируется рядом с exe автоматически);
+- MSYS2 UCRT64 (GCC): санитайзеры не поддерживаются — используйте CLANG64.
 
 ```bash
 cmake -S . -B build-asan -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_CXX_COMPILER=clang++ \
-  -DMP3PACKER_ENABLE_ASAN=ON \
-  -DMP3PACKER_ASAN_LLVM_TAG=llvmorg-21.1.0
+  -DMP3PACKER_ENABLE_ASAN=ON -DMP3PACKER_ENABLE_UBSAN=ON
 cmake --build build-asan --parallel
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+  ./build-asan/bin/mp3packer --self-test --depth full
 ```
 
-По умолчанию используется `main` — последние исходники LLVM.
-Для воспроизводимости закрепите тег, например `llvmorg-21.1.0`.
-Требования: Clang 18+, Linux/macOS, сеть. UCRT64 не поддерживается.
+В MSYS2: `./build_msys2.sh --asan` / `--ubsan` (среда CLANG64; пакет
+compiler-rt ставится автоматически). Опции `MP3PACKER_ASAN_LLVM_TAG` /
+`MP3PACKER_ASAN_REQUIRE_PINNED` больше не используются.
 
 ## 🚧 Ограничения
 
@@ -1083,6 +1095,7 @@ in-tree, помечено макросом `MP3PACKER_API_EXTENSION`.
 | API | Где используется |
 |-----|------------------|
 | `sfb_long_table()` | `compute_big_values_regions` (все пути) |
+| `huffman_cost_lut()` | LUT fast path скалярного cost-кернела (1 байт/пару, L1) |
 | `preserve_source_lame_tag()` | `write_xing_header`, `optimize_streamed` |
 | `xing_reserve_size()` | сайзинг XING-слота (все четыре пути через `detail::xing_slot_body_size`) |
 | `can_satisfy()` | `solve_reservoir_stream`, `shrink_frame_bitrates` |
@@ -1549,10 +1562,10 @@ CPUID detection:
         ├── Isa::Avx512  →  simd::dispatch::compute_region_cost
         │                     (~10× vs scalar)
         │
-        ├── Isa::Avx2    →  simd::dispatch_avx2::compute_region_cost
+        ├── Isa::Avx2    →  simd::dispatch::avx2::compute_region_cost
         │                     (~5× vs scalar)
         │
-        ├── Isa::Sse41   →  simd::dispatch_sse41::compute_region_cost
+        ├── Isa::Sse41   →  simd::dispatch::sse41::compute_region_cost
         │                     (~2.6× vs scalar)
         │
         └── Isa::Scalar  →  core::compute_region_cost_scalar
@@ -1599,7 +1612,8 @@ See [`src/simd/dispatch.cpp`](src/simd/dispatch.cpp) for details.
 | `MP3PACKER_ENABLE_SSE41` | ON | SSE4.1 kernels |
 | `MP3PACKER_ENABLE_AVX2` | ON | AVX2 kernels |
 | `MP3PACKER_ENABLE_AVX512` | ON | AVX-512 kernels |
-| `MP3PACKER_ENABLE_ASAN` | OFF | ASan runtime built from LLVM sources (Clang, Linux/macOS) |
+| `MP3PACKER_ENABLE_ASAN` | OFF | ASan from the system toolchain / MSYS2 packages |
+| `MP3PACKER_ENABLE_UBSAN` | OFF | UBSan from the system toolchain / MSYS2 packages |
 | `MP3PACKER_ENABLE_PGO` | OFF | Profile-Guided Optimization |
 | `MP3PACKER_STATIC_RUNTIME` | OFF | Static linking of libstdc++ |
 | `MP3PACKER_WARNINGS_AS_ERRORS` | OFF | `-Werror` |
@@ -1647,16 +1661,18 @@ cmake -S . -B build-pgo -DCMAKE_BUILD_TYPE=Release -DMP3PACKER_ENABLE_PGO=ON
 cmake --build build-pgo --parallel
 ```
 
-**MSYS2 CLANG64 (Clang + libc++, ASan / trace):**
+**MSYS2 (environment auto-detected: UCRT64 = GCC, CLANG64 = Clang + libc++; ASan / trace):**
 
 ```bash
-./build_clang64.sh                 # Release        -> build-clang64
-./build_clang64.sh --trace         # trace          -> build-clang64-trace
-./build_clang64.sh --asan          # ASan           -> build-clang64-asan
-./build_clang64.sh --asan-trace    # ASan + trace   -> build-clang64-asan-trace
+./build_msys2.sh                 # Release        -> build-clang64
+./build_msys2.sh --trace         # trace          -> build-clang64-trace
+./build_msys2.sh --asan          # ASan           -> build-clang64-asan
+./build_msys2.sh --asan-trace    # ASan + trace   -> build-clang64-asan-trace
 ```
 
 > CI covers UCRT64 (GCC); the CLANG64 build is verified locally.
+> On UCRT64 the build directories are `build-ucrt64` / `build-ucrt64-trace`; the examples above show CLANG64.
+> On UCRT64 `--asan` / `--asan-trace` are rejected: ASan exists only on CLANG64 (packaged compiler-rt) or on Linux/macOS via `cmake/BuildAsan.cmake`.
 > ASan on CLANG64 comes from the packaged `compiler-rt` (dynamic runtime).
 
 **Packaging (DEB / RPM / TGZ):**
@@ -1747,7 +1763,7 @@ results of `find_library` and other probe calls. On a repeated
 
 ```bash
 rm -rf build-ucrt64
-./build_ucrt64.sh
+./build_msys2.sh
 ```
 
 Or surgically:
@@ -1765,11 +1781,10 @@ to run again.
 
 ### Unit tests
 
-> **Coverage status:** the `tests/unit`, `tests/cli`, `tests/golden`
-> directories are empty in the current tree — the corresponding targets are
-> not created.
+> **Coverage status:** `tests/unit`, `tests/cli`, `tests/golden` are populated;
+> their targets are created automatically via `file(GLOB ... CONFIGURE_DEPENDS)`.
 > The active regression layer: the built-in `--self-test` suite
-> (16 invariants + a synthetic corpus + PCM via minimp3 + fuzz-lite),
+> (17 invariants + a synthetic corpus + PCM via minimp3 + fuzz-lite),
 > fuzz targets and `scripts/test_*.sh`. CI runs `--self-test --depth full`.
 
 > **Note:** all test files from `tests/unit`, `tests/cli`,
@@ -1926,8 +1941,10 @@ On an 8-core AMD Ryzen 9 7950X with an NVMe SSD:
 
 | Aspect | Behavior |
 | :--- | :--- |
-| Input file | Read into memory in full (`read_file_bytes`). |
+| Input file | Read-only mmap (`MappedFile`), falls back to `read_file_bytes`. |
 | `--chunk-frames N` | Limits frame/packing structures to O(N · frame_size), **not** the input buffer. |
+| Output buffer | `optimize_streamed()` accumulates the whole output in RAM (`OptimizeResult::output`); chunking bounds frame/packing structures, not the output vector. |
+| Auto-chunking | Inputs > 256 MiB with `chunk_frames == 0` transparently go through `optimize_streamed()` (1000 frames/chunk; bytes may differ from whole-stream by <0.5%). `--verify`/`--fill-reservoir` disable auto mode. Threshold: `OptimizerConfig::auto_chunk_threshold_bytes` (0 = off). |
 | Fallback chunking | `--verify`, `--fill-reservoir` and CBR→VBR reclassification disable chunking; a warning is printed (`OptimizeStats::chunked_fallback`). |
 | `-R` | Maximizing placement + the `--fill-reservoir` gate. The byte layout matches the default: with `maximize_carryover` the reservoir hints are neutral by construction. |
 | `-r`, `-z` | Flush the reservoir on every frame. |
@@ -1937,12 +1954,14 @@ On an 8-core AMD Ryzen 9 7950X with an NVMe SSD:
 | `--seek-toc` | Offset relative to the start of the audio; add the ID3v2 size. |
 | LAME tag | Defaults to `mp3packr`; "LAME…" only with `synthesize_lame_identity`. |
 
-### Revived library knobs
+### Library knobs
 
 `--max-candidates`, `--padding-granularity`, `-z/--minimize-reservoir`,
 `--vbr-keep-bitrate`, `--cbr max`, `-vv` → `decode_scalefactors`.
 Reservoir hints (`reservoir_hint`) are consumed by the solver and matter for
-external configurations with `maximize_carryover = false`.
+external configurations with `maximize_carryover = false`. The buffered `BitWriterBuffered` is used by `write_side_info`;
+`solve_reservoir_into` and the `sfb_long_44k()`/`kSfbLong` aliases are pinned
+by self-test invariants; `theoretical_min_bytes` is filled in streaming mode too.
 
 ---
 
@@ -1969,7 +1988,7 @@ external configurations with `maximize_carryover = false`.
 
 ---
 
-## ✅ Verification and placement coverage (stage 4)
+## ✅ Verification and placement coverage
 
 | Aspect | Behavior |
 | :--- | :--- |
@@ -1994,23 +2013,28 @@ multi-symbol kernel; audit via `grep MP3PACKER_SIMD_SEAM`.
 
 ---
 
-### AddressSanitizer built from LLVM sources
+### AddressSanitizer / UndefinedBehaviorSanitizer from the system toolchain
 
-The old built-in sanitizer build has been removed.
-ASan is now built from the `llvm-project` sources via `cmake/BuildAsan.cmake`:
+The LLVM-source sanitizer build has been removed. Ready-made runtimes are used:
+
+- Linux (GCC): `libasan` / `libubsan` shipped with g++;
+- Linux / macOS (Clang): the toolchain's built-in compiler-rt;
+- Windows (MSYS2 CLANG64): the `mingw-w64-clang-x86_64-compiler-rt` package
+  (the ASan DLL is copied next to the exe automatically);
+- MSYS2 UCRT64 (GCC): sanitizers are not supported — use CLANG64.
 
 ```bash
 cmake -S . -B build-asan -G Ninja \
   -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-  -DCMAKE_CXX_COMPILER=clang++ \
-  -DMP3PACKER_ENABLE_ASAN=ON \
-  -DMP3PACKER_ASAN_LLVM_TAG=llvmorg-21.1.0
+  -DMP3PACKER_ENABLE_ASAN=ON -DMP3PACKER_ENABLE_UBSAN=ON
 cmake --build build-asan --parallel
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+  ./build-asan/bin/mp3packer --self-test --depth full
 ```
 
-`main` is used by default — the latest LLVM sources.
-For reproducibility, pin a tag, for example `llvmorg-21.1.0`.
-Requirements: Clang 18+, Linux/macOS, network access. UCRT64 is not supported.
+On MSYS2: `./build_msys2.sh --asan` / `--ubsan` (CLANG64; the compiler-rt
+package is installed automatically). The `MP3PACKER_ASAN_LLVM_TAG` /
+`MP3PACKER_ASAN_REQUIRE_PINNED` options are no longer used.
 
 ## 🚧 Limitations
 
@@ -2212,6 +2236,7 @@ called in-tree is marked with the `MP3PACKER_API_EXTENSION` macro.
 | API | Where it is used |
 |-----|------------------|
 | `sfb_long_table()` | `compute_big_values_regions` (all paths) |
+| `huffman_cost_lut()` | scalar cost kernel LUT fast path (1 byte/pair, L1) |
 | `preserve_source_lame_tag()` | `write_xing_header`, `optimize_streamed` |
 | `xing_reserve_size()` | XING slot sizing (all four paths via `detail::xing_slot_body_size`) |
 | `can_satisfy()` | `solve_reservoir_stream`, `shrink_frame_bitrates` |

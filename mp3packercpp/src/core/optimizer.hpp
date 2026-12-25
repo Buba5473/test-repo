@@ -391,6 +391,12 @@ struct OptimizerConfig {
     /// VBR-header slot after the main pass. VBRI omits the LAME
     /// extension (XING-only convention).
     usize chunk_frames{0};
+/// Auto-streaming threshold: when chunk_frames == 0 and the input
+/// exceeds this many bytes, optimize() transparently switches to
+/// optimize_streamed() with 1000-frame chunks (same fallbacks as
+/// explicit chunking: --verify / --fill-reservoir keep whole-stream).
+/// 0 disables auto-switching. Bounds peak memory on huge files.
+usize auto_chunk_threshold_bytes{256u * 1024u * 1024u};
 };
 
 // ============================================================================
@@ -405,8 +411,8 @@ struct ProgressInfo {
     // recompress/pack stages (optimizer.cpp) and by BatchProgress
     // (dir_processor.cpp). Stages that cannot estimate them leave
     // the defaults.
-    /// API extension (external use only): byte counters are published for external progress UIs; the in-tree
-/// ProgressPrinter renders frame counts and the compression ratio.
+    /// IN-TREE: ProgressPrinter renders these byte counters at -vv on the
+/// non-TTY path; external progress UIs consume the same fields.
     usize input_bytes_consumed{0};
     usize output_bytes_produced{0};
     f64   compression_ratio{1.0};
@@ -483,8 +489,7 @@ struct OptimizeStats {
     // ---- Diagnostics -------------------------------------------------------
     usize frames_skipped{0};
     /// Number of non-fatal anomalies encountered during the run.
-    /// Mirrors `frames_skipped` from the parser (tolerated bad frames,
-    /// XING/VBRI metadata frames). A separate field so that future
+    /// Mirrors `frames_skipped` from the parser (tolerated bad frames). A separate field so that future
     /// non-parse warnings can be surfaced without overloading the
     /// parser's skip counter.
     /// Granule-channels whose part2_3_length was re-derived by
@@ -718,9 +723,9 @@ pack(Prepared&& prepared) noexcept;
 last_reservoir_failure() const noexcept {
 return last_reservoir_failure_;
 }
-/// API extension: per-frame solver records from the most recent
-/// solve_reservoir_stream(). Placement itself is recomputed byte-exactly
-/// by pack_all_frames(); these records expose the solver's own plan.
+/// Per-frame solver records from the most recent solve_reservoir_stream().
+/// pack_all_frames() replays them when the sizes match; the byte-domain
+/// greedy walk is the fallback. Exposed for external diagnostics.
 [[nodiscard]] MP3PACKER_API_EXTENSION std::span<const FrameOutput>
 last_solver_outputs() const noexcept {
 return last_solver_outputs_;
@@ -830,6 +835,21 @@ private:
                       std::optional<usize>         explicit_insert_offset = std::nullopt,
 bool                         slot_prereserved = false) noexcept;
 
+    /// Stage 7 (shared): ID3v2 + reserved VBR slot + frames + XING/VBRI
+    /// + trailing tags. ONE implementation for optimize_with_tags_impl()
+    /// and pack(Prepared&&, ByteView). `original_input` may be empty
+    /// (two-phase pack without the source buffer): no tags are copied.
+    /// Fills output_bytes / output_frames / theoretical_min_bytes,
+    /// finalises the derived stats and sets `out_inserted`.
+    [[nodiscard]] std::expected<ByteVector, OptimizeError>
+    assemble_output(ParsedStream&                  stream,
+                    std::span<const FrameHeader>   headers,
+                    ByteView                       frames_bytes,
+                    ByteView                       original_input,
+                    OptimizeStats&                 stats,
+                    std::optional<XingHeaderFull>* out_xing,
+                    bool&                          out_inserted) noexcept;
+    
     /// Full one-shot pipeline with ID3 tag preservation.
     /// Called by `optimize(ByteView)`; has access to the original input
     /// buffer so it can copy tags verbatim.
@@ -875,10 +895,10 @@ bool                         slot_prereserved = false) noexcept;
     std::chrono::steady_clock::time_point start_time_{};
 
     // Per-frame records from the most recent solve_reservoir_stream()
-    // call. Retained for diagnostics; pack_all_frames() recomputes
-// placement byte-exactly and does not read it. Empty when the reservoir
-    // solve was skipped (VBR/CBR converters pre-solve) or when the
-    // pipeline never reached the solve stage.
+// call. pack_all_frames() REPLAYS this plan when its length matches the
+// frame count and no per-frame flush is requested; otherwise it falls
+// back to the byte-domain greedy walk. Cleared at the start of every
+// chunk so a stale plan of coincidentally equal length is never replayed.
     std::vector<FrameOutput> last_solver_outputs_;
     // Reset at the start of every run, alongside last_solver_outputs_.
     ReservoirFailureInfo last_reservoir_failure_{};
@@ -962,6 +982,30 @@ struct ByteReservoirPool {
         return r;
     }
 };
+/// ONE derivation of the effective reservoir policy from OptimizerConfig.
+/// Shared by solve_reservoir_stream(), shrink_frame_bitrates(),
+/// apply_fill_reservoir() and analyze_parsed().
+[[nodiscard]] inline ReservoirConfig
+effective_reservoir_config(const OptimizerConfig& cfg) noexcept {
+    ReservoirConfig rc = cfg.reservoir;
+    if (cfg.bitrate_ctrl.adjust_reservoir_config) {
+        const ReservoirConfig d =
+            make_reservoir_config(cfg.bitrate_ctrl.placement);
+        rc.maximize_carryover     = d.maximize_carryover;
+        rc.prefer_immediate_flush = d.prefer_immediate_flush;
+    }
+    if (cfg.packer.streamable) rc.prefer_immediate_flush = true;
+    if (cfg.reservoir.minimize_reservoir) rc.minimize_reservoir = true;
+    return rc;
+}
+
+/// Effective soft reservoir ceiling in bits (0 = hard MPEG limit).
+[[nodiscard]] inline u32
+soft_limit_bits_of(const ReservoirConfig& rc) noexcept {
+    return rc.soft_reservoir_limit.value != 0
+        ? rc.soft_reservoir_limit.value : kMaxReservoirBits;
+}
+
 /// Locate the first frame that cannot be served from the reservoir.
 ///
 /// Mirrors BitReservoirSolver::can_satisfy() accounting exactly
@@ -971,16 +1015,19 @@ struct ByteReservoirPool {
 /// implementation, no duplicated pool arithmetic.
 [[nodiscard]] inline ReservoirFailureInfo
 find_reservoir_failure(const ParsedStream&         stream,
-std::span<const FrameInput> inputs,
-bool                        from_precheck,
-ReservoirError              solver_error) noexcept
+                     std::span<const FrameInput> inputs,
+                     bool                        from_precheck,
+                     ReservoirError              solver_error,
+                     const ReservoirConfig&      rc = {}) noexcept
 {
 ReservoirFailureInfo fi{};
 fi.from_precheck   = from_precheck;
 fi.solver_error    = solver_error;
-fi.hard_limit_bits = kMaxMainDataBegin * 8u;
+fi.hard_limit_bits = kMaxReservoirBits;
 const auto pf = detail::reservoir_preflight(
-    inputs, kMaxMainDataBegin * 8u);
+    inputs, soft_limit_bits_of(rc),
+    rc.maximize_carryover, rc.prefer_immediate_flush,
+    rc.minimize_reservoir);
 if (pf.ok || inputs.empty()) return fi;
 fi.valid         = true;
 fi.frame_index   = pf.frame_index;
@@ -1106,6 +1153,19 @@ return detail::make_frame_input_raw(
     df.side_info.main_data_begin, hint);
 }
 
+/// O(1)-allocation theoretical minimum for a packed layout: sums the
+/// post-recompression main-data bits and delegates to the shared
+/// geometry-aware bound (single source of truth with analyze_parsed).
+[[nodiscard]] inline usize
+theoretical_min_for_stream(const ParsedStream& s,
+                           std::span<const FrameHeader> hs) noexcept {
+    std::uint64_t bits = 0;
+    const usize n = std::min(s.frames.size(), hs.size());
+    for (usize i = 0; i < n; ++i)
+        bits += total_main_data_bits(s.frames[i], hs[i]);
+    return theoretical_minimum_size_from_totals(
+        bits, n, s.stats.version, s.stats.channel_mode).value;
+}
 [[nodiscard]] inline std::pair<usize, FrameHeader>
 plan_xing_slot(const OptimizerConfig& cfg, const OptimizeStats& stats,
                std::span<const FrameHeader> headers) noexcept {
@@ -1126,6 +1186,11 @@ measure_frame(const DecodedFrame& df) noexcept
     m.original_padding         = df.header.padding;
     m.version                  = df.header.version;
     m.channel_mode             = df.header.mode;
+    m.mode_ext                 = df.header.mode_ext;
+    m.emphasis                 = df.header.emphasis;
+    m.copyright                = df.header.copyright;
+    m.original                 = df.header.original;
+    m.is_private               = df.header.is_private;
     m.sample_rate_hz           = df.header.sample_rate_hz();
 
     const u32 total_bits = total_main_data_bits(df);

@@ -82,6 +82,10 @@ using Clock = std::chrono::steady_clock;
 using Ms    = std::chrono::milliseconds;
 using Us    = std::chrono::microseconds;
 
+// Upper bound on full-stream layout passes (shrink / fill). Keeps the
+// worst case O(n) instead of O(n^2); ONE value for both passes.
+inline constexpr usize kMaxLayoutPasses = 4096;
+
 [[nodiscard]] inline Ms
 elapsed_ms(Clock::time_point start) noexcept
 {
@@ -205,7 +209,7 @@ recompress_granule_channel(GranuleChannelSideInfo&     gc,
     if (new_part2_3 > 0xFFFu) {
         // part2_3_length is a 12-bit field.
         rollback();   // undo partial table swaps before bailing
-        return std::unexpected(OptimizeError::HuffmanRecompressFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::HuffmanRecompressFailed);
     }
 
     const u32 old_part2_3 = gc.part2_3_length;
@@ -416,7 +420,12 @@ bool
 Mp3Optimizer::report_progress(const ProgressInfo& info) noexcept
 {
     if (!progress_cb_) return true;
-    return progress_cb_(info);
+    try {
+        return progress_cb_(info);
+    } catch (...) {
+        // noexcept boundary: a throwing callback must not terminate.
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -462,7 +471,7 @@ Mp3Optimizer::run_huffman_recompression(
     try {
         out_recompression.resize(n);
     } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
 
     const auto t_start = Clock::now();
@@ -484,7 +493,7 @@ Mp3Optimizer::run_huffman_recompression(
     try {
         local.resize(thread_count);
     } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
     std::atomic<bool> abort_flag{false};
     std::mutex        progress_mtx;
@@ -572,7 +581,7 @@ Mp3Optimizer::run_huffman_recompression(
             worker(r.begin, r.end, local[idx]);
         });
     if (!ok) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
 
     for (const auto& ls : local) {
@@ -582,7 +591,7 @@ Mp3Optimizer::run_huffman_recompression(
 
     if (abort_flag.load(std::memory_order_relaxed)) {
         stats.was_cancelled = true;
-        return std::unexpected(OptimizeError::Cancelled);  // Descriptive error
+        return std::unexpected(OptimizeError::Cancelled);
     }
 
     stats.recompress_time += elapsed_us(t_start);
@@ -606,7 +615,7 @@ Mp3Optimizer::apply_output_mode(
         out_headers.resize(n);
         out_mdb.resize(n, 0);
     } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
 
     // ---- CRC stripping (--no-crc) ----------------------------------------
@@ -637,7 +646,7 @@ Mp3Optimizer::apply_output_mode(
 
     auto measurements = measure_stream(stream);
     if (measurements.size() != n) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
 
     const auto t_start = Clock::now();
@@ -651,7 +660,7 @@ Mp3Optimizer::apply_output_mode(
             std::span<u16>{out_mdb});
 
         if (!rc.has_value()) {
-            return std::unexpected(OptimizeError::VbrCbrConversionFailed);  // Descriptive error
+            return std::unexpected(OptimizeError::VbrCbrConversionFailed);
         }
 
         // ABR uses the same ForceCbr conversion path but is
@@ -675,7 +684,7 @@ Mp3Optimizer::apply_output_mode(
             std::span<u16>{out_mdb});
 
         if (!rc.has_value()) {
-            return std::unexpected(OptimizeError::VbrCbrConversionFailed);  // Descriptive error
+            return std::unexpected(OptimizeError::VbrCbrConversionFailed);
         }
 
         stats.output_mode             = BitrateMode::VBR;
@@ -685,7 +694,7 @@ Mp3Optimizer::apply_output_mode(
         return {};
     }
 
-    return std::unexpected(OptimizeError::InvalidConfiguration);  // Descriptive error
+    return std::unexpected(OptimizeError::InvalidConfiguration);
 }
 
 // ============================================================================
@@ -709,21 +718,21 @@ Mp3Optimizer::apply_bitrate_control(
         try {
             out_directives.clear();
         } catch (...) {
-            return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+            return std::unexpected(OptimizeError::OutputTooLarge);
         }
         return {};
     }
 
     const usize n = stream.frames.size();
     if (headers.size() != n) {
-        return std::unexpected(OptimizeError::InvalidConfiguration);  // Descriptive error
+        return std::unexpected(OptimizeError::InvalidConfiguration);
     }
 
     std::vector<FrameMeasurement> measurements;
     try {
         measurements.reserve(n);
     } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
 
     for (usize i = 0; i < n; ++i) {
@@ -747,7 +756,7 @@ Mp3Optimizer::apply_bitrate_control(
         std::span<const FrameHeader>{headers});
 
     if (!rc.has_value()) {
-        return std::unexpected(OptimizeError::BitrateCtrlFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::BitrateCtrlFailed);
     }
 
     auto apply_rc = ctrl.apply(
@@ -755,7 +764,7 @@ Mp3Optimizer::apply_bitrate_control(
         std::span<FrameHeader>{headers});
 
     if (!apply_rc.has_value()) {
-        return std::unexpected(OptimizeError::BitrateCtrlFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::BitrateCtrlFailed);
     }
 
     const auto& cstats = ctrl.stats();
@@ -765,7 +774,7 @@ Mp3Optimizer::apply_bitrate_control(
     try {
         out_directives = std::move(*rc);
     } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
 
     return {};
@@ -799,242 +808,276 @@ Mp3Optimizer::apply_bitrate_control(
 //
 std::expected<void, OptimizeError>
 Mp3Optimizer::apply_fill_reservoir(
-    ParsedStream&             stream,
-    std::vector<FrameHeader>& headers,
-    OptimizeStats&            stats) noexcept
-{
-    const usize n = headers.size();
-    if (n < 2 || stream.frames.size() != n) {
-        return {};
-    }
-
-    // A max_raise of 0 turns fill-reservoir into a no-op without
-    // any further work. CLI users get the same effect by simply
-    // not passing --fill-reservoir; the 0 case exists for
-    // programmatic callers that toggle the flag at runtime.
-    const u8 max_raise = cfg_.fill_reservoir_max_raise;
-    if (max_raise == 0) {
-        return {};
-    }
-
-    // Snapshot the original bitrate indices so the max_raise
-    // ceiling is measured from the ORIGINAL value, not from the
-    // (possibly already-raised) current one. Without this,
-    // successive deficits at later frames could ratchet one
-    // donor past max_raise cumulatively.
-    std::vector<u8> original_idx;
-    try {
-        original_idx.reserve(n);
-        for (const auto& h : headers) {
-            original_idx.push_back(h.bitrate_idx);
-        }
-    } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
-    }
-
-    std::vector<u8> donor_raised;
-    try { donor_raised.assign(n, 0); }
-    catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
-    }
-
-    // ONE FrameInput buffer for the whole pass: rebuilding it inside the loop
-    // cost one allocation plus n make_frame_input() calls per raised donor.
-    std::vector<FrameInput> inputs;
-    std::vector<u8> blocked;
-    try { inputs.resize(n); blocked.assign(n, 0); }
-    catch (...) { return std::unexpected(OptimizeError::OutputTooLarge); }
-    const auto refresh = [&](usize i) noexcept {
-        inputs[i] = detail::make_frame_input(stream.frames[i], headers[i], 0, i);
-    };
-    for (usize i = 0; i < n; ++i) refresh(i);
-    // One index step per iteration: the budget scales with the stream.
-    const usize max_iters = std::min<usize>(n * 8u + 16u, 262144u);
-    usize last_k = n, last_donor = n;
-    u32   last_pool = 0;
-    u8    last_donor_idx = 0;
-    usize last_donor_added = 0;
-    for (usize iter = 0; iter < max_iters; ++iter) {
-        const auto pf = detail::reservoir_preflight(
-            std::span<const FrameInput>{inputs}, kMaxMainDataBegin * 8u);
-        if (pf.ok) return {};
-        const usize k = pf.frame_index;
-        if (k == 0 || k >= n) {
-            stats.fill_reservoir_incomplete = true;
-            return {};
-        }
-        // pool(k) can never exceed the tightest carry clamp into k. If it is
-        // already there, no deeper donor can help: fail now instead of burning
-        // O(n) preflights on useless raises.
-        {
-            const u32 path_cap = detail::reservoir_clamp(
-                std::numeric_limits<u32>::max(),
-                kMaxMainDataBegin * 8u, &inputs[k]);
-            if (pf.pool_bits >= path_cap) {
-                stats.fill_reservoir_incomplete = true;
-                return {};
-            }
-        }
-        if (k != last_k) {
-            std::fill(blocked.begin(), blocked.end(), 0);
-            last_k = k;
-            last_donor = n;
-        } else if (last_donor < n && pf.pool_bits <= last_pool) {
-            // The raise did not grow the pool at k: the surplus saturated
-            // (511-byte limit or the next frame's own need) on the way there.
-            // Undo it and blacklist the donor so the file does not grow
-            // for nothing.
-            headers[last_donor].bitrate_idx = mask_to<u8, 4>(last_donor_idx);
-            stats.fill_reservoir_bytes_added -= last_donor_added;
-            if (donor_raised[last_donor]
-                && headers[last_donor].bitrate_idx == original_idx[last_donor]) {
-                donor_raised[last_donor] = 0;
-                --stats.frames_fill_reservoir_enlarged;
-            }
-            refresh(last_donor);
-            blocked[last_donor] = 1;
-            last_donor = n;
-            last_pool = pf.pool_bits;
-            continue;
-        }
-        last_pool = pf.pool_bits;
-        bool progress = false;
-        for (usize j = k; j-- > 0; ) {
-            if (blocked[j]) continue;
-            const u8 ceil_j = static_cast<u8>(std::min<u32>(
-                static_cast<u32>(original_idx[j]) + static_cast<u32>(max_raise),
-                static_cast<u32>(kBitrateIdxMax)));
-            if (headers[j].bitrate_idx >= ceil_j) continue;
-            const u8 prev_idx = headers[j].bitrate_idx;
-            const usize old_bytes = headers[j].frame_bytes();
-            headers[j].bitrate_idx = mask_to<u8, 4>(prev_idx + 1u);
-            const usize added = headers[j].frame_bytes() - old_bytes;
-            stats.fill_reservoir_bytes_added += added;
-            if (!donor_raised[j]) {
-                donor_raised[j] = 1;
-                ++stats.frames_fill_reservoir_enlarged;
-            }
-            refresh(j);
-            last_donor = j;
-            last_donor_idx = prev_idx;
-            last_donor_added = added;
-            progress = true;
-            break;
-        }
-        if (!progress) {
-            stats.fill_reservoir_incomplete = true;
-            return {};
-        }
-    }
-    stats.fill_reservoir_incomplete = true;   // iteration budget exhausted
-    return {};
-    }
-
-// ============================================================================
-//  Per-frame bitrate lowering (lossless size reduction)
-// ============================================================================
-// Huffman recompression alone cannot shrink a file: the slot size is fixed by
-// bitrate_idx + padding. This pass picks the smallest bitrate index that still
-// holds each frame's payload, proves the reservoir plan feasible, and restores
-// the input layout if it is not. Never raises above the input index; never
-// touches audio data.
-std::expected<void, OptimizeError>
-Mp3Optimizer::shrink_frame_bitrates(ParsedStream& stream,
+ParsedStream&             stream,
 std::vector<FrameHeader>& headers,
-OptimizeStats& stats) noexcept
+OptimizeStats&            stats) noexcept
 {
 const usize n = headers.size();
-if (n == 0 || stream.frames.size() != n) return {};
-if (!cfg_.enable_frame_shrinking) return {};
-if (cfg_.output_mode != OutputMode::Preserve) return {};
-const MpegVersion ver = stream.stats.version;
-const u32 sr = stream.stats.sample_rate_hz;
-if (sr == 0) return {};
-std::vector<FrameHeader> original;
-std::vector<FrameInput> inputs;
-try { original = headers; inputs.resize(n); }
-catch (...) { return {}; }
-const u8 ceiling = BitrateController::find_max_bitrate_index(
-    ver, stream.stats.max_bitrate_kbps != 0
-             ? stream.stats.max_bitrate_kbps : 320u);
-// Padding-aware minimum: one padding byte is usually far cheaper than
-// the next bitrate index. --no-padding still wins.
-const bool allow_padding = !cfg_.packer.force_no_padding;
-usize changed = 0;
-for (usize i = 0; i < n; ++i) {
-    const u32 bits = total_main_data_bits(stream.frames[i], headers[i]);
-    const usize payload = static_cast<usize>((bits + 7u) / 8u);
-    const auto slot = detail::select_min_bitrate_slot(
-        ver, headers[i].mode, sr, payload, headers[i].has_crc, allow_padding);
-    if (slot.idx == 0 || slot.idx > headers[i].bitrate_idx) continue;
-    if (slot.idx == headers[i].bitrate_idx
-        && slot.padding == headers[i].padding) continue;
-    headers[i].bitrate_idx = mask_to<u8, 4>(slot.idx);
-    headers[i].padding     = slot.padding;
-    ++changed;
+if (n < 2 || stream.frames.size() != n) {
+return {};
 }
+const u8 max_raise = cfg_.fill_reservoir_max_raise;
+if (max_raise == 0) {
+return {};
+}
+const ReservoirConfig fill_rc =
+detail::effective_reservoir_config(cfg_);
+const u32 soft_bits = detail::soft_limit_bits_of(fill_rc);
+const usize flush_period = (cfg_.chunk_frames != 0)
+? std::min<usize>(cfg_.chunk_frames, n) : n;
+
+// Padding is the cheapest donor step (+1 byte, no index change).
+//Unavailable when the packer strips padding or forces uniformity.
+const bool padding_donor_allowed =
+!cfg_.packer.force_no_padding
+&& !cfg_.bitrate_ctrl.force_uniform_padding;
+
+std::vector<u8> original_idx;
+std::vector<u8> original_pad;
+std::vector<u8> donor_raised;
+std::vector<u8> blocked;
+std::vector<FrameInput> inputs;
+std::vector<u32> pool;
+try {
+original_idx.reserve(n);
+original_pad.reserve(n);
+for (const auto& h : headers) {
+original_idx.push_back(h.bitrate_idx);
+original_pad.push_back(h.padding ? 1u : 0u);
+}
+donor_raised.assign(n, 0);
+blocked.assign(n, 0);
+inputs.resize(n);
+pool.assign(n + 1, 0);
+} catch (...) {
+return std::unexpected(OptimizeError::OutputTooLarge);
+}
+const auto refresh = [&](usize i) noexcept {
+inputs[i] = detail::make_frame_input(
+stream.frames[i], headers[i], flush_period, i);
+};
+for (usize i = 0; i < n; ++i) refresh(i);
+
+usize fail_idx = n;   // n == feasible
+// Incremental pool cache: raising donor j only affects frames >= j.
+// Recompute from j and stop as soon as the carry converges to the
+// cached value — downstream state (including the failure index)
+// is then unchanged. Typical update is O(local), not O(n).
+const auto recompute_from = [&](usize j) noexcept {
+for (usize i = j; i < n; ++i) {
+const FrameInput* nxt = (i + 1 < n) ? &inputs[i + 1] : nullptr;
+const auto s = detail::reservoir_step(
+inputs[i], nxt, pool[i], soft_bits,
+fill_rc.maximize_carryover, fill_rc.prefer_immediate_flush,
+fill_rc.minimize_reservoir);
+if (!s.ok) { fail_idx = i; return; }
+const u32 nc = s.carry;
+const bool same = (nc == pool[i + 1]);
+pool[i + 1] = nc;
+if (same && fail_idx > i) return;   // converged downstream
+}
+fail_idx = n;
+};
+recompute_from(0);
+
+const usize max_iters = std::min<usize>(n * 8u + 16u, kMaxLayoutPasses);
+usize last_k = n, last_donor = n;
+u32   last_pool = 0;
+u8    last_donor_idx = 0;
+bool  last_donor_pad = false;
+usize last_donor_added = 0;
+
+for (usize iter = 0; iter < max_iters; ++iter) {
+if (fail_idx == n) return {};
+const usize k = fail_idx;
+if (k == 0) {
+stats.fill_reservoir_incomplete = true;
+return {};
+}
+{
+const u32 path_cap = detail::reservoir_clamp(
+std::numeric_limits<u32>::max(), soft_bits, &inputs[k]);
+if (pool[k] >= path_cap) {
+stats.fill_reservoir_incomplete = true;
+return {};
+}
+}
+if (k != last_k) {
+std::fill(blocked.begin(), blocked.end(), 0);
+last_k = k;
+last_donor = n;
+} else if (last_donor < n && pool[k] <= last_pool) {
+// The raise did not grow the pool at k: undo it and blacklist.
+headers[last_donor].bitrate_idx = mask_to<u8, 4>(last_donor_idx);
+headers[last_donor].padding = last_donor_pad;
+stats.fill_reservoir_bytes_added -= last_donor_added;
+if (donor_raised[last_donor]
+&& headers[last_donor].bitrate_idx == original_idx[last_donor]
+&& headers[last_donor].padding == (original_pad[last_donor] != 0)) {
+donor_raised[last_donor] = 0;
+--stats.frames_fill_reservoir_enlarged;
+}
+refresh(last_donor);
+recompute_from(last_donor);
+blocked[last_donor] = 1;
+last_donor = n;
+last_pool = pool[k];
+continue;
+}
+last_pool = pool[k];
+bool progress = false;
+for (usize j = k; j-- > 0; ) {
+if (blocked[j]) continue;
+const u8 ceil_j = static_cast<u8>(std::min<u32>(
+static_cast<u32>(original_idx[j]) + static_cast<u32>(max_raise),
+static_cast<u32>(kBitrateIdxMax)));
+const bool can_pad = padding_donor_allowed && !headers[j].padding;
+const bool can_raise = headers[j].bitrate_idx < ceil_j;
+if (!can_pad && !can_raise) continue;
+const u8   prev_idx = headers[j].bitrate_idx;
+const bool prev_pad = headers[j].padding;
+const usize old_bytes = headers[j].frame_bytes();
+if (can_pad) {
+headers[j].padding = true;          // +1 byte, cheapest step
+} else {
+headers[j].bitrate_idx = mask_to<u8, 4>(prev_idx + 1u);
+}
+const usize added = headers[j].frame_bytes() - old_bytes;
+stats.fill_reservoir_bytes_added += added;
+if (!donor_raised[j]) {
+donor_raised[j] = 1;
+++stats.frames_fill_reservoir_enlarged;
+}
+refresh(j);
+recompute_from(j);
+last_donor = j;
+last_donor_idx = prev_idx;
+last_donor_pad = prev_pad;
+last_donor_added = added;
+progress = true;
+break;
+}
+if (!progress) {
+stats.fill_reservoir_incomplete = true;
+return {};
+}
+}
+stats.fill_reservoir_incomplete = true;   // iteration budget exhausted
+return {};
+}
+// ============================================================================
+//  Per-frame bitrate lowering (shrink)
+// ============================================================================
+std::expected<void, OptimizeError>
+Mp3Optimizer::shrink_frame_bitrates(ParsedStream&             stream,
+                                    std::vector<FrameHeader>& headers,
+                                    OptimizeStats&            stats) noexcept
+{
+    const usize n = headers.size();
+    if (n == 0 || stream.frames.size() != n) return {};
+    if (!cfg_.enable_frame_shrinking) return {};
+
+    std::vector<FrameHeader> original;
+    std::vector<FrameInput>  inputs;
+    try {
+        original = headers;
+        inputs.resize(n);
+    } catch (...) {
+        return std::unexpected(OptimizeError::OutputTooLarge);
+    }
+
+    u32 max_kbps = 0;
+    for (const auto& h : original) max_kbps = std::max(max_kbps, h.bitrate_kbps());
+    const u8 ceiling = BitrateController::find_max_bitrate_index(
+        original[0].version, max_kbps);
+    const bool allow_padding =
+        !cfg_.packer.force_no_padding && !cfg_.bitrate_ctrl.force_uniform_padding;
+
+    usize changed = 0;
+    for (usize i = 0; i < n; ++i) {
+        const DecodedFrame& df = stream.frames[i];
+        const u32   bits    = total_main_data_bits(df, headers[i]);
+        const usize payload = static_cast<usize>((bits + 7u) / 8u);
+        const auto  slot    = detail::select_min_bitrate_slot(
+            headers[i].version, headers[i].mode, headers[i].sample_rate_hz(),
+            payload, headers[i].has_crc, allow_padding);
+        if (slot.idx == 0 || slot.idx > headers[i].bitrate_idx) continue;
+        FrameHeader lowered = headers[i];
+        lowered.bitrate_idx = mask_to<u8, 4>(slot.idx);
+        lowered.padding     = slot.padding;
+        if (lowered.bitrate_idx != headers[i].bitrate_idx
+            || lowered.padding != headers[i].padding) ++changed;
+        headers[i] = lowered;
+    }
 if (changed == 0) return {};
 std::vector<FrameHeader> lowered_layout;
 try { lowered_layout = headers; }
 catch (...) { headers = original; stats.shrink_rolled_back = true; return {}; }
-ReservoirConfig rcfg = cfg_.reservoir;
-if (cfg_.bitrate_ctrl.adjust_reservoir_config) {
-    const ReservoirConfig derived =
-        make_reservoir_config(cfg_.bitrate_ctrl.placement);
-    rcfg.maximize_carryover     = derived.maximize_carryover;
-    rcfg.prefer_immediate_flush = derived.prefer_immediate_flush;
-}
-if (cfg_.packer.streamable) rcfg.prefer_immediate_flush = true;
+ReservoirConfig rcfg = detail::effective_reservoir_config(cfg_);
 rcfg.verify_round_trip = false;
 std::vector<FrameOutput> probe;
 try { probe.resize(n); }
 catch (...) { headers = original; stats.shrink_rolled_back = true; return {}; }
 const usize flush_period = (cfg_.chunk_frames != 0)
     ? std::min<usize>(cfg_.chunk_frames, n) : n;
-const auto refresh_inputs = [&]() noexcept {
-    for (usize i = 0; i < n; ++i) {
+BitReservoirSolver shrink_solver{rcfg};
+const auto refresh_all = [&]() noexcept {
+    for (usize i = 0; i < n; ++i)
         inputs[i] = detail::make_frame_input(
             stream.frames[i], headers[i], flush_period, i);
-    }
 };
-// Allocation-free: probe is preallocated and verify_round_trip is off.
+refresh_all();
+// solve() is authoritative: the redundant can_satisfy() pre-walk is dropped,
+// and inputs[] is refreshed incrementally by raise_at() / apply_prefix().
 const auto feasible_now = [&]() noexcept -> bool {
-    refresh_inputs();
-    BitReservoirSolver solver{rcfg};
-    const auto plan = std::span<const FrameInput>{inputs};
-    return solver.can_satisfy(plan)
-        && solver.solve(plan, std::span<FrameOutput>{probe}).has_value();
+    return shrink_solver.solve(std::span<const FrameInput>{inputs},
+                               std::span<FrameOutput>{probe}).has_value();
 };
+// Padding-first: +1 byte is far cheaper than a whole bitrate step.
 const auto raise_at = [&](usize i) noexcept -> bool {
+    if (allow_padding && !headers[i].padding) {
+        headers[i].padding = true;
+        inputs[i] = detail::make_frame_input(
+            stream.frames[i], headers[i], flush_period, i);
+        return true;
+    }
     if (headers[i].bitrate_idx >= original[i].bitrate_idx) return false;
     u32 next = static_cast<u32>(headers[i].bitrate_idx) + 1u;
     if (ceiling != 0 && next > static_cast<u32>(ceiling))
         next = static_cast<u32>(ceiling);
     headers[i].bitrate_idx = mask_to<u8, 4>(next);
-    headers[i].padding     = original[i].padding;
+    inputs[i] = detail::make_frame_input(
+        stream.frames[i], headers[i], flush_period, i);
     return true;
 };
-const usize max_iters = std::min<usize>(n * 8u + 16u, 262144u);
+const usize max_iters = std::min<usize>(n * 8u + 16u, kMaxLayoutPasses);
 bool feasible = false;
 for (usize iter = 0; iter < max_iters; ++iter) {
     if (feasible_now()) { feasible = true; break; }
     const auto fi = detail::find_reservoir_failure(
         stream, std::span<const FrameInput>{inputs}, true,
-        ReservoirError::ConstraintUnsatisfiable);
+        ReservoirError::ConstraintUnsatisfiable, rcfg);
     if (!fi.valid || fi.frame_index >= n) break;
     const usize k = fi.frame_index;
-    // Raising k shrinks its borrow. When k is already at its input ceiling
-    // the only remaining lever is the pool feeding it: raise k-1 instead
-    // of discarding the whole optimisation.
-    if (!raise_at(k) && (k == 0 || !raise_at(k - 1))) break;
+    // Bounded backward donor scan (mirrors apply_fill_reservoir): one hard
+    // transition must not roll back the whole tail. Donors before the
+    // current chunk's flush boundary cannot help, so stop there.
+    const usize chunk_floor =
+        (flush_period != 0) ? (k / flush_period) * flush_period : 0;
+    const usize lookback = 16;
+    const usize floor =
+        (k > lookback && k - lookback > chunk_floor) ? (k - lookback) : chunk_floor;
+    bool raised = false;
+    for (usize j = k + 1; j-- > floor; ) {
+        if (raise_at(j)) { raised = true; break; }
+    }
+    if (!raised) break;
 }
 if (!feasible) {
-    // Preserve the savings on a feasible PREFIX rather than throwing the
-    // whole file away. Feasibility is monotone in practice; every
-    // candidate is verified, so the result is always feasible.
     const auto apply_prefix = [&](usize m) noexcept {
         for (usize i = 0; i < n; ++i)
             headers[i] = (i < m) ? lowered_layout[i] : original[i];
+        refresh_all();
     };
     apply_prefix(0);
     if (!feasible_now()) {
@@ -1055,6 +1098,7 @@ if (!feasible) {
         return {};
     }
 }
+
 // Commit through BitrateController::apply(): one validated write path
 // for lowering and conflict-raising, one place that counts them.
 std::vector<FrameDirective> commit;
@@ -1112,14 +1156,14 @@ Mp3Optimizer::run_pipeline_core(
             headers.resize(chunk_meas.size());
             mdb.assign(chunk_meas.size(), 0);
         } catch (...) {
-            return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+            return std::unexpected(OptimizeError::OutputTooLarge);
         }
         VbrToCbrConverter conv{cfg_.vbr_to_cbr};
         auto rc = conv.convert_with_analysis(
             chunk_meas, *prescan_analysis,
             std::span<FrameHeader>{headers}, std::span<u16>{mdb});
         if (!rc.has_value())
-            return std::unexpected(OptimizeError::VbrCbrConversionFailed);  // Descriptive error
+            return std::unexpected(OptimizeError::VbrCbrConversionFailed);
     } else {
         auto rc = apply_output_mode(stream, headers, mdb, stats);
         if (!rc.has_value()) return rc;
@@ -1227,13 +1271,13 @@ Mp3Optimizer::solve_reservoir_stream(
 {
     const usize n = stream.frames.size();
     if (headers.size() != n) {
-        return std::unexpected(OptimizeError::InvalidConfiguration);  // Descriptive error
+        return std::unexpected(OptimizeError::InvalidConfiguration);
     }
 
     try {
         out_mdb.resize(n, 0);
     } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
     // Reset stale solver state from a previous run. If this
     // call returns early or is skipped (VBR/CBR path),
@@ -1248,7 +1292,7 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
     try {
         inputs.reserve(n);
     } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
 
     const usize flush_period = (cfg_.chunk_frames != 0)
@@ -1265,27 +1309,9 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
             stream.frames[i], headers[i], flush_period, i, hint));
     }
 
-    ReservoirConfig rcfg = cfg_.reservoir;
+    ReservoirConfig rcfg = detail::effective_reservoir_config(cfg_);
     rcfg.verify_round_trip = cfg_.verify_reservoir_invariants;
     rcfg.use_threads       = cfg_.threads > 1;
-    if (!directives.empty() && cfg_.bitrate_ctrl.adjust_reservoir_config) {
-        BitrateController ctrl{cfg_.bitrate_ctrl};
-        const ReservoirConfig derived = ctrl.make_reservoir_config();
-        // Adopt only the policy bits: use_simd / use_threads / minimize /
-        // soft_reservoir_limit belong to the caller and must survive.
-        rcfg.maximize_carryover     = derived.maximize_carryover;
-        rcfg.prefer_immediate_flush = derived.prefer_immediate_flush;
-        rcfg.verify_round_trip      = cfg_.verify_reservoir_invariants;
-    }
-    // make_reservoir_config() does not know about minimize.
-    if (cfg_.reservoir.minimize_reservoir) rcfg.minimize_reservoir = true;
-
-    //  FramePacker::streamable forces main_data_begin=0 in pack_frame.
-    //  The solver must agree, otherwise its reservoir plan is computed
-    //  for a non-zero mdb and stats.reservoir_* become fictional.
-    if (cfg_.packer.streamable) {
-        rcfg.prefer_immediate_flush = true;
-    }
 
     BitReservoirSolver solver{rcfg};
 
@@ -1293,16 +1319,16 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
     try {
         outputs.resize(n);
     } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
 
     // Cheap necessary-condition pre-check: false means solve()
     // will definitely fail. Reject before allocating output buffers.
     if (!solver.can_satisfy(std::span<const FrameInput>{inputs})) {
 last_reservoir_failure_ = detail::find_reservoir_failure(
-stream, std::span<const FrameInput>{inputs},
-/*from_precheck=*/true,
-ReservoirError::ConstraintUnsatisfiable);
+    stream, std::span<const FrameInput>{inputs},
+    /*from_precheck=*/true,
+    ReservoirError::ConstraintUnsatisfiable, rcfg);
 report_reservoir_failure();
 return std::unexpected(OptimizeError::ReservoirSolveFailed);
 }
@@ -1311,8 +1337,8 @@ std::span<const FrameInput>{inputs},
 std::span<FrameOutput>{outputs});
 if (!rc.has_value()) {
 last_reservoir_failure_ = detail::find_reservoir_failure(
-stream, std::span<const FrameInput>{inputs},
-/*from_precheck=*/false, rc.error());
+    stream, std::span<const FrameInput>{inputs},
+    /*from_precheck=*/false, rc.error(), rcfg);
 // Policy-specific failures (streamable / hints) may leave no
 // frame-level cause; keep the solver error either way.
 last_reservoir_failure_.solver_error = rc.error();
@@ -1349,7 +1375,7 @@ return std::unexpected(OptimizeError::ReservoirSolveFailed);
     try {
         last_solver_outputs_ = std::move(outputs);
     } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+        return std::unexpected(OptimizeError::OutputTooLarge);
     }
 
     return {};
@@ -1512,6 +1538,24 @@ audio_sizes[ci] = *audio_rc;
             const usize own_tail = (a_end > pos) ? (a_end - pos) : 0;
             const usize head = (place_end > a_end) ? (place_end - a_end) : 0;
             const usize used = place_end - pos;
+            // Defensive: solver-plan replay and the byte walk must agree on
+            // used <= slot_bytes. Without this guard a future solver change
+            // could underflow `pad` (usize) and overflow the slot memcpy.
+            if (used > slot_bytes) {
+                ReservoirFailureInfo fi{};
+                fi.valid           = true;
+                fi.frame_index     = i;
+                fi.source_offset   = stream.frames[i].source_offset;
+                fi.need_bits       = static_cast<u32>(audio_sizes[ci] * 8u);
+                fi.slot_bits       = static_cast<u32>(slot_bytes * 8u);
+                fi.borrow_bits     = static_cast<u32>(mdb * 8u);
+                fi.deficit_bits    = static_cast<u32>((used - slot_bytes) * 8u);
+                fi.hard_limit_bits = static_cast<u32>(field * 8u);
+                fi.solver_error    = ReservoirError::InconsistentCapacity;
+                last_reservoir_failure_ = fi;
+                report_reservoir_failure();
+                return std::unexpected(OptimizeError::ReservoirSolveFailed);
+            }
             const usize pad = slot_bytes - used;
             std::fill(slot_buf.begin(),
                       slot_buf.begin() + static_cast<std::ptrdiff_t>(slot_bytes), u8{0});
@@ -1634,10 +1678,15 @@ bool slot_prereserved) noexcept
     // tag skews LAME-tag music_length and some decoders' duration
     // estimates. The TOC below also builds against audio-only
     // offsets, so the two must agree.
-    const usize id3v2_bytes_in_out =
-        (stream.id3v2.has_value() && cfg_.preserve_id3v2)
+    // The insertion offset IS the number of ID3v2 bytes actually copied
+    // into `out` (assemble_output passes the copied size). Trusting the
+    // descriptor alone under-counted byte_count in the two-phase pack()
+    // path, where no source buffer exists and no tag was copied.
+    const usize id3v2_bytes_in_out = explicit_insert_offset.has_value()
+        ? *explicit_insert_offset
+        : ((stream.id3v2.has_value() && cfg_.preserve_id3v2)
             ? stream.id3v2->total_size()
-            : 0;
+            : 0);
     const usize audio_bytes_in_out =
         (out.size() > id3v2_bytes_in_out)
             ? (out.size() - id3v2_bytes_in_out)
@@ -1671,7 +1720,7 @@ audio_bytes_in_out + (slot_prereserved ? 0u : xing_frame_size));
             // function.
             st.points.reserve(stream.frames.size() + 1);
         } catch (...) {
-            return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+            return std::unexpected(OptimizeError::OutputTooLarge);
         }
 
         u64 cumulative_bytes = xing_frame_size;
@@ -1740,7 +1789,7 @@ audio_bytes_in_out + (slot_prereserved ? 0u : xing_frame_size));
             ? stream.id3v2->total_size()
             : 0);
     if (insert_offset > out.size()) {
-        return std::unexpected(OptimizeError::XingWriteFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::XingWriteFailed);
     }
 
     // Populate the LAME tag's MusicCRC field with the CRC-16 of the
@@ -1748,14 +1797,19 @@ audio_bytes_in_out + (slot_prereserved ? 0u : xing_frame_size));
     // as the MP3 frame CRC. MusicCRC is optional per the LAME spec,
     // but a correct value lets verification tools validate the tag.
     if (xing.lame.has_value() && cfg_.xing.write_lame_tag) {
-        const usize frames_len = out.size() - insert_offset
-- (slot_prereserved ? xing_frame_size : 0u);
-        if (frames_len > 0) {
-            xing.lame->music_crc = compute_music_crc(
-                ByteView{out.data() + insert_offset, frames_len});
-            finalize_lame_tag(*xing.lame);
-        }
-    }
+// MusicCRC covers the AUDIO frames only. With a pre-reserved slot
+// the audio starts AFTER the slot; hashing from insert_offset would
+// cover slot zeros and miss the tail (and disagree with the running
+// CRC of optimize_streamed).
+const usize audio_off = insert_offset
++ (slot_prereserved ? xing_frame_size : 0u);
+const usize frames_len = out.size() - audio_off;
+if (frames_len > 0) {
+xing.lame->music_crc = compute_music_crc(
+ByteView{out.data() + audio_off, frames_len});
+finalize_lame_tag(*xing.lame);
+}
+}
 
     auto slot_rc = place_vbr_slot(
             out, insert_offset, xing_frame_size, xing_hdr, xing, xcfg,
@@ -1775,7 +1829,22 @@ audio_bytes_in_out + (slot_prereserved ? 0u : xing_frame_size));
 std::expected<OptimizeResult, OptimizeError>
 Mp3Optimizer::optimize(ByteView input) noexcept
 {
-    if (cfg_.chunk_frames > 0) {
+// Auto-chunk huge inputs so peak memory stays bounded even when
+// the caller did not request --chunk-frames. Verification and
+// fill-reservoir keep the whole-stream path (look-ahead needed).
+const usize saved_chunk_frames = cfg_.chunk_frames;
+if (cfg_.chunk_frames == 0
+&& cfg_.auto_chunk_threshold_bytes != 0
+&& input.size() > cfg_.auto_chunk_threshold_bytes
+&& !cfg_.verify_round_trip
+&& !cfg_.enable_fill_reservoir) {
+cfg_.chunk_frames = 1000;
+}
+struct ChunkFrameGuard {
+OptimizerConfig* cfg; usize saved;
+~ChunkFrameGuard() { cfg->chunk_frames = saved; }
+} chunk_guard{&cfg_, saved_chunk_frames};
+if (cfg_.chunk_frames > 0) {
         auto rc = optimize_streamed(input);
         if (rc.has_value()) return rc;
         if (rc.error() == OptimizeError::ReservoirSolveFailed
@@ -1807,7 +1876,7 @@ Mp3Optimizer::optimize_streamed(ByteView input) noexcept
     // optimize() falls back to the non-streamed path when it sees
     // InvalidConfiguration from this call.
     if (cfg_.enable_fill_reservoir) {
-        return std::unexpected(OptimizeError::InvalidConfiguration);  // Descriptive error
+        return std::unexpected(OptimizeError::InvalidConfiguration);
     }
 
     if (cfg_.verify_round_trip) {
@@ -1837,7 +1906,7 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
         try {
             output.insert(output.end(), input.data(), input.data() + id3v2_size);
         } catch (...) {
-            return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+            return std::unexpected(OptimizeError::OutputTooLarge);
         }
     }
 
@@ -1887,7 +1956,7 @@ prescan_analysis = *pre_rc;
 // CBR input + shrink may reclassify to VBR and change the
 // XING decision; fall back to the whole-stream path for byte-identity.
 if (cfg_.output_mode == OutputMode::Preserve && cfg_.enable_frame_shrinking
-    && prescan_analysis.mode == BitrateMode::CBR
+    && prescan_analysis.is_cbr()
     && cfg_.regenerate_xing_header
     && cfg_.vbr_header_type != VbrHeaderType::None
         && (cfg_.xing.write_for_vbr != cfg_.xing.write_for_cbr)) {
@@ -1969,6 +2038,7 @@ BitrateMode actual_out_mode = stats.output_mode;
     // Output bitrate accounting for ForceCbr / ForceVbr: the converters
     // run per chunk, so accumulate the realised per-frame bitrate here.
     u64   out_kbps_sum = 0;
+    u64   theo_main_bits = 0;
     std::array<u32, 16> out_hist{};
     usize out_frames   = 0;
         u16   running_music_crc      = 0x0000u;  // LAME MusicCRC init = 0 (matches compute_music_crc)
@@ -1990,8 +2060,6 @@ BitrateMode actual_out_mode = stats.output_mode;
     main_cfg.cancel_flag = cfg_.cancel_flag;
     Mp3Parser parser{main_cfg};
 
-    const bool force_cbr = (cfg_.output_mode == OutputMode::ForceCbr);
-    const bool force_vbr = (cfg_.output_mode == OutputMode::ForceVbr);
 
     auto parse_rc = parser.parse_chunked(
         input, chunk_size,
@@ -2051,9 +2119,11 @@ BitrateMode actual_out_mode = stats.output_mode;
                 cs, chunk_headers, chunk_mdb,
                 chunk_bytes, chunk_records, stats);
             if (!prc.has_value()) { opt_err = prc.error(); return false; }
-            for (const auto& h : chunk_headers) {
+            for (usize hi = 0; hi < chunk_headers.size(); ++hi) {
+                const auto& h = chunk_headers[hi];
                 out_kbps_sum += h.bitrate_kbps();
                 out_hist[h.bitrate_idx & 0x0Fu]++;
+                theo_main_bits += total_main_data_bits(cs.frames[hi], h);
                 ++out_frames;
             }
 
@@ -2108,12 +2178,12 @@ BitrateMode actual_out_mode = stats.output_mode;
     if (opt_err.has_value()) return std::unexpected(*opt_err);
     if (!parse_rc.has_value()) {
         if (parse_rc.error() == ParseError::Cancelled) {
-            return std::unexpected(OptimizeError::Cancelled);  // Descriptive error
+            return std::unexpected(OptimizeError::Cancelled);
         }
-        return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::ParseFailed);
     }
     if (total_frames == 0) {
-        return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::ParseFailed);
     }
 
     const ParsedMetadata& meta = *parse_rc;
@@ -2213,10 +2283,15 @@ BitrateMode actual_out_mode = stats.output_mode;
         stats.input_bitrate_min_kbps = sacc->min_bitrate_kbps;
         stats.input_bitrate_max_kbps = sacc->max_bitrate_kbps;
     }
-    if ((force_cbr || force_vbr) && out_frames > 0) {
+    if (out_frames > 0) {
         stats.output_bitrate_avg_kbps = static_cast<u32>(
             (out_kbps_sum + out_frames / 2) / out_frames);
     }
+        if (out_frames > 0) {
+            stats.theoretical_min_bytes = theoretical_minimum_size_from_totals(
+                theo_main_bits, out_frames,
+                meta.stats.version, meta.stats.channel_mode).value;
+        }
     stats.frames_skipped = meta.stats.frames_skipped;
     stats.warnings       = meta.stats.frames_skipped;
 stats.granules_repaired = meta.stats.granules_repaired;
@@ -2243,7 +2318,7 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
     auto analysis_rc = analyze_bitrate(
         std::span<const FrameMeasurement>{measurements});
     if (!analysis_rc.has_value()) {
-        return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::ParseFailed);
     }
     prep.analysis = std::move(*analysis_rc);
 
@@ -2267,6 +2342,84 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
 }
 
 // ============================================================================
+//  Stage 7: output assembly — ONE implementation
+// ============================================================================
+//
+//  optimize_with_tags_impl() and pack(Prepared&&, ByteView) previously
+//  carried ~80 near-identical lines each. Only the guards differed;
+//  they are all preserved here.
+//
+std::expected<ByteVector, OptimizeError>
+Mp3Optimizer::assemble_output(
+    ParsedStream&                  stream,
+    std::span<const FrameHeader>   headers,
+    ByteView                       frames_bytes,
+    ByteView                       original_input,
+    OptimizeStats&                 stats,
+    std::optional<XingHeaderFull>* out_xing,
+    bool&                          out_inserted) noexcept
+{
+    out_inserted = false;
+
+    // Tag descriptors were recorded against `original_input`. Without it
+    // (two-phase pack) no tag can be copied — every tag path stays off.
+    const bool have_source = !original_input.empty();
+    const usize id3v2_size =
+        (have_source && stream.id3v2.has_value() && cfg_.preserve_id3v2)
+        ? stream.id3v2->total_size() : 0;
+    if (id3v2_size > original_input.size()) {
+        return std::unexpected(OptimizeError::InvalidConfiguration);
+    }
+    const usize trailing_size =
+        (have_source && stream.trailing_tags_offset > 0
+         && stream.trailing_tags_offset < original_input.size())
+        ? (original_input.size() - stream.trailing_tags_offset) : 0;
+
+    // plan_xing_slot() already returns 0 for an empty header span and for
+    // VbrHeaderType::None, so no extra gate is needed here.
+    const usize xing_slot_size =
+        detail::plan_xing_slot(cfg_, stats, headers).first;
+
+    ByteVector assembled;
+    try {
+        assembled.reserve(id3v2_size + xing_slot_size
+                          + frames_bytes.size() + trailing_size);
+        if (id3v2_size > 0) {
+            assembled.insert(assembled.end(), original_input.data(),
+                             original_input.data() + id3v2_size);
+        }
+        if (xing_slot_size > 0) {
+            assembled.insert(assembled.end(), xing_slot_size, u8{0});
+        }
+        assembled.insert(assembled.end(),
+                         frames_bytes.begin(), frames_bytes.end());
+    } catch (...) {
+        return std::unexpected(OptimizeError::OutputTooLarge);
+    }
+
+    if (detail::should_write_vbr_header(stats, cfg_)
+        && cfg_.regenerate_xing_header
+        && cfg_.vbr_header_type != VbrHeaderType::None)
+    {
+        auto xing_rc = write_xing_header(
+            stream, headers, assembled, stats, out_xing,
+            /*explicit_insert_offset=*/id3v2_size,
+            /*slot_prereserved=*/(xing_slot_size > 0));
+        if (!xing_rc.has_value()) return std::unexpected(xing_rc.error());
+        out_inserted = true;
+    }
+
+    append_trailing_tags(assembled, stream, original_input, cfg_);
+
+    stats.output_bytes  = assembled.size();
+    stats.output_frames = stream.frames.size() + (out_inserted ? 1u : 0u);
+    stats.theoretical_min_bytes =
+        detail::theoretical_min_for_stream(stream, headers);
+    detail::finalize_stats(stats);
+    return assembled;
+}
+
+// ============================================================================
 //  Internal: full pipeline with ID3 tag preservation
 // ============================================================================
 
@@ -2283,7 +2436,7 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
         pi.stage   = "parsing";
         pi.elapsed = elapsed_ms(start_time_);
         if (!report_progress(pi)) {
-            return std::unexpected(OptimizeError::Cancelled);  // Descriptive error
+            return std::unexpected(OptimizeError::Cancelled);
         }
     }
 
@@ -2294,15 +2447,15 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
     auto parsed_rc = parser.parse(input);
     if (!parsed_rc.has_value()) {
         if (parsed_rc.error() == ParseError::Cancelled) {
-            return std::unexpected(OptimizeError::Cancelled);  // Descriptive error
+            return std::unexpected(OptimizeError::Cancelled);
         }
-        return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::ParseFailed);
     }
     const auto parse_duration = elapsed_us(t_parse_start);
 
     ParsedStream parsed = std::move(*parsed_rc);
     if (parsed.frames.empty()) {
-        return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::ParseFailed);
     }
 
     OptimizeResult result;
@@ -2313,12 +2466,12 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
     {
         auto measurements = measure_stream(parsed);
         if (measurements.size() != parsed.frames.size()) {
-            return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+            return std::unexpected(OptimizeError::OutputTooLarge);
         }
         auto analysis_rc = analyze_bitrate(
             std::span<const FrameMeasurement>{measurements});
         if (!analysis_rc.has_value()) {
-            return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+            return std::unexpected(OptimizeError::ParseFailed);
         }
         const BitrateAnalysis& a = *analysis_rc;
 
@@ -2326,7 +2479,7 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
         stats.input_frames = parsed.frame_count();
         stats.frames_skipped          = parsed.stats.frames_skipped;
         // `frames_skipped` counts non-fatal anomalies during parse
-        // (tolerated bad frames, XING/VBRI metadata frames). Surface
+        // (tolerated bad frames). Surface
         // the same count through `warnings` so callers that only read
         // the aggregated `OptimizeStats` still see the anomaly total.
         stats.warnings                = parsed.stats.frames_skipped;
@@ -2377,105 +2530,22 @@ stats.frames_truncated = parsed.stats.frames_truncated;
         }
     }
 
-    // ---- Stage 7: assemble (ID3v2 + frames + XING + trailing) ------------
-    ByteVector assembled;
-    const usize id3v2_size = parsed.id3v2.has_value()
-        ? parsed.id3v2->total_size() : 0;
-
-    const usize trailing_size =
-        (parsed.trailing_tags_offset > 0
-         && parsed.trailing_tags_offset < input.size())
-            ? (input.size() - parsed.trailing_tags_offset)
-            : 0;
-
-    // ---- XING slot pre-reservation  ----------------
-    // Compute the XING slot size BEFORE inserting frames, so we can
-    // reserve space and avoid an O(N) memmove later.
-    usize xing_slot_size = 0;
-    if (!frames_bytes.empty()) {
-        xing_slot_size = detail::plan_xing_slot(
-            cfg_, stats, std::span<const FrameHeader>{headers}).first;
-    }
-
-    try {
-        assembled.reserve(id3v2_size + xing_slot_size + frames_bytes.size() + trailing_size);
-    } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
-    }
-
-    // ---- ID3v2: copy verbatim from input ---------------------------------
-    if (id3v2_size > 0 && cfg_.preserve_id3v2) {
-        try {
-            assembled.insert(assembled.end(),
-                             input.data(),
-                             input.data() + id3v2_size);
-        } catch (...) {
-            return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
-        }
-    }
-
-    // ---- XING slot (pre-reserved, zero-filled) -------------------
-    if (xing_slot_size > 0) {
-        try {
-            assembled.insert(assembled.end(), xing_slot_size, u8{0});
-        } catch (...) {
-            return std::unexpected(OptimizeError::OutputTooLarge);
-        }
-    }
-    
-    // ---- Frames ----------------------------------------------------------
-    try {
-        assembled.insert(assembled.end(),
-                         frames_bytes.begin(), frames_bytes.end());
-    } catch (...) {
-        return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
-    }
-
-    // ---- XING / Info / VBRI header (VBR, ABR, CBR) -----------------------
-    //  `write_xing_header()` decides internally whether to emit a
-    //  metadata frame based on the output mode and the
-    //  `write_for_vbr` / `write_for_cbr` toggles. The caller only
-    //  checks that the feature is globally enabled.
+    // ---- Stage 7: assemble (shared with pack(Prepared&&, ByteView)) ---
     bool inserted_vbr_header = false;
-    {
-        const bool should_write =
-            detail::should_write_vbr_header(stats, cfg_);
-
-        if (should_write && cfg_.regenerate_xing_header) {
-            auto xing_rc = write_xing_header(
-parsed, headers, assembled, stats, &result.written_xing,
-/*explicit_insert_offset=*/id3v2_size, /*slot_prereserved=*/(xing_slot_size > 0));
-            if (!xing_rc.has_value()) {
-                return std::unexpected(xing_rc.error());
-            }
-            if (cfg_.vbr_header_type != VbrHeaderType::None) {
-                inserted_vbr_header = true;
-            }
-        }
+    auto assembled_rc = assemble_output(
+        parsed, std::span<const FrameHeader>{headers},
+        ByteView{frames_bytes}, input, stats,
+        &result.written_xing, inserted_vbr_header);
+    if (!assembled_rc.has_value()) {
+        return std::unexpected(assembled_rc.error());
     }
-
-    // ---- Trailing metadata (APE + Lyrics3 + ID3v1) verbatim --------------
-    // Selective copy: --no-id3 truly drops ID3v1 even when APE /
-    // Lyrics are preserved. Delegates to the shared helper.
-    append_trailing_tags(assembled, parsed, input, cfg_);
-
-    // ---- Statistics -------------------------------------------------------
-    stats.output_bytes  = assembled.size();
-    stats.output_frames = parsed.frames.size()
-                        + (inserted_vbr_header ? 1u : 0u);
-    detail::finalize_stats(stats);
     stats.total_time = elapsed_us(start_time_);
-
-    // ---- Optional full round-trip verification ---------------------------
+    
     if (cfg_.verify_round_trip) {
-        auto vrc = verify_round_trip(parsed,
-            ByteView{assembled.data(), assembled.size()});
-        if (!vrc.has_value()) {
-            return std::unexpected(vrc.error());
-        }
+        auto vrc = verify_round_trip(parsed, ByteView{*assembled_rc});
+        if (!vrc.has_value()) return std::unexpected(vrc.error());
     }
-
-    result.output = std::move(assembled);
+    result.output = std::move(*assembled_rc);
     return result;
 }
 
@@ -2497,7 +2567,7 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
         pi.stage   = "parsing";
         pi.elapsed = elapsed_ms(start_time_);
         if (!report_progress(pi)) {
-            return std::unexpected(OptimizeError::Cancelled);  // Descriptive error
+            return std::unexpected(OptimizeError::Cancelled);
         }
     }
 
@@ -2506,23 +2576,23 @@ prepare_cfg.cancel_flag = cfg_.cancel_flag;
 Mp3Parser parser{prepare_cfg};
     auto parse_rc = parser.parse(input);
     if (!parse_rc.has_value()) {
-        return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::ParseFailed);
     }
     prep.parsed = std::move(*parse_rc);
 
     if (prep.parsed.frames.empty()) {
-        return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::ParseFailed);
     }
 
     {
         auto measurements = measure_stream(prep.parsed);
         if (measurements.size() != prep.parsed.frames.size()) {
-            return std::unexpected(OptimizeError::OutputTooLarge);  // Descriptive error
+            return std::unexpected(OptimizeError::OutputTooLarge);
         }
         auto analysis_rc = analyze_bitrate(
             std::span<const FrameMeasurement>{measurements});
         if (!analysis_rc.has_value()) {
-            return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+            return std::unexpected(OptimizeError::ParseFailed);
         }
         prep.analysis = std::move(*analysis_rc);
     }
@@ -2605,73 +2675,25 @@ Mp3Optimizer::pack(Prepared&& prep, ByteView original_input) noexcept
         if (!rc.has_value()) return std::unexpected(rc.error());
     }
 
-    // `!original_input.empty()`: pack(Prepared&&) delegates here
-    // with ByteView{} meaning "no tag preservation". Without this
-    // guard, streams that carry ID3v2 would fail with
-    // InvalidConfiguration — pack(Prepared&&) has no input buffer.
-    const usize id3v2_size =
-        (prep.parsed.id3v2.has_value()
-         && cfg_.preserve_id3v2
-         && !original_input.empty())
-            ? prep.parsed.id3v2->total_size()
-            : 0;
-    if (id3v2_size > original_input.size()) {
-        return std::unexpected(OptimizeError::InvalidConfiguration);  // Descriptive error
-    }
-
-    const auto [xing_slot_size, xing_hdr_unused] =
-detail::plan_xing_slot(cfg_, stats, std::span<const FrameHeader>{headers});
-(void)xing_hdr_unused;
-ByteVector assembled;
-try {
-assembled.reserve(id3v2_size + xing_slot_size + frames_bytes.size());
-if (id3v2_size > 0) assembled.insert(assembled.end(), original_input.data(), original_input.data() + id3v2_size);
-if (xing_slot_size > 0) assembled.insert(assembled.end(), xing_slot_size, u8{0});
-assembled.insert(assembled.end(), frames_bytes.begin(), frames_bytes.end());
-} catch (...) { return std::unexpected(OptimizeError::OutputTooLarge); }
-
     bool inserted_vbr_header = false;
-    {
-        const bool should_write =
-            detail::should_write_vbr_header(stats, cfg_);
-
-        if (should_write
-            && cfg_.regenerate_xing_header
-            && cfg_.vbr_header_type != VbrHeaderType::None) {
-            auto xing_rc = write_xing_header(
-prep.parsed, headers, assembled, stats,
-&result.written_xing, id3v2_size,
-/*slot_prereserved=*/(xing_slot_size > 0));
-            if (!xing_rc.has_value()) {
-                return std::unexpected(xing_rc.error());
-            }
-            inserted_vbr_header = true;
-        }
+    auto assembled_rc = assemble_output(
+        prep.parsed, std::span<const FrameHeader>{headers},
+        ByteView{frames_bytes}, original_input, stats,
+        &result.written_xing, inserted_vbr_header);
+    if (!assembled_rc.has_value()) {
+        return std::unexpected(assembled_rc.error());
     }
-
-    append_trailing_tags(assembled, prep.parsed, original_input, cfg_);
-
-    stats.output_bytes  = assembled.size();
-    stats.output_frames = prep.parsed.frames.size()
-                        + (inserted_vbr_header ? 1u : 0u);
-    detail::finalize_stats(stats);
     if (start_time_ == Clock::time_point{}) {
         start_time_ = Clock::now();
         last_solver_outputs_.clear();
-last_reservoir_failure_ = ReservoirFailureInfo{};
+        last_reservoir_failure_ = ReservoirFailureInfo{};
     }
     stats.total_time = elapsed_us(start_time_);
-
     if (cfg_.verify_round_trip) {
-        auto vrc = verify_round_trip(prep.parsed,
-            ByteView{assembled.data(), assembled.size()});
-        if (!vrc.has_value()) {
-            return std::unexpected(vrc.error());
-        }
+        auto vrc = verify_round_trip(prep.parsed, ByteView{*assembled_rc});
+        if (!vrc.has_value()) return std::unexpected(vrc.error());
     }
-
-
-    result.output = std::move(assembled);
+    result.output = std::move(*assembled_rc);
     return result;
 }
 
@@ -2684,7 +2706,7 @@ Mp3Optimizer::analyze_parsed(ParsedStream& parsed,
 last_reservoir_failure_ = ReservoirFailureInfo{};
 
     if (parsed.frames.empty()) {
-        return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::ParseFailed);
     }
 
     OptimizeStats stats;
@@ -2756,13 +2778,33 @@ stats.frames_truncated = parsed.stats.frames_truncated;
     } catch (...) {
         modeled.clear();
     }
-    if (have_modeled && shrink_requested) {
-        OptimizeStats shrink_stats;
-        (void)shrink_frame_bitrates(parsed, modeled, shrink_stats);
-        stats.frames_bitrate_lowered += shrink_stats.frames_bitrate_lowered;
-        stats.shrink_rolled_back = shrink_stats.shrink_rolled_back;
+    if (have_modeled) {
+        // Mirror run_pipeline_core()'s Preserve path so --estimate /
+        // --analyze report the layout --optimize would actually emit.
+        // Reuse apply_bitrate_control(): ONE floor/padding implementation.
+        if (cfg_.packer.streamable) {
+            for (usize i = 0; i < parsed.frames.size(); ++i)
+                (void)detail::raise_bitrate_to_fit(parsed.frames[i], modeled[i]);
+        }
+        if (shrink_requested) {
+            OptimizeStats shrink_stats;
+            (void)shrink_frame_bitrates(parsed, modeled, shrink_stats);
+            stats.frames_bitrate_lowered += shrink_stats.frames_bitrate_lowered;
+            stats.shrink_rolled_back = shrink_stats.shrink_rolled_back;
+        }
+        {
+            std::vector<FrameDirective> dirs;
+            OptimizeStats bc;
+            if (apply_bitrate_control(parsed, modeled, dirs, bc).has_value()) {
+                stats.frames_bitrate_raised   += bc.frames_bitrate_raised;
+                stats.frames_padding_adjusted += bc.frames_padding_adjusted;
+            }
+        }
         if (cfg_.packer.force_no_padding) {
-            for (auto& h : modeled) h.padding = false;
+            for (usize i = 0; i < parsed.frames.size(); ++i) {
+                modeled[i].padding = false;
+                (void)detail::raise_bitrate_to_fit(parsed.frames[i], modeled[i]);
+            }
         }
     }
     usize est_audio = 0;
@@ -2825,21 +2867,25 @@ stats.frames_truncated = parsed.stats.frames_truncated;
     try {
         std::vector<FrameInput> ti;
         ti.reserve(parsed.frames.size());
+        const usize fp = (cfg_.chunk_frames != 0)
+            ? std::min<usize>(cfg_.chunk_frames, parsed.frames.size())
+            : parsed.frames.size();
+        const ReservoirConfig arc = detail::effective_reservoir_config(cfg_);
         for (usize i = 0; i < parsed.frames.size(); ++i) {
             const auto& df = parsed.frames[i];
-            ti.push_back(detail::make_frame_input(df, df.header, 0, i));
+            ti.push_back(detail::make_frame_input(df, df.header, fp, i));
         }
         stats.theoretical_min_bytes = theoretical_minimum_size(
                         ti, parsed.stats.version, parsed.stats.channel_mode).value;
         // Feasibility of the INPUT layout: tells the user during
         // --analyze why a later --optimize would fail, instead of
         // discovering it only after a full recompress+pack pass.
-        if (!BitReservoirSolver{}.can_satisfy(
-                std::span<const FrameInput>{ti})) {
+        if (!BitReservoirSolver{arc}.can_satisfy(
+            std::span<const FrameInput>{ti})) {
             last_reservoir_failure_ = detail::find_reservoir_failure(
                 parsed, std::span<const FrameInput>{ti},
                 /*from_precheck=*/true,
-                ReservoirError::ConstraintUnsatisfiable);
+                ReservoirError::ConstraintUnsatisfiable, arc);
             report_reservoir_failure();
         }
     } catch (...) {
@@ -2864,7 +2910,7 @@ estimate_savings(ByteView input, OptimizerConfig cfg)
     Mp3Parser parser{opt.config().parse};
     auto parsed_rc = parser.parse(input);
     if (!parsed_rc.has_value()) {
-        return std::unexpected(OptimizeError::ParseFailed);  // Descriptive error
+        return std::unexpected(OptimizeError::ParseFailed);
     }
 
     return opt.analyze_parsed(*parsed_rc, input.size());

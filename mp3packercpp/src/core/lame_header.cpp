@@ -260,7 +260,7 @@ interpolate_toc_offset(std::span<const u8, kSeekTocSize> toc,
                        u64                            total_bytes) noexcept
 {
     if (total_bytes == 0) {
-        return std::unexpected(LameHeaderError::InvalidTocSize);  // Descriptive error
+        return std::unexpected(LameHeaderError::InvalidTocSize);
     }
     // Endpoints are exact: 0.0 → byte 0, 1.0 → total_bytes.
     // Linear interpolation between toc[99] and \"one past toc[99]\"
@@ -277,7 +277,7 @@ interpolate_toc_offset(std::span<const u8, kSeekTocSize> toc,
     if (std::all_of(toc.begin(), toc.end(),
                     [](u8 v) { return v == 0; }))
     {
-        return std::unexpected(LameHeaderError::InvalidTocSize);  // Descriptive error
+        return std::unexpected(LameHeaderError::InvalidTocSize);
     }
 
     // Linear interpolation between adjacent TOC entries.
@@ -302,12 +302,12 @@ std::expected<XingHeaderFull, LameHeaderError>
 read_xing_header(ByteView data, usize offset, bool parse_lame) noexcept
 {
     if (offset + kXingHeaderMinSize > data.size()) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
 
     const u32 magic = read_be32(data.data() + offset);
     if (magic != kXingMagic && magic != kInfoMagic) {
-        return std::unexpected(LameHeaderError::InvalidMagic);  // Descriptive error
+        return std::unexpected(LameHeaderError::InvalidMagic);
     }
 
     XingHeaderFull h{};
@@ -328,21 +328,21 @@ read_xing_header(ByteView data, usize offset, bool parse_lame) noexcept
     // ---- Optional fields, in order ---------------------------------------
     if (h.has_frames) {
         if (cursor + 4 > data.size()) {
-            return std::unexpected(LameHeaderError::TruncatedXing);  // Descriptive error
+            return std::unexpected(LameHeaderError::TruncatedXing);
         }
         h.frame_count = read_be32(data.data() + cursor);
         cursor += 4;
     }
     if (h.has_bytes) {
         if (cursor + 4 > data.size()) {
-            return std::unexpected(LameHeaderError::TruncatedXing);  // Descriptive error
+            return std::unexpected(LameHeaderError::TruncatedXing);
         }
         h.byte_count = read_be32(data.data() + cursor);
         cursor += 4;
     }
     if (h.has_toc) {
         if (cursor + kSeekTocSize > data.size()) {
-            return std::unexpected(LameHeaderError::TruncatedXing);  // Descriptive error
+            return std::unexpected(LameHeaderError::TruncatedXing);
         }
         std::memcpy(h.toc.data(), data.data() + cursor, kSeekTocSize);
         cursor += kSeekTocSize;
@@ -364,7 +364,7 @@ read_xing_header(ByteView data, usize offset, bool parse_lame) noexcept
         && read_be32(data.data() + cursor) == kLameMagic)
     {
         if (cursor + kLameTagSize > data.size()) {
-            return std::unexpected(LameHeaderError::TruncatedLame);  // Descriptive error
+            return std::unexpected(LameHeaderError::TruncatedLame);
         }
         LameTag lt{};
 
@@ -426,10 +426,10 @@ std::expected<VbriHeaderFull, LameHeaderError>
 read_vbri_header(ByteView data, usize offset) noexcept
 {
     if (offset + kVbriHeaderMinSize > data.size()) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
     if (read_be32(data.data() + offset) != kVbriMagic) {
-        return std::unexpected(LameHeaderError::InvalidMagic);  // Descriptive error
+        return std::unexpected(LameHeaderError::InvalidMagic);
     }
 
     VbriHeaderFull h{};
@@ -450,13 +450,13 @@ read_vbri_header(ByteView data, usize offset) noexcept
                           * static_cast<usize>(h.toc_entry_size);
     if (toc_bytes > 0) {
         if (offset + kVbriHeaderMinSize + toc_bytes > data.size()) {
-            return std::unexpected(LameHeaderError::TruncatedVbri);  // Descriptive error
+            return std::unexpected(LameHeaderError::TruncatedVbri);
         }
         try {
             h.toc.assign(data.data() + offset + kVbriHeaderMinSize,
                          data.data() + offset + kVbriHeaderMinSize + toc_bytes);
         } catch (...) {
-            return std::unexpected(LameHeaderError::OutputOverflow);  // Descriptive error
+            return std::unexpected(LameHeaderError::OutputOverflow);
         }
     }
 
@@ -485,7 +485,7 @@ std::expected<usize, LameHeaderError>
 write_lame_tag(MutableByteView out, usize offset, const LameTag& tag) noexcept
 {
     if (offset + kLameTagSize > out.size()) {
-        return std::unexpected(LameHeaderError::OutputOverflow);  // Descriptive error
+        return std::unexpected(LameHeaderError::OutputOverflow);
     }
 
     u8* p = out.data() + offset;
@@ -658,7 +658,7 @@ write_xing_header(MutableByteView         out,
 {
     const usize total = header.serialized_size();
     if (offset + total > out.size()) {
-        return std::unexpected(LameHeaderError::OutputOverflow);  // Descriptive error
+        return std::unexpected(LameHeaderError::OutputOverflow);
     }
 
     u8* p = out.data() + offset;
@@ -791,7 +791,7 @@ write_vbri_header(MutableByteView        out,
 {
     const usize total = header.serialized_size();
     if (offset + total > out.size()) {
-        return std::unexpected(LameHeaderError::OutputOverflow);  // Descriptive error
+        return std::unexpected(LameHeaderError::OutputOverflow);
     }
 
     u8* p = out.data() + offset;
@@ -860,7 +860,7 @@ write_xing_into_first_frame(std::span<u8>           frame_bytes,
 {
 if (!mp3packer::core::detail::prepare_metadata_frame(
             frame_bytes, header)) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
 
     // Offset начала main data: публичный хелпер main_data_offset()
@@ -868,7 +868,7 @@ if (!mp3packer::core::detail::prepare_metadata_frame(
     const usize main_offset = mp3packer::core::main_data_offset(header);
 
     if (main_offset >= frame_bytes.size()) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
 
     // Side-info was already zeroed (including main_data_begin)
@@ -924,19 +924,19 @@ std::expected<void, LameHeaderError>
 validate_xing_size(ByteView data, usize offset) noexcept
 {
     if (offset + kXingHeaderMinSize > data.size()) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
 
     const u32 magic = read_be32(data.data() + offset);
     if (magic != kXingMagic && magic != kInfoMagic) {
-        return std::unexpected(LameHeaderError::InvalidMagic);  // Descriptive error
+        return std::unexpected(LameHeaderError::InvalidMagic);
     }
 
     const u32 flags = read_be32(data.data() + offset + 4);
 
     // Reject unknown flags (only bits 0..3 are defined).
     if (flags & ~0x0Fu) {
-        return std::unexpected(LameHeaderError::InvalidFlags);  // Descriptive error
+        return std::unexpected(LameHeaderError::InvalidFlags);
     }
 
     usize required = 8;
@@ -946,7 +946,7 @@ validate_xing_size(ByteView data, usize offset) noexcept
     if (flags & kXingFlagQuality) required += 4;
 
     if (offset + required > data.size()) {
-        return std::unexpected(LameHeaderError::TruncatedXing);  // Descriptive error
+        return std::unexpected(LameHeaderError::TruncatedXing);
     }
 
     // Optional LAME tag.
@@ -954,7 +954,7 @@ validate_xing_size(ByteView data, usize offset) noexcept
         && read_be32(data.data() + offset + required) == kLameMagic)
     {
         if (offset + required + kLameTagSize > data.size()) {
-            return std::unexpected(LameHeaderError::TruncatedLame);  // Descriptive error
+            return std::unexpected(LameHeaderError::TruncatedLame);
         }
     }
 
@@ -986,7 +986,9 @@ make_vbri_header(u32                               frame_count,
     // file larger than ~16.8 MiB produces truncated TOC entries,
     // silently making the VBRI seek table invalid.
     constexpr u32 kMaxEntry = 0xFFFFu;
-    u32 scale = (byte_count + kMaxEntry - 1u) / kMaxEntry;
+    // u64 intermediate: byte_count + 0xFFFE wraps u32 near 4 GiB.
+u32 scale = static_cast<u32>(
+(static_cast<u64>(byte_count) + kMaxEntry - 1u) / kMaxEntry);
     if (scale == 0) scale = 1;
     if (scale > kMaxEntry) scale = kMaxEntry;
     h.toc_scale = static_cast<u16>(scale);
@@ -1001,7 +1003,7 @@ make_vbri_header(u32                               frame_count,
                 (static_cast<u64>(xing_toc[i]) * byte_count) / 256u;
             const u64 scaled  = absolute / h.toc_scale;
             write_be16(h.toc.data() + i * 2,
-                       static_cast<u16>(scaled & 0xFFFFu));
+                       static_cast<u16>(scaled > kMaxEntry ? kMaxEntry : scaled));
         }
     } catch (...) {
         h.toc.clear();
@@ -1020,7 +1022,7 @@ write_vbri_into_first_frame(std::span<u8>         frame_bytes,
 {
 if (!mp3packer::core::detail::prepare_metadata_frame(
             frame_bytes, header)) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
 
     // VBRI magic lives 32 bytes into main data (Fraunhofer convention).
@@ -1029,7 +1031,7 @@ if (!mp3packer::core::detail::prepare_metadata_frame(
     const usize main_offset = main_start + kVbriOff;
 
     if (main_offset >= frame_bytes.size()) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
 
     // Zero the 32-byte gap between main-data start and the VBRI
@@ -1064,18 +1066,18 @@ write_vbri_into_first_frame_preserved(
     const VbriHeaderFull& vbri) noexcept
 {
     if (vbri.raw_body.size() < kVbriHeaderMinSize) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
 if (!mp3packer::core::detail::prepare_metadata_frame(
             frame_bytes, header)) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
     // Place VBRI body at main_off + kVbriMainDataOffset.
     constexpr usize kVbriOff = mp3packer::core::kVbriMainDataOffset;
     const usize main_start  = mp3packer::core::main_data_offset(header);
     const usize main_offset = main_start + kVbriOff;
     if (main_offset + vbri.raw_body.size() > frame_bytes.size()) {
-        return std::unexpected(LameHeaderError::BufferTooSmall);  // Descriptive error
+        return std::unexpected(LameHeaderError::BufferTooSmall);
     }
     // Zero the 32-byte gap (see non-preserved variant).
     mp3packer::core::detail::zero_fill_range(

@@ -107,7 +107,7 @@ namespace mp3packer::simd {
 // ============================================================================
 
 inline constexpr usize kAvx512BatchPairs = 16;
-inline constexpr usize kAvx512MinPairs    = 32;
+inline constexpr usize kAvx512MinPairs    = 8;
 inline constexpr usize kAvx512BatchTables = 8;
 
 // ============================================================================
@@ -165,8 +165,8 @@ MP3PACKER_DEFINE_HUFFMAN_DISPATCH(avx512, Avx512, kAvx512MinPairs, avx512)
 static_assert(kAvx512BatchPairs == 16,
               "AVX-512 batch size must be 16 pairs (full ZMM width)");
 
-static_assert(kAvx512MinPairs >= kAvx512BatchPairs,
-    "Min-pairs threshold must be at least one full batch");
+static_assert(kAvx512MinPairs >= 8,
+    "Min-pairs threshold must cover the masked-tail minimum");
 
 static_assert(sizeof(core::QuantPair) == 4,
     "QuantPair must be 4 bytes for efficient SIMD packing");

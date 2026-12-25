@@ -85,12 +85,12 @@ analyze_bitrate(std::span<const FrameMeasurement> frames,
                 bool copy_frames) noexcept
 {
     if (frames.empty()) {
-        return std::unexpected(VbrCbrError::EmptyInput);  // Descriptive error
+        return std::unexpected(VbrCbrError::EmptyInput);
     }
 
     const std::uint8_t reference_idx = frames[0].original_bitrate_idx;
     if (reference_idx == 0 || reference_idx == 15) {
-        return std::unexpected(VbrCbrError::UnsupportedBitrate);  // Descriptive error
+        return std::unexpected(VbrCbrError::UnsupportedBitrate);
     }
 
     const MpegVersion actual_version = frames[0].version;
@@ -100,10 +100,10 @@ analyze_bitrate(std::span<const FrameMeasurement> frames,
     // cannot rely on the parser's InconsistentStream check.
     for (std::size_t i = 1; i < frames.size(); ++i) {
         if (frames[i].version != actual_version) {
-            return std::unexpected(VbrCbrError::InconsistentVersion);  // Descriptive error
+            return std::unexpected(VbrCbrError::InconsistentVersion);
         }
         if (frames[i].sample_rate_hz != frames[0].sample_rate_hz) {
-            return std::unexpected(VbrCbrError::InconsistentSampleRate);  // Descriptive error
+            return std::unexpected(VbrCbrError::InconsistentSampleRate);
         }
     }
 
@@ -116,13 +116,13 @@ analyze_bitrate(std::span<const FrameMeasurement> frames,
     // reserved samplerate index 0x03 and produce frames no
     // decoder accepts.
     if (frames[0].sample_rate_hz == 0u) {
-        return std::unexpected(VbrCbrError::InconsistentSampleRate);  // Descriptive error
+        return std::unexpected(VbrCbrError::InconsistentSampleRate);
     }
     {
         const auto sr_idx = mpeg_tables::samplerate_index(
             actual_version, frames[0].sample_rate_hz);
         if (sr_idx == 0xFFu) {
-            return std::unexpected(VbrCbrError::InconsistentSampleRate);  // Descriptive error
+            return std::unexpected(VbrCbrError::InconsistentSampleRate);
         }
     }
     std::uint64_t sum_kbps = 0;
@@ -135,12 +135,12 @@ analyze_bitrate(std::span<const FrameMeasurement> frames,
     for (const auto& fm : frames) {
         if (!mpeg_tables::is_valid_bitrate_index(
                 fm.original_bitrate_idx)) {
-            return std::unexpected(VbrCbrError::UnsupportedBitrate);  // Descriptive error
+            return std::unexpected(VbrCbrError::UnsupportedBitrate);
         }
 
         const std::uint32_t kbps = kbps_table[fm.original_bitrate_idx];
         if (kbps == 0) {
-            return std::unexpected(VbrCbrError::UnsupportedBitrate);  // Descriptive error
+            return std::unexpected(VbrCbrError::UnsupportedBitrate);
         }
 
         sum_kbps += kbps;
@@ -191,7 +191,7 @@ analyze_bitrate(std::span<const FrameMeasurement> frames,
         try {
             a.frames.assign(frames.begin(), frames.end());
         } catch (...) {
-            return std::unexpected(VbrCbrError::OutputBufferTooSmall);  // Descriptive error
+            return std::unexpected(VbrCbrError::OutputBufferTooSmall);
         }
     }
 

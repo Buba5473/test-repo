@@ -18,7 +18,7 @@
 //
 //  Runtime safety
 //  --------------
-//  The kernels are only called when `simd::detect_isa() == simd::Isa::Sse41`.
+//  The kernels are only called when `simd::detect_isa() >= simd::Isa::Sse41` (cascading dispatch).
 //  On CPUs with AVX2 or AVX-512, the AVX2 / AVX-512 kernels are preferred
 //  and this file is not consulted.
 //
@@ -410,32 +410,17 @@ compute_region_cost_sse41_batch(
         return core::kInvalidTable;
     }
     if (pairs.size() == 0) {
-        for (std::size_t t = 0; t < m; ++t) {
-            out_costs[t] = (tables[t] != nullptr
-                        && !tables[t]->encode.empty())
-                           ? 0 : kImpossibleCost;
-        }
-        for (std::size_t t = 0; t < m; ++t) {
-            if (out_costs[t] == 0) return static_cast<std::uint8_t>(t);
-        }
-        return core::kInvalidTable;
+        core::detail::init_batch_costs(tables.first(m), out_costs.first(m));
+        return core::detail::select_best_batch(out_costs.first(m));
     }
     if (pairs.size() > core::kMaxBigValues) {
         for (std::size_t t = 0; t < m; ++t) out_costs[t] = kImpossibleCost;
         return core::kInvalidTable;
     }
 
-    // ---- Initialize output array ------------------------------------------
-    //  0 for valid tables, kImpossibleCost for null pointers. During the
-    //  main loop, out_costs[t] == kImpossibleCost marks a table that has
-    //  become invalid (range check failure or bad entry) and should be
-    //  skipped for the remainder of the run.
-    //
-    for (std::size_t t = 0; t < m; ++t) {
-        out_costs[t] = (tables[t] != nullptr
-                        && !tables[t]->encode.empty())
-                           ? 0 : kImpossibleCost;
-    }
+    // Null / empty-encode tables are marked impossible by the shared
+    // initialiser; the main loop skips them via out_costs[t].
+    core::detail::init_batch_costs(tables.first(m), out_costs.first(m));
 
     // ---- Per-table vector accumulators -----------------------------------
     //  Each `acc[t]` holds 4 int32 lanes. We accumulate per-lane sums
@@ -535,17 +520,7 @@ compute_region_cost_sse41_batch(
     }
 
     // ---- Find the cheapest table -----------------------------------------
-    std::uint8_t best_idx  = core::kInvalidTable;
-    std::size_t  best_cost = kImpossibleCost;
-
-    for (std::size_t t = 0; t < m; ++t) {
-        if (out_costs[t] < best_cost) {
-            best_cost = out_costs[t];
-            best_idx  = static_cast<std::uint8_t>(t);
-        }
-    }
-
-    return best_idx;
+    return core::detail::select_best_batch(out_costs.first(m));
 }
 
 // ============================================================================
@@ -563,7 +538,7 @@ compute_region_cost_sse41_batch(
 //  delegates to the scalar bit-reader.
 //
 //  The function exists to provide a uniform API surface: callers use
-//  `dispatch_sse41::huffman_decode_big_values(...)` and the dispatch
+//  `dispatch::sse41::huffman_decode_big_values(...)` and the dispatch
 //  layer transparently picks the best implementation for the CPU.
 //
 

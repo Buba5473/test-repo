@@ -23,9 +23,16 @@ namespace mp3packer::cli::selftest {
 
 enum class Depth : mp3packer::u8 { Quick = 0, Full = 1 };
 
+/// ONE default seed value; Config::seed and the CLI default are
+/// pinned equal by a static_assert in self_test.cpp.
+inline constexpr mp3packer::u64 kDefaultSeed = 42;
+
 struct Config {
     Depth depth{Depth::Quick};
-    mp3packer::u64 seed{42};
+    /// Default corpus seed. Pinned against cli::args::kDefaultSelfTestSeed
+    /// by a static_assert in self_test.cpp (this header stays
+    /// dependency-light and does not include args.hpp).
+    mp3packer::u64 seed{kDefaultSeed};
     mp3packer::usize fuzz_iterations{0};
     /// Empty = synthetic corpus only. Non-empty = also run the battery over
     /// real .mp3 files found under this directory.

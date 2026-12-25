@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstdint>
+#include "cli/self_test_corpus.hpp"
 
 using namespace mp3packer::core;
 
@@ -37,25 +38,17 @@ BENCHMARK(BM_OptimizeGarbage);
 
 namespace {
 std::vector<std::uint8_t> make_valid_stream(std::size_t frames) {
-    FrameHeader h{};
-    h.version        = MpegVersion::Mpeg1;
-    h.layer          = MpegLayer::Layer3;
-    h.bitrate_idx    = 9;   // 128 kbps
-    h.samplerate_idx = 0;   // 44100 Hz
-    h.mode           = ChannelMode::Stereo;
-    const std::size_t sz = h.frame_bytes();
-    const std::uint32_t w = h.to_u32();
-    std::vector<std::uint8_t> out;
-    out.reserve(frames * sz);
-    for (std::size_t i = 0; i < frames; ++i) {
-        const std::size_t base = out.size();
-        out.resize(base + sz, 0);
-        out[base + 0] = static_cast<std::uint8_t>(w >> 24);
-        out[base + 1] = static_cast<std::uint8_t>(w >> 16);
-        out[base + 2] = static_cast<std::uint8_t>(w >>  8);
-        out[base + 3] = static_cast<std::uint8_t>(w);
-    }
-    return out;
+    // A header-only stream is NOT parseable: the benchmark would time the
+    // rejection path. Build real frames through the self-test corpus so
+    // parse -> recompress -> reservoir -> pack is what gets measured.
+    namespace st = mp3packer::cli::selftest;
+    st::FrameSpec base;
+    base.big_values = 48; base.table = 7; base.table_b = 7;
+    base.count1_quads = 8;
+    std::vector<st::FrameSpec> specs(frames, base);
+    for (std::size_t i = 0; i < frames; ++i)
+        specs[i].seed = 1000u + static_cast<std::uint32_t>(i) * 7919u;
+    return st::make_stream(specs);
 }
 }  // anonymous namespace
 
@@ -65,7 +58,11 @@ static void BM_OptimizeValidStream(benchmark::State& state) {
     for (auto _ : state) {
         Mp3Optimizer opt{};
         auto r = opt.optimize(ByteView{bytes});
-        benchmark::DoNotOptimize(r);
+        if (!r.has_value()) {
+            state.SkipWithError("optimize failed on the valid stream");
+            return;
+        }
+        benchmark::DoNotOptimize(r->output.data());
     }
     state.SetBytesProcessed(
         state.iterations() * static_cast<std::int64_t>(bytes.size()));

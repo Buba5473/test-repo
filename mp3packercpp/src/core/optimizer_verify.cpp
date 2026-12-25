@@ -1,4 +1,3 @@
-// MP3PACKER_VERIFY_PATCH_V1: детализированные точки structural-верификации
 // ============================================================================
 //  mp3packercpp — Optimizer verification routines
 //  ---------------------------------------------------------------------------
@@ -16,10 +15,10 @@
 #include "core/verify_report.hpp"
 #include <cstdio>
 
-// -
-// Диагностика big_values: дамп side-info input/output при mismatch.
-// Включается только в trace-сборке; в обычной — no-op.
-// -
+// ---------------------------------------------------------------------------
+//  Диагностика big_values: дамп side-info input/output при mismatch.
+//  Включается только в trace-сборке; в обычной — no-op.
+// ---------------------------------------------------------------------------
 #if defined(MP3PACKER_SELFTEST_TRACE) && MP3PACKER_SELFTEST_TRACE
 static void dump_bv_context(const mp3packer::core::DecodedFrame& a,
                             const mp3packer::core::DecodedFrame& b,
@@ -221,6 +220,7 @@ const ParsedStream& reparsed = *reparsed_rc;
 
         // scfsi must survive — it is not touched by any optimization stage.
         MP3PACKER_VERIFY_NE_CTX(a.side_info.scfsi[0], b.side_info.scfsi[0], i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(a.side_info.scfsi[1], b.side_info.scfsi[1], i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex);
+        MP3PACKER_VERIFY_COND_CTX(b.side_info.main_data_begin > max_main_data_begin(b.header.version), i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex);
 
         for (usize gr = 0; gr < a.header.granules(); ++gr) {
             for (usize ch = 0; ch < a.header.channels(); ++ch) {

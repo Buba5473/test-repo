@@ -639,22 +639,24 @@ struct DecodedFrame {
     std::optional<std::uint16_t> crc{};
 
     /// Trailing padding bits at the end of main data.
+    /// API extension: ancillary-bit diagnostic populated by the parser;
+    /// not compared by verify_round_trip (encoder padding may differ).
     std::uint8_t trailing_padding_bits{0};
 
     // ---- Доступ к данным через арену (совместимый интерфейс) ----
     [[nodiscard]] std::span<const QuantPair>
     big_values_view(std::size_t gr, std::size_t ch) const noexcept {
-        if (arena == nullptr) return {};
+        if (arena == nullptr || big_values[gr][ch].empty()) return {};
         return arena->big_values_view(big_values[gr][ch]);
     }
     [[nodiscard]] std::span<const Count1Quad>
     count1_view(std::size_t gr, std::size_t ch) const noexcept {
-        if (arena == nullptr) return {};
+        if (arena == nullptr || count1[gr][ch].empty()) return {};
         return arena->count1_view(count1[gr][ch]);
     }
     [[nodiscard]] std::span<const std::uint8_t>
     scalefac_bits_view(std::size_t gr, std::size_t ch) const noexcept {
-        if (arena == nullptr) return {};
+        if (arena == nullptr || scalefac_bits[gr][ch].empty()) return {};
         return arena->scalefac_bits_view(scalefac_bits[gr][ch]);
     }
 };
@@ -730,10 +732,13 @@ struct FramePackerConfig {
 // ============================================================================
 
 struct FramePackerStats {
-    /// API extension (external use only): packer counters are write-only in-tree (the optimizer keeps its
-    /// own aggregates); exposed for embedders that drive FramePacker directly.
+    /// IN-TREE: the self-test invariant "FramePacker one-shot vs streaming
+/// APIs" reads frames_packed / bytes_written. The optimizer keeps its
+/// own aggregates; embedders driving FramePacker directly use these.
     std::size_t frames_packed{0};
     std::size_t bytes_written{0};
+    // API extension: packer diagnostics for embedders; the optimizer
+    // keeps its own aggregates.
     std::size_t crc_recomputed{0};
     /// Frames where recompute_crc was OFF and the source CRC was
     /// missing — a fresh CRC was computed to keep the frame valid
@@ -856,12 +861,12 @@ private:
     //  Serialization helpers — defined in frame_packer.cpp
     // -------------------------------------------------------------------
     [[nodiscard]] std::expected<void, FrameError>
-    write_side_info(BitWriter&         w,
+    write_side_info(BitWriterBuffered& w,
                     const SideInfo&    si,
                     const FrameHeader& h) const noexcept;
 
     [[nodiscard]] std::expected<void, FrameError>
-    write_granule_channel(BitWriter&                    w,
+    write_granule_channel(BitWriterBuffered&                    w,
                           const GranuleChannelSideInfo& gc,
                           const FrameHeader&            h) const noexcept;
 
@@ -893,7 +898,7 @@ private:
 // ============================================================================
 
 /// Parse a frame header from a raw byte buffer at the given offset.
-[[nodiscard]] MP3PACKER_API_EXTENSION std::expected<FrameHeader, FrameError>
+[[nodiscard]] std::expected<FrameHeader, FrameError>
 parse_frame_header(std::span<const std::uint8_t> data,
                    std::size_t                   offset = 0) noexcept;
 

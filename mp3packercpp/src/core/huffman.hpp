@@ -83,6 +83,16 @@ inline constexpr std::uint8_t kInvalidTable = 0xFF;
 inline constexpr std::size_t kImpossibleCost =
     std::numeric_limits<std::size_t>::max();
 
+/// Maximum escape extension of a linbits table: (1 << linbits) - 1, or 0.
+/// Single source for bit_cost(), encode_pair(), encode_big_values_batched()
+/// and candidate_tables_for() — the four scalar sites previously open-coded
+/// this expression and could drift apart.
+[[nodiscard]] constexpr std::uint32_t
+huffman_ext_max(std::uint8_t linbits) noexcept
+{
+    return linbits > 0 ? ((1u << linbits) - 1u) : 0u;
+}
+
 // ============================================================================
 //  Error type
 // ============================================================================
@@ -133,6 +143,15 @@ struct QuantPair {
 
 struct Count1Quad {
     std::int8_t v{0}, w{0}, x{0}, y{0};
+    /// ISO 11172-3 Table B.7 magnitude index: bit3=v, bit2=w, bit1=x, bit0=y.
+    /// Single source for encode_count1() and recompress_count1()'s cost
+    /// model, which previously open-coded the same four-way select.
+    [[nodiscard]] constexpr std::uint32_t magnitude() const noexcept {
+        return ((v != 0) ? 8u : 0u)
+             | ((w != 0) ? 4u : 0u)
+             | ((x != 0) ? 2u : 0u)
+             | ((y != 0) ? 1u : 0u);
+    }
     [[nodiscard]] constexpr bool operator==(const Count1Quad&) const noexcept = default;
 };
 
@@ -180,9 +199,9 @@ case 32000: case 16000: return kSfbLong32;
 default:                return kSfbLong44;
 }
 }
-/// 44.1 kHz alias kept for external consumers. In-tree code must call
-/// sfb_long_table(sample_rate_hz).
-[[nodiscard]] MP3PACKER_API_EXTENSION constexpr const std::array<std::uint16_t, 23>&
+/// 44.1 kHz alias (pinned by the self-test sfb invariant). In-tree
+/// code must call sfb_long_table(sample_rate_hz).
+[[nodiscard]] constexpr const std::array<std::uint16_t, 23>&
 sfb_long_44k() noexcept { return kSfbLong44; }
 inline constexpr const auto& kSfbLong = kSfbLong44;
 
@@ -200,9 +219,9 @@ struct BigValuesRegions {
 //  Both classes are zero-overhead: no virtual dispatch, no allocation.
 //
 // 64-bit buffered reader: loads 8 bytes at once, shifts out bits.
-// API extension for embedders; equivalence with BitReader/BitWriter
-// is pinned by the self-test invariant "Buffered bit IO vs unbuffered".
-class MP3PACKER_API_EXTENSION BitReaderBuffered {
+// Used in-tree by parse_side_info(); equivalence with BitReader is
+// pinned by the self-test invariant "Buffered bit IO vs unbuffered".
+class BitReaderBuffered {
 public:
     constexpr BitReaderBuffered() noexcept = default;
     explicit BitReaderBuffered(std::span<const u8> data) noexcept
@@ -230,6 +249,9 @@ public:
         if (buffer_bits_ < n) refill();
         return static_cast<u32>(buffer_ >> (64 - n));
     }
+    /// Single-bit read (mirrors BitReader::read_bit).
+    [[nodiscard]] constexpr u32 read_bit() noexcept { return read(1); }
+
     // skip() terminates at EOF (no zero-take spin) and guards <<64.
     constexpr void skip(u32 n) noexcept {
         while (n > 0) {
@@ -250,7 +272,7 @@ public:
     }
     [[nodiscard]] constexpr bool ok() const noexcept { return error_ == HuffmanError::Ok; }
     [[nodiscard]] constexpr HuffmanError error() const noexcept { return error_; }
-    constexpr void clear_error() noexcept { error_ = HuffmanError::Ok; }
+    MP3PACKER_API_EXTENSION constexpr void clear_error() noexcept { error_ = HuffmanError::Ok; }
 private:
     constexpr void refill() noexcept {
         while (buffer_bits_ <= 56 && byte_pos_ < data_.size()) {
@@ -274,6 +296,7 @@ public:
     /// Read `n` bits (n <= 32) as an unsigned integer, MSB-first.
      [[nodiscard]] constexpr std::uint32_t read(std::uint32_t n) noexcept {
          assert(n <= 32);
+        if (n > 32) n = 32;   // release-safe clamp (mirrors buffered reader)
          std::uint32_t result = 0;
          while (n > 0) {
              if (bit_pos_ == 0) {
@@ -338,7 +361,8 @@ public:
         }
         if (got == 0) return 0;
         w <<= (8 - got) * 8;
-        return static_cast<std::uint32_t>(w >> (bit_pos_ + 32));
+        // Extract the next n bits starting at bit_pos_ (MSB-first).
+        return static_cast<std::uint32_t>((w << bit_pos_) >> (64u - n));
      }
 
      // -----------------------------------------------------------------------
@@ -409,7 +433,7 @@ public:
      /// Public API (external use only): reset the sticky error flag. Not used by the
      /// pipeline (peek() already restores state) — exposed so external
      /// callers can recover a reader after a deliberate truncated read.
-     constexpr void clear_error() noexcept { error_ = HuffmanError::Ok; }
+     MP3PACKER_API_EXTENSION constexpr void clear_error() noexcept { error_ = HuffmanError::Ok; }
 
 private:
     std::span<const std::uint8_t> data_{};
@@ -419,9 +443,11 @@ private:
     HuffmanError                  error_{HuffmanError::Ok};
 };
 
-// 64-bit buffered writer: accumulates bits, flushes 8 bytes at once.
-// ~2x faster than byte-by-byte for sequential writes.
-class MP3PACKER_API_EXTENSION BitWriterBuffered {
+// 64-bit buffered writer: accumulates bits, flushes whole bytes.
+// Used by FramePacker::write_side_info (many small field writes);
+// bit-parity with BitWriter is pinned by the self-test invariant
+// "Buffered bit IO vs unbuffered".
+class BitWriterBuffered {
 public:
     explicit BitWriterBuffered(std::span<u8> data) noexcept
         : data_(data), byte_pos_(0), buffer_(0), buffer_bits_(0) {}
@@ -497,6 +523,7 @@ public:
 
     constexpr void write(std::uint32_t value, std::uint32_t n) noexcept {
         assert(n <= 32);
+        if (n > 32) n = 32;   // release-safe clamp (mirrors buffered writer)
         if (n < 32) {
             value &= (1u << n) - 1u;
         }
@@ -601,6 +628,26 @@ struct HuffmanTable {
 };
 
 [[nodiscard]] const HuffmanTable& get_huffman_table(std::uint8_t index) noexcept;
+/// Compile-time per-pair cost LUT for tables 0..31, indexed by
+/// (min(|x|,max_x) << 4) | min(|y|,max_y). Value = code length +
+/// linbits escape width + sign bits (exactly bit_cost()); 0 means
+/// the pair is not representable. nullptr for count1 tables and
+/// for HuffmanTable objects not owned by get_huffman_table().
+[[nodiscard]] const std::array<std::uint8_t, 256>*
+huffman_cost_lut(const HuffmanTable& table) noexcept;
+
+/// Flat encode-grid index for a magnitude pair, clamped to (max_x, max_y).
+/// Single source for bit_cost(), encode_pair() and
+/// encode_big_values_batched() — the three scalar sites previously
+/// open-coded the same clamp + multiply + add and could drift apart.
+[[nodiscard]] constexpr std::size_t
+huffman_flat_index(const HuffmanTable& table,
+                   std::uint32_t ax, std::uint32_t ay) noexcept
+{
+    const std::uint32_t cx = ax < table.max_x ? ax : table.max_x;
+    const std::uint32_t cy = ay < table.max_y ? ay : table.max_y;
+    return static_cast<std::size_t>(cx) * (table.max_y + 1u) + cy;
+}
 
 // ============================================================================
 //  Decoding
@@ -784,8 +831,7 @@ recompress_big_values_regions(std::span<const QuantPair> pairs,
     const std::uint32_t ay = pair.abs_y();
 
     // Linbits extend the encodable range beyond max_x / max_y.
-     const std::uint32_t ext_max = (table.linbits > 0)
-         ? ((1u << table.linbits) - 1u) : 0u;
+     const std::uint32_t ext_max = huffman_ext_max(table.linbits);
 
      if (ax > static_cast<std::uint32_t>(table.max_x) + ext_max ||
          ay > static_cast<std::uint32_t>(table.max_y) + ext_max) {
@@ -797,10 +843,7 @@ recompress_big_values_regions(std::span<const QuantPair> pairs,
          return kImpossibleCost;
      }
 
-     const std::uint32_t cx = std::min(ax, static_cast<std::uint32_t>(table.max_x));
-     const std::uint32_t cy = std::min(ay, static_cast<std::uint32_t>(table.max_y));
-
-     const auto idx = static_cast<std::size_t>(cx) * (table.max_y + 1u) + cy;
+     const auto idx = huffman_flat_index(table, ax, ay);
      if (idx >= table.encode.size()) {
          return kImpossibleCost;
      }
@@ -834,10 +877,8 @@ encode_pair(BitWriter& writer, const HuffmanTable& table, QuantPair pair) noexce
     const std::uint32_t ax = pair.abs_x();
     const std::uint32_t ay = pair.abs_y();
 
-    const std::uint32_t ext_x = (table.linbits > 0)
-         ? ((1u << table.linbits) - 1u) : 0u;
-     const std::uint32_t ext_y = (table.linbits > 0)
-         ? ((1u << table.linbits) - 1u) : 0u;
+    const std::uint32_t ext_x = huffman_ext_max(table.linbits);
+const std::uint32_t ext_y = ext_x;
 
      if (ax > table.max_x + ext_x || ay > table.max_y + ext_y) {
          return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
@@ -848,10 +889,7 @@ encode_pair(BitWriter& writer, const HuffmanTable& table, QuantPair pair) noexce
          return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
      }
 
-     const std::uint32_t cx = std::min(ax, static_cast<std::uint32_t>(table.max_x));
-     const std::uint32_t cy = std::min(ay, static_cast<std::uint32_t>(table.max_y));
-
-     const auto idx = static_cast<std::size_t>(cx) * (table.max_y + 1u) + cy;
+     const auto idx = huffman_flat_index(table, ax, ay);
      if (idx >= table.encode.size()) {
          return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
      }
@@ -1062,30 +1100,67 @@ encode_big_values_scalar_from(BitWriter& writer,
     return writer.bit_position() - start;
 }
 
-[[nodiscard]] inline std::uint8_t
-compute_region_cost_batch_scalar(
-    std::span<const QuantPair> pairs,
-    std::span<const HuffmanTable*> tables,
-    std::span<std::size_t> out_costs) noexcept
+namespace detail {
+/// Mark null / empty-encode tables impossible, the rest zero.
+/// ONE initialisation for the scalar batch kernel and every ISA kernel.
+inline void
+init_batch_costs(std::span<const HuffmanTable*> tables,
+                 std::span<std::size_t>         out_costs) noexcept
 {
-    constexpr std::size_t kImpossible = kImpossibleCost;
-    std::uint8_t best = kInvalidTable;
-    std::size_t  best_cost = kImpossible;
     const std::size_t n = std::min(tables.size(), out_costs.size());
     for (std::size_t i = 0; i < n; ++i) {
-        if (tables[i] == nullptr || tables[i]->encode.empty()) {
-        out_costs[i] = kImpossible; continue;
-        }
-        const std::size_t c = compute_region_cost_scalar(pairs, *tables[i]);
-        out_costs[i] = c;
-        if (c < best_cost) {
-            best_cost = c;
+        out_costs[i] = (tables[i] != nullptr && !tables[i]->encode.empty())
+            ? 0 : kImpossibleCost;
+    }
+}
+
+/// First index whose cost is strictly below every earlier one.
+/// ONE tie-breaking rule (earliest table wins) for all batch kernels.
+[[nodiscard]] inline std::uint8_t
+select_best_batch(std::span<const std::size_t> costs) noexcept
+{
+    std::uint8_t best = kInvalidTable;
+    std::size_t best_cost = kImpossibleCost;
+    for (std::size_t i = 0; i < costs.size(); ++i) {
+        if (costs[i] < best_cost) {
+            best_cost = costs[i];
             best = static_cast<std::uint8_t>(i);
         }
     }
     return best;
 }
 
+/// Pack length|linbits into a u16 cost table for the register-resident
+/// permute fast path. ONE layout for the single and batch ISA kernels.
+inline void
+pack_cost_table(const HuffmanTable& t, std::uint16_t* dst,
+                std::size_t grid) noexcept
+{
+    for (std::size_t k = 0; k < grid; ++k) {
+        dst[k] = static_cast<std::uint16_t>(
+            t.encode[k].length |
+            (static_cast<std::uint16_t>(t.encode[k].linbits) << 8));
+    }
+}
+} // namespace detail
+
+[[nodiscard]] inline std::uint8_t
+compute_region_cost_batch_scalar(
+    std::span<const QuantPair> pairs,
+    std::span<const HuffmanTable*> tables,
+    std::span<std::size_t> out_costs) noexcept
+{
+    const std::size_t n = std::min(tables.size(), out_costs.size());
+    detail::init_batch_costs(tables.first(n), out_costs.first(n));
+    for (std::size_t i = 0; i < n; ++i) {
+        if (out_costs[i] == kImpossibleCost) continue;
+        out_costs[i] = compute_region_cost_scalar(pairs, *tables[i]);
+    }
+    return detail::select_best_batch(out_costs.first(n));
+}
+
+/// The returned span references a thread_local buffer; a subsequent
+/// call on the same thread invalidates it. Consume before the next call.
 [[nodiscard]] std::span<const std::uint8_t>
 candidate_tables_for(std::span<const QuantPair> pairs) noexcept;
 

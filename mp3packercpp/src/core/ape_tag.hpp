@@ -74,7 +74,7 @@ struct ApeFlags {
 /// Parsed APE tag descriptor.
 struct ApeTag {
     u32        version{0};         ///< 1000 or 2000
-    u32        size{0};            ///< total size of tag data (excluding footer/header)
+    u32        size{0};            ///< tag size per spec: items + footer, excluding the optional header
     u32        item_count{0};
     ApeFlags   flags{};
     usize      offset{0};          ///< byte offset within the source buffer
@@ -82,9 +82,11 @@ struct ApeTag {
     /// Total bytes occupied by the tag, including its footer (and header,
     /// if present). This is what the optimizer needs to copy verbatim.
     [[nodiscard]] constexpr usize total_size() const noexcept {
-        usize total = static_cast<usize>(size) + kApeFooterSize;
+        // APEv2 spec: `size` counts all items PLUS the 32-byte footer and
+        // EXCLUDES the optional header. Footprint = size (+ header).
+        usize total = static_cast<usize>(size);
         if (flags.contains_header) {
-            total += kApeFooterSize;
+            total += kApeHeaderSize;
         }
         return total;
     }
@@ -124,7 +126,7 @@ to_string(ApeError e) noexcept
 [[nodiscard]] inline std::expected<std::optional<ApeTag>, ApeError>
 read_ape_footer(ByteView data, usize offset) noexcept
 {
-    if (offset + kApeFooterSize > data.size()) {
+    if (offset > data.size() || data.size() - offset < kApeFooterSize) {
         return std::optional<ApeTag>{};
     }
     if (std::memcmp(data.data() + offset, kApeMagic.data(), kApeMagic.size()) != 0) {
@@ -157,11 +159,7 @@ read_ape_footer(ByteView data, usize offset) noexcept
     }
     // If the tag carries its own header, the header must lie inside
     // the buffer. The footer alone is not enough to prove consistency.
-    if (tag.flags.contains_header
-        && offset < static_cast<usize>(tag.size) + kApeHeaderSize)
-    {
-        return std::unexpected(ApeError::SizeMismatch);
-    }
+    // Header presence is validated by the total_size() bound below.
     // Reject tags whose declared size exceeds their own offset:
     // callers do `cursor -= total_size()` and would underflow
     // (size_t) on a malformed file.

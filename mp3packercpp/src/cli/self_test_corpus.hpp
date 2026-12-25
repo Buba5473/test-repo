@@ -61,6 +61,8 @@ struct Rng {
         s ^= s << 13; s ^= s >> 17; s ^= s << 5;
         return s;
     }
+    /// Deterministic, NOT uniform: modulo is biased toward small values
+    /// for non-power-of-two n. Reproducibility across STLs is the goal.
     u32 below(u32 n) noexcept { return n ? next() % n : 0u; }
 };
 
@@ -99,9 +101,10 @@ crc16_reference(u16 crc, const u8* p, usize n) noexcept
     for (usize i = 0; i < n; ++i) {
         crc ^= static_cast<u16>(static_cast<u16>(p[i]) << 8);
         for (int bit = 0; bit < 8; ++bit) {
+            const std::uint32_t shifted = static_cast<std::uint32_t>(crc) << 1;
             crc = (crc & 0x8000u)
-                ? static_cast<u16>((crc << 1) ^ 0x8005u)
-                : static_cast<u16>(crc << 1);
+                ? static_cast<u16>(shifted ^ 0x8005u)
+                : static_cast<u16>(shifted);
         }
     }
     return crc;
@@ -360,13 +363,24 @@ make_stream(const std::vector<FrameSpec>& specs)
 
 [[nodiscard]] inline std::vector<u8> apev2_trailer()
 {
-    // Footer only (no header flag): 32 bytes, size counts the item block.
-    std::vector<u8> v(32u + 20u, 0);  // footer is 32 bytes, items need 20 bytes
+    // One valid APEv2 item ("T"="X", 11 bytes) + a 32-byte footer.
+    // Per spec the footer `size` field counts items + footer (= 43).
+    std::vector<u8> v;
+    v.insert(v.end(), {0, 0, 0, 1});            // item value size = 1
+    v.insert(v.end(), {0, 0, 0, 0});            // item flags = 0
+    v.push_back(static_cast<u8>('T')); v.push_back(0);  // key "T\0"
+    v.push_back(static_cast<u8>('X'));          // value
+    const u32 tag_size = static_cast<u32>(v.size() + 32u);
+    const usize f = v.size();
+    v.resize(f + 32u, 0);
     const char* magic = "APETAGEX";
-    for (u32 i = 0; i < 8; ++i) v[32 + i] = static_cast<u8>(magic[i]);
-    v[32 + 8]  = 0; v[32 + 9]  = 0; v[32 + 10] = 0x07; v[32 + 11] = 0xD0; // 2000
-    v[32 + 12] = 0; v[32 + 13] = 0; v[32 + 14] = 0;    v[32 + 15] = 8;    // size
-    v[32 + 16] = 0; v[32 + 17] = 0; v[32 + 18] = 0;    v[32 + 19] = 0;    // items
+    for (u32 i = 0; i < 8; ++i) v[f + i] = static_cast<u8>(magic[i]);
+    v[f + 10] = 0x07; v[f + 11] = 0xD0;         // version 2000
+    v[f + 12] = static_cast<u8>(tag_size >> 24);
+    v[f + 13] = static_cast<u8>(tag_size >> 16);
+    v[f + 14] = static_cast<u8>(tag_size >> 8);
+    v[f + 15] = static_cast<u8>(tag_size);
+    v[f + 19] = 1;                              // item count = 1
     return v;
 }
 

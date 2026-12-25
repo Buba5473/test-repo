@@ -20,7 +20,7 @@
 //
 //  Runtime safety
 //  --------------
-//  The kernels are only called when `simd::detect_isa() == simd::Isa::Avx512`.
+//  The kernels are only called when `simd::detect_isa() >= simd::Isa::Avx512` (cascading dispatch).
 //  See `huffman_avx512.hpp` for the dispatch wrappers that enforce this.
 //
 //  Algorithm summary
@@ -154,6 +154,15 @@ compute_index(__m512i ax, __m512i ay, __m512i vmul,
         _mm512_min_epi32(ay, vmax_y));
 }
 
+/// Cost lookup from two register-resident u16 tables (grid <= 64).
+/// ONE implementation shared by the single-table and batch kernels.
+[[nodiscard]] inline __m512i
+permute_cost_lookup(__m512i lo, __m512i hi, __m512i idx) noexcept
+{
+    return _mm512_and_si512(_mm512_permutex2var_epi16(lo, idx, hi),
+                            _mm512_set1_epi32(0xFFFF));
+}
+
 /// Reduce all 16 lanes of a masked sum vector into a scalar.
 /// The caller must have zeroed all unused lanes before calling.
 [[nodiscard]] inline std::uint32_t
@@ -182,11 +191,25 @@ compute_region_cost_avx512(
     const core::HuffmanTable&        table) noexcept
 {
     const std::size_t n = pairs.size();
-    // Reject absent encode tables before the empty-input fast exit so the
-    // contract matches compute_region_cost_scalar() on every ISA.
     if (table.encode.empty()) return kImpossibleCost;
     if (n == 0) return 0;
     if (n > core::kMaxBigValues) return kImpossibleCost;
+
+    const std::size_t grid =
+        (static_cast<std::size_t>(table.max_x) + 1u) *
+        (static_cast<std::size_t>(table.max_y) + 1u);
+    // GDS/Downfall-mitigated gather is slow on Intel; Zen 4/5 gather is
+    // microcoded. For grid <= 64 the whole cost table (u16 length|linbits)
+    // fits in two ZMM registers: permutex2var_epi16 needs only AVX512BW.
+    const bool use_permute = grid <= 64;
+    __m512i cost_lo = _mm512_setzero_si512();
+    __m512i cost_hi = _mm512_setzero_si512();
+    if (use_permute) {
+        alignas(64) std::uint16_t c16[64] = {};
+        core::detail::pack_cost_table(table, c16, grid);
+        cost_lo = _mm512_loadu_si512(c16);
+        cost_hi = _mm512_loadu_si512(c16 + 32);
+    }
 
     const __m512i vmax_x = _mm512_set1_epi32(static_cast<int>(table.max_x));
     const __m512i vmax_y = _mm512_set1_epi32(static_cast<int>(table.max_y));
@@ -197,52 +220,62 @@ compute_region_cost_avx512(
     const __m512i vlim_y = _mm512_add_epi32(vmax_y, vext);
     const __m512i vzero  = _mm512_setzero_si512();
     const __m512i vone   = _mm512_set1_epi32(1);
-    const int* gather_base = reinterpret_cast<const int*>(table.encode.data());
+    const __m512i byte_mask = _mm512_set1_epi32(0xFF);
+    const int* gather_base =
+        reinterpret_cast<const int*>(table.encode.data());
 
-    std::size_t total_bits = 0;
+    auto lookup = [&](__m512i idx, __mmask16 active) -> __m512i {
+        if (use_permute) return permute_cost_lookup(cost_lo, cost_hi, idx);
+        const __m512i len_off =
+            _mm512_add_epi32(_mm512_slli_epi32(idx, 1), vone);
+        return _mm512_mask_i32gather_epi32(vzero, active, len_off, gather_base, 4);
+    };
+
     __m512i acc = _mm512_setzero_si512();
     std::size_t i = 0;
-    // Full-width main loop: 16 pairs (32 int16 = 512 bits) per iteration.
-    for (; i + 16 <= n; i += 16) {
-        const __m512i raw16 = _mm512_loadu_si512(
-            reinterpret_cast<const __m512i*>(pairs.data() + i));
-        // AoS->SoA via shifts (no permutexvar/insert).
+    auto block = [&](__m512i raw16, __mmask16 active) -> bool {
         const __m512i vx = _mm512_srai_epi32(_mm512_slli_epi32(raw16, 16), 16);
         const __m512i vy = _mm512_srai_epi32(raw16, 16);
         const __m512i ax = _mm512_abs_epi32(vx);
         const __m512i ay = _mm512_abs_epi32(vy);
         const __mmask16 x_ok = _mm512_mask_cmp_epu32_mask(
-            kFull16, ax, vlim_x, _MM_CMPINT_LE);
+            active, ax, vlim_x, _MM_CMPINT_LE);
         const __mmask16 y_ok = _mm512_mask_cmp_epu32_mask(
-            kFull16, ay, vlim_y, _MM_CMPINT_LE);
-        if (x_ok != kFull16 || y_ok != kFull16) return kImpossibleCost;
+            active, ay, vlim_y, _MM_CMPINT_LE);
+        if (x_ok != active || y_ok != active) return false;
         const __m512i idx = compute_index(ax, ay, vmul, vmax_x, vmax_y);
-        const __m512i len_off = _mm512_add_epi32(
-            _mm512_slli_epi32(idx, 1), vone);
-        const __m512i vlen = _mm512_mask_i32gather_epi32(
-            vzero, kFull16, len_off, gather_base, 4);
-        auto [vlength, vlinbits] = split_len_linbits(vlen);
-        const __mmask16 bad = _mm512_mask_cmpeq_epi32_mask(
-            kFull16, vlength, vzero);
-        if (bad != 0) return kImpossibleCost;
+        const __m512i packed = lookup(idx, active);
+        const __m512i vlength  = _mm512_and_si512(packed, byte_mask);
+        const __m512i vlinbits = _mm512_and_si512(
+            _mm512_srli_epi32(packed, 8), byte_mask);
+        if (_mm512_mask_cmpeq_epi32_mask(active, vlength, vzero) != 0)
+            return false;
         const __mmask16 x_nz = _mm512_mask_cmp_epi32_mask(
-            kFull16, ax, vzero, _MM_CMPINT_NE);
+            active, ax, vzero, _MM_CMPINT_NE);
         const __mmask16 y_nz = _mm512_mask_cmp_epi32_mask(
-            kFull16, ay, vzero, _MM_CMPINT_NE);
+            active, ay, vzero, _MM_CMPINT_NE);
         const __m512i sum = _mm512_add_epi32(
             _mm512_add_epi32(vlength, vlinbits),
             _mm512_add_epi32(_mm512_maskz_mov_epi32(x_nz, vone),
                              _mm512_maskz_mov_epi32(y_nz, vone)));
-        acc = _mm512_add_epi32(acc, sum);
+        acc = _mm512_add_epi32(acc, _mm512_maskz_mov_epi32(active, sum));
+        return true;
+    };
+
+    for (; i + 16 <= n; i += 16) {
+        const __m512i raw16 = _mm512_loadu_si512(
+            reinterpret_cast<const __m512i*>(pairs.data() + i));
+        if (!block(raw16, kFull16)) return kImpossibleCost;
     }
-    total_bits += reduce_sum(acc);
-    for (; i < n; ++i) {
-        const std::size_t c = core::bit_cost(table, pairs[i]);
-        if (c == kImpossibleCost) return kImpossibleCost;
-        total_bits += c;
+    if (i < n) {
+        const __mmask16 tail = static_cast<__mmask16>((1u << (n - i)) - 1u);
+        const __m512i raw16 = _mm512_maskz_loadu_epi32(
+            tail, reinterpret_cast<const int*>(pairs.data() + i));
+        if (!block(raw16, tail)) return kImpossibleCost;
     }
-    return total_bits;
+    return static_cast<std::size_t>(reduce_sum(acc));
 }
+
 
 // ============================================================================
 //  Kernel 2: compute_region_cost_avx512_batch
@@ -268,27 +301,20 @@ compute_region_cost_avx512_batch(
         {tables.size(), out_costs.size(), kAvx512BatchTables});
     if (m == 0) return core::kInvalidTable;
     if (n == 0) {
-        for (std::size_t t = 0; t < m; ++t) {
-            out_costs[t] = (tables[t] != nullptr && !tables[t]->encode.empty())
-                ? 0 : kImpossibleCost;
-        }
-        // Return the FIRST valid table, matching the scalar batch path
-        // (tables[0] may be an absent encode table such as 4 / 14).
-        for (std::size_t t = 0; t < m; ++t) {
-            if (out_costs[t] == 0) return static_cast<std::uint8_t>(t);
-        }
-        return core::kInvalidTable;
+        core::detail::init_batch_costs(tables.first(m), out_costs.first(m));
+        return core::detail::select_best_batch(out_costs.first(m));
     }
     if (n > core::kMaxBigValues) {
         for (std::size_t t = 0; t < m; ++t) out_costs[t] = kImpossibleCost;
         return core::kInvalidTable;
     }
-    for (std::size_t t = 0; t < m; ++t) {
-        out_costs[t] = (tables[t] != nullptr && !tables[t]->encode.empty())
-            ? 0 : kImpossibleCost;
-    }
+    core::detail::init_batch_costs(tables.first(m), out_costs.first(m));
     __m512i vmax_x[8]{}, vmax_y[8]{}, vmul[8]{}, vlim_x[8]{}, vlim_y[8]{};
     const int* gbase[8] = {nullptr};
+    // vpgatherdd is microcoded on GDS-mitigated Intel and on Zen 4/5.
+    // The batch kernel IS the recompressor hot loop (brute_force).
+    alignas(64) std::uint16_t cost_tbl[8][64] = {};
+    bool use_permute[8] = {};
     for (std::size_t t = 0; t < m; ++t) {
         const auto* tbl = tables[t];
         if (tbl == nullptr || tbl->encode.empty()) continue;
@@ -300,85 +326,94 @@ compute_region_cost_avx512_batch(
         vlim_x[t] = _mm512_add_epi32(vmax_x[t], e);
         vlim_y[t] = _mm512_add_epi32(vmax_y[t], e);
         gbase[t]  = reinterpret_cast<const int*>(tbl->encode.data());
+            const std::size_t grid =
+                (static_cast<std::size_t>(tbl->max_x) + 1u)
+                * (static_cast<std::size_t>(tbl->max_y) + 1u);
+            if (grid <= 64) {
+                use_permute[t] = true;
+                core::detail::pack_cost_table(*tbl, cost_tbl[t], grid);
+            }
     }
     __m512i acc[8]{};
     for (std::size_t t = 0; t < 8; ++t) acc[t] = _mm512_setzero_si512();
     const __m512i vzero = _mm512_setzero_si512();
     const __m512i vone  = _mm512_set1_epi32(1);
     std::size_t i = 0;
-    for (; i + 16 <= n; i += 16) {
-        // Parity with the AVX2 / SSE4.1 batch kernels: once every table in
-        // this batch is impossible, the rest of the region is wasted work.
-        bool any_active = false;
-        for (std::size_t t = 0; t < m; ++t) {
-            if (out_costs[t] != kImpossibleCost) { any_active = true; break; }
-        }
-        if (!any_active) break;
-        const __m512i raw16 = _mm512_loadu_si512(
-            reinterpret_cast<const __m512i*>(pairs.data() + i));
+    // O(1) liveness: bit t clears when table t becomes impossible.
+    std::uint8_t alive = 0;
+    for (std::size_t t = 0; t < m; ++t) {
+        if (out_costs[t] != kImpossibleCost)
+            alive |= static_cast<std::uint8_t>(1u << t);
+    }
+    auto eval = [&](__m512i raw16, __mmask16 active) {
         // AoS->SoA via shifts (no permutexvar/insert).
         const __m512i vx = _mm512_srai_epi32(_mm512_slli_epi32(raw16, 16), 16);
         const __m512i vy = _mm512_srai_epi32(raw16, 16);
         const __m512i ax = _mm512_abs_epi32(vx);
         const __m512i ay = _mm512_abs_epi32(vy);
         const __mmask16 x_nz = _mm512_mask_cmp_epi32_mask(
-            kFull16, ax, vzero, _MM_CMPINT_NE);
+            active, ax, vzero, _MM_CMPINT_NE);
         const __mmask16 y_nz = _mm512_mask_cmp_epi32_mask(
-            kFull16, ay, vzero, _MM_CMPINT_NE);
+            active, ay, vzero, _MM_CMPINT_NE);
         const __m512i signs = _mm512_add_epi32(
             _mm512_maskz_mov_epi32(x_nz, vone),
             _mm512_maskz_mov_epi32(y_nz, vone));
         for (std::size_t t = 0; t < m; ++t) {
-            if (tables[t] == nullptr) continue;
-            if (out_costs[t] == kImpossibleCost) continue;
-            const __mmask16 x_ok = _mm512_mask_cmp_epu32_mask(
-                kFull16, ax, vlim_x[t], _MM_CMPINT_LE);
+// nullptr / empty-encode tables were marked impossible at init.
+if (out_costs[t] == kImpossibleCost) continue;
+const __mmask16 x_ok = _mm512_mask_cmp_epu32_mask(
+                active, ax, vlim_x[t], _MM_CMPINT_LE);
             const __mmask16 y_ok = _mm512_mask_cmp_epu32_mask(
-                kFull16, ay, vlim_y[t], _MM_CMPINT_LE);
-            if (x_ok != kFull16 || y_ok != kFull16) {
-                out_costs[t] = kImpossibleCost;
-                continue;
-            }
+                active, ay, vlim_y[t], _MM_CMPINT_LE);
+            if (x_ok != active || y_ok != active) {
+out_costs[t] = kImpossibleCost;
+            alive &= static_cast<std::uint8_t>(~(1u << t));
+continue;
+}
             const __m512i idx = compute_index(ax, ay, vmul[t],
                                               vmax_x[t], vmax_y[t]);
-            const __m512i len_off = _mm512_add_epi32(
-                _mm512_slli_epi32(idx, 1), vone);
-            const __m512i vlen = _mm512_mask_i32gather_epi32(
-                vzero, kFull16, len_off, gbase[t], 4);
+            __m512i vlen;
+            if (use_permute[t]) {
+                const __m512i clo = _mm512_load_si512(cost_tbl[t]);
+                const __m512i chi = _mm512_load_si512(cost_tbl[t] + 32);
+                vlen = permute_cost_lookup(clo, chi, idx);
+            } else {
+                const __m512i len_off = _mm512_add_epi32(
+                    _mm512_slli_epi32(idx, 1), vone);
+                vlen = _mm512_mask_i32gather_epi32(
+                    vzero, active, len_off, gbase[t], 4);
+            }
             auto [vlength, vlinbits] = split_len_linbits(vlen);
             const __mmask16 bad = _mm512_mask_cmpeq_epi32_mask(
-                kFull16, vlength, vzero);
+                active, vlength, vzero);
             if (bad != 0) {
-                out_costs[t] = kImpossibleCost;
-                continue;
-            }
+out_costs[t] = kImpossibleCost;
+            alive &= static_cast<std::uint8_t>(~(1u << t));
+continue;
+}
             acc[t] = _mm512_add_epi32(acc[t],
                 _mm512_add_epi32(_mm512_add_epi32(vlength, vlinbits), signs));
         }
+    };
+    for (; i + 16 <= n && alive != 0; i += 16) {
+        eval(_mm512_loadu_si512(
+            reinterpret_cast<const __m512i*>(pairs.data() + i)),
+            kFull16);
     }
-    for (; i < n; ++i) {
-        for (std::size_t t = 0; t < m; ++t) {
-            if (tables[t] == nullptr) continue;
-            if (out_costs[t] == kImpossibleCost) continue;
-            const std::size_t c = core::bit_cost(*tables[t], pairs[i]);
-            if (c == kImpossibleCost) out_costs[t] = kImpossibleCost;
-            else out_costs[t] += c;
-        }
+    // Masked tail: a partial 16-lane block instead of a scalar
+    // per-pair loop. Keeps 8..15-pair regions on the vector path.
+    if (i < n && alive != 0) {
+        const __mmask16 tail =
+            static_cast<__mmask16>((1u << (n - i)) - 1u);
+        eval(_mm512_maskz_loadu_epi32(tail,
+            reinterpret_cast<const int*>(pairs.data() + i)), tail);
+        i = n;
     }
     for (std::size_t t = 0; t < m; ++t) {
-        if (tables[t] == nullptr) continue;
-        if (out_costs[t] == kImpossibleCost) continue;
-        out_costs[t] += static_cast<std::size_t>(reduce_sum(acc[t]));
-    }
-    std::uint8_t best_idx = core::kInvalidTable;
-    std::size_t  best_cost = kImpossibleCost;
-    for (std::size_t t = 0; t < m; ++t) {
-        if (out_costs[t] < best_cost) {
-            best_cost = out_costs[t];
-            best_idx  = static_cast<std::uint8_t>(t);
-        }
-    }
-    return best_idx;
+if (out_costs[t] == kImpossibleCost) continue;
+out_costs[t] += static_cast<std::size_t>(reduce_sum(acc[t]));
+}
+    return core::detail::select_best_batch(out_costs.first(m));
 }
 
 // ============================================================================

@@ -20,7 +20,7 @@
 //
 //  Runtime safety
 //  --------------
-//  The kernels are only called when `simd::detect_isa() == simd::Isa::Avx2`
+//  The kernels are only called when `simd::detect_isa() >= simd::Isa::Avx2` (cascading dispatch)
 //  (see `huffman_avx2.hpp` for the dispatch wrappers that enforce this).
 //  On CPUs with AVX-512, the AVX-512 kernels in `huffman_avx512.cpp` are
 //  preferred and this file is not consulted.
@@ -134,6 +134,22 @@ hsum_epi32(__m256i v) noexcept
 }
 
 
+// Cost lookup from two register-resident u16 tables (grid <= 32).
+// ONE implementation shared by the single-table and batch kernels.
+[[nodiscard]] inline __m256i
+permute_cost_lookup(__m256i lo, __m256i hi, __m256i idx,
+                    __m256i vone) noexcept
+{
+    const __m256i half = _mm256_srli_epi32(idx, 1);
+    const __m256i sel_lo = _mm256_permutevar8x32_epi32(lo, half);
+    const __m256i sel_hi = _mm256_permutevar8x32_epi32(hi, half);
+    const __m256i pick_hi = _mm256_cmpgt_epi32(idx, _mm256_set1_epi32(15));
+    const __m256i sel = _mm256_blendv_epi8(sel_lo, sel_hi, pick_hi);
+    const __m256i shift = _mm256_slli_epi32(_mm256_and_si256(idx, vone), 4);
+    return _mm256_and_si256(_mm256_srlv_epi32(sel, shift),
+                            _mm256_set1_epi32(0xFFFF));
+}
+
 // ---------------------------------------------------------------------------
 //  Range check (signed)
 // ---------------------------------------------------------------------------
@@ -239,7 +255,20 @@ compute_region_cost_avx2(
     // HuffmanEncodeEntry array as an int array (each 8-byte entry = 2 ints).
     const int* gather_base =
         reinterpret_cast<const int*>(table.encode.data());
-
+    // Register-resident cost table for small grids (tables 0,1,2,3,5,6):
+    // 32 x u16 = 2 YMM; permutevar8x32 + srlv replaces GDS-slowed gather.
+    const std::size_t grid =
+        (static_cast<std::size_t>(table.max_x) + 1u) *
+        (static_cast<std::size_t>(table.max_y) + 1u);
+    const bool use_permute = grid <= 32;
+    __m256i cost_lo = _mm256_setzero_si256();
+    __m256i cost_hi = _mm256_setzero_si256();
+    if (use_permute) {
+        alignas(32) std::uint16_t c16[32] = {};
+        core::detail::pack_cost_table(table, c16, grid);
+        cost_lo = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(c16));
+        cost_hi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(c16 + 16));
+    }
     std::size_t total_bits = 0;
     __m256i acc = _mm256_setzero_si256();
     std::size_t i = 0;
@@ -271,16 +300,16 @@ compute_region_cost_avx2(
         // ---- 9. Gather length+linbits field ------------------------------
         //   Each encode entry occupies 2 ints: [code][length|linbits|pad].
         //   We want the second int → offset = idx * 2 + 1.
-        const __m256i len_off = _mm256_add_epi32(
-            _mm256_slli_epi32(idx, 1), vone);
-
-        const __m256i vlen = _mm256_i32gather_epi32(
-            gather_base, len_off, 4);
-
-        // ---- 10. Extract length and linbits ------------------------------
-        const __m256i vlength  = _mm256_and_si256(vlen, byte_mask);
+        __m256i vpacked;
+        if (use_permute) {
+            vpacked = permute_cost_lookup(cost_lo, cost_hi, idx, vone);
+        } else {
+            const __m256i len_off = _mm256_add_epi32(_mm256_slli_epi32(idx, 1), vone);
+            vpacked = _mm256_i32gather_epi32(gather_base, len_off, 4);
+        }
+        const __m256i vlength  = _mm256_and_si256(vpacked, byte_mask);
         const __m256i vlinbits = _mm256_and_si256(
-            _mm256_srli_epi32(vlen, 8), byte_mask);
+            _mm256_srli_epi32(vpacked, 8), byte_mask);
 
         // ---- 11. Invalid entry check -------------------------------------
         if (has_invalid_entry(vlength)) {
@@ -328,153 +357,125 @@ compute_region_cost_avx2(
 MP3PACKER_TARGET_AVX2
 std::uint8_t
 compute_region_cost_avx2_batch(
-    std::span<const core::QuantPair>     pairs,
-    std::span<const core::HuffmanTable*> tables,
-    std::span<std::size_t>               out_costs) noexcept
+std::span<const core::QuantPair>     pairs,
+std::span<const core::HuffmanTable*> tables,
+std::span<std::size_t>               out_costs) noexcept
 {
-    const std::size_t m = std::min<std::size_t>(
-        {tables.size(), out_costs.size(), kAvx2BatchTables});
-
-    // ---- Fast exits -------------------------------------------------------
-    if (m == 0) {
-        return core::kInvalidTable;
-    }
-    if (pairs.size() == 0) {
-    for (std::size_t t = 0; t < m; ++t) {
-        out_costs[t] = (tables[t] != nullptr && !tables[t]->encode.empty())
-            ? 0 : kImpossibleCost;
-    }
-        for (std::size_t t = 0; t < m; ++t) {
-            if (out_costs[t] == 0) return static_cast<std::uint8_t>(t);
-        }
-        return core::kInvalidTable;
-    }
-    if (pairs.size() > core::kMaxBigValues) {
-        for (std::size_t t = 0; t < m; ++t) out_costs[t] = kImpossibleCost;
-        return core::kInvalidTable;
-    }
-
-    // ---- Shared pair-processing pass: load/deinterleave/abs/sign -------
-    //  Each pair is deinterleaved once; per table only the range-check,
-    //  index-mul and gather are performed — this is the main win of
-    //  the batch kernel over calling the single-table kernel N times.
-    //
-    const __m256i vone  = _mm256_set1_epi32(1);
-    const __m256i byte_mask = _mm256_set1_epi32(0xFF);
-
-    // Initialize out_costs so null / empty-encode tables are
-    // rejected uniformly, matching AVX-512 and SSE4.1 kernels.
-    for (std::size_t t = 0; t < m; ++t) {
-        out_costs[t] = (tables[t] != nullptr
-                        && !tables[t]->encode.empty())
-                           ? 0 : kImpossibleCost;
-    }
-
-    __m256i acc[kAvx2BatchTables];
-    for (std::size_t t = 0; t < kAvx2BatchTables; ++t) {
-        acc[t] = _mm256_setzero_si256();
-    }
-    // Per-table constants hoisted out of the pair loop: they are
-    // loop-invariant, and recomputing six broadcasts per table per
-    // 8-pair block wasted issue slots and register pressure.
-    __m256i tmax_x[kAvx2BatchTables]{}, tmax_y[kAvx2BatchTables]{};
-    __m256i tmul[kAvx2BatchTables]{}, tlim_x[kAvx2BatchTables]{},
-            tlim_y[kAvx2BatchTables]{};
-    const int* tbase[kAvx2BatchTables] = {nullptr};
-    for (std::size_t t = 0; t < m; ++t) {
-        const auto* tbl = tables[t];
-        if (tbl == nullptr || tbl->encode.empty()) continue;
-        tmax_x[t] = _mm256_set1_epi32(static_cast<int>(tbl->max_x));
-        tmax_y[t] = _mm256_set1_epi32(static_cast<int>(tbl->max_y));
-        tmul[t]   = _mm256_set1_epi32(static_cast<int>(tbl->max_y) + 1);
-        const __m256i e = _mm256_set1_epi32(
-            tbl->linbits > 0 ? ((1 << tbl->linbits) - 1) : 0);
-        tlim_x[t] = _mm256_add_epi32(tmax_x[t], e);
-        tlim_y[t] = _mm256_add_epi32(tmax_y[t], e);
-        tbase[t]  = reinterpret_cast<const int*>(tbl->encode.data());
-    }
-
-
-    std::size_t i = 0;
-    const std::size_t n = pairs.size();
-
-    for (; i + 8 <= n; i += 8) {
-        {   // stop as soon as every table is impossible.
-                bool any_active = false;
-                for (std::size_t t = 0; t < m; ++t)
-                    if (out_costs[t] != kImpossibleCost) { any_active = true; break; }
-                if (!any_active) break;
-            }
-        // ---- Общий load + deinterleave + abs --------------------------
-        const __m256i raw16 = _mm256_loadu_si256(
-            reinterpret_cast<const __m256i*>(pairs.data() + i));
-        const __m256i vx =
-            _mm256_srai_epi32(_mm256_slli_epi32(raw16, 16), 16);
-        const __m256i vy = _mm256_srai_epi32(raw16, 16);
-        const __m256i ax = _mm256_abs_epi32(vx);
-        const __m256i ay = _mm256_abs_epi32(vy);
-        const __m256i signs = _mm256_add_epi32(sign_bits(ax), sign_bits(ay));
-
-        // ---- Per-table evaluation ------------------------------------
-        for (std::size_t t = 0; t < m; ++t) {
-            if (tables[t] == nullptr || tables[t]->encode.empty()) continue;
-            if (out_costs[t] == kImpossibleCost) continue;
-
-            if (!range_ok(ax, ay, tlim_x[t], tlim_y[t])) {
-                out_costs[t] = kImpossibleCost;
-                continue;
-            }
-            const __m256i idx = _mm256_add_epi32(
-                _mm256_mullo_epi32(_mm256_min_epi32(ax, tmax_x[t]), tmul[t]),
-                _mm256_min_epi32(ay, tmax_y[t]));
-            const __m256i len_off = _mm256_add_epi32(
-                _mm256_slli_epi32(idx, 1), vone);
-            const __m256i vlen = _mm256_i32gather_epi32(
-                tbase[t], len_off, 4);
-
-            const __m256i vlength  = _mm256_and_si256(vlen, byte_mask);
-            const __m256i vlinbits = _mm256_and_si256(
-                _mm256_srli_epi32(vlen, 8), byte_mask);
-
-            if (has_invalid_entry(vlength)) {
-                out_costs[t] = kImpossibleCost;
-                continue;
-            }
-
-            const __m256i sum = _mm256_add_epi32(
-                _mm256_add_epi32(vlength, vlinbits), signs);
-            acc[t] = _mm256_add_epi32(acc[t], sum);
-        }
-    }
-
-    // ---- Scalar tail --------------------------------------------------
-    for (; i < n; ++i) {
-        for (std::size_t t = 0; t < m; ++t) {
-            if (tables[t] == nullptr || tables[t]->encode.empty()) continue;
-            if (out_costs[t] == kImpossibleCost) continue;
-            const std::size_t c = core::bit_cost(*tables[t], pairs[i]);
-            if (c == kImpossibleCost) out_costs[t] = kImpossibleCost;
-            else out_costs[t] += c;
-        }
-    }
-
-    // ---- Свёртка аккумуляторов ---------------------------------------
-    for (std::size_t t = 0; t < m; ++t) {
-        if (tables[t] == nullptr || tables[t]->encode.empty()) continue;
-        if (out_costs[t] == kImpossibleCost) continue;
-        out_costs[t] += hsum_epi32(acc[t]);
-    }
-
-    // ---- Find the cheapest table -------------------------------------
-    std::uint8_t best_idx = core::kInvalidTable;
-    std::size_t  best_cost = kImpossibleCost;
-    for (std::size_t t = 0; t < m; ++t) {
-        if (out_costs[t] < best_cost) {
-            best_cost = out_costs[t];
-            best_idx  = static_cast<std::uint8_t>(t);
-        }
-    }
-    return best_idx;
+const std::size_t m = std::min<std::size_t>(
+{tables.size(), out_costs.size(), kAvx2BatchTables});
+if (m == 0) {
+return core::kInvalidTable;
+}
+if (pairs.size() == 0) {
+core::detail::init_batch_costs(tables.first(m), out_costs.first(m));
+return core::detail::select_best_batch(out_costs.first(m));
+}
+if (pairs.size() > core::kMaxBigValues) {
+for (std::size_t t = 0; t < m; ++t) out_costs[t] = kImpossibleCost;
+return core::kInvalidTable;
+}
+core::detail::init_batch_costs(tables.first(m), out_costs.first(m));
+const std::size_t n = pairs.size();
+const __m256i vone      = _mm256_set1_epi32(1);
+const __m256i byte_mask = _mm256_set1_epi32(0xFF);
+// Tables are evaluated in groups of two (the SSE4.1 pattern):
+// 2 cost tables (4 YMM) + 2 accumulators + 2x5 constants + the
+// shared pair registers fit the 16-register AVX2 file, so the
+// cost tables are loaded ONCE per group instead of every block.
+constexpr std::size_t kGroup = 2;
+for (std::size_t g = 0; g < m; g += kGroup) {
+const std::size_t gn = std::min(kGroup, m - g);
+__m256i tmax_x[kGroup]{}, tmax_y[kGroup]{}, tmul[kGroup]{};
+__m256i tlim_x[kGroup]{}, tlim_y[kGroup]{};
+__m256i clo[kGroup]{}, chi[kGroup]{};
+bool use_permute[kGroup]{};
+bool active[kGroup]{};
+const int* tbase[kGroup] = {nullptr};
+__m256i acc[kGroup]{};
+for (std::size_t t = 0; t < gn; ++t) {
+const auto* tbl = tables[g + t];
+active[t] = (out_costs[g + t] != kImpossibleCost);
+acc[t] = _mm256_setzero_si256();
+if (!active[t]) continue;
+tmax_x[t] = _mm256_set1_epi32(static_cast<int>(tbl->max_x));
+tmax_y[t] = _mm256_set1_epi32(static_cast<int>(tbl->max_y));
+tmul[t]   = _mm256_set1_epi32(static_cast<int>(tbl->max_y) + 1);
+const __m256i e = _mm256_set1_epi32(
+tbl->linbits > 0 ? ((1 << tbl->linbits) - 1) : 0);
+tlim_x[t] = _mm256_add_epi32(tmax_x[t], e);
+tlim_y[t] = _mm256_add_epi32(tmax_y[t], e);
+tbase[t]  = reinterpret_cast<const int*>(tbl->encode.data());
+const std::size_t grid =
+(static_cast<std::size_t>(tbl->max_x) + 1u)
+* (static_cast<std::size_t>(tbl->max_y) + 1u);
+if (grid <= 32) {
+use_permute[t] = true;
+alignas(32) std::uint16_t c16[32] = {};
+core::detail::pack_cost_table(*tbl, c16, grid);
+clo[t] = _mm256_load_si256(reinterpret_cast<const __m256i*>(c16));
+chi[t] = _mm256_load_si256(reinterpret_cast<const __m256i*>(c16 + 16));
+}
+}
+std::size_t i = 0;
+for (; i + 8 <= n; i += 8) {
+bool any = false;
+for (std::size_t t = 0; t < gn; ++t) any |= active[t];
+if (!any) break;
+const __m256i raw16 = _mm256_loadu_si256(
+reinterpret_cast<const __m256i*>(pairs.data() + i));
+const __m256i vx = _mm256_srai_epi32(_mm256_slli_epi32(raw16, 16), 16);
+const __m256i vy = _mm256_srai_epi32(raw16, 16);
+const __m256i ax = _mm256_abs_epi32(vx);
+const __m256i ay = _mm256_abs_epi32(vy);
+const __m256i signs = _mm256_add_epi32(sign_bits(ax), sign_bits(ay));
+for (std::size_t t = 0; t < gn; ++t) {
+if (!active[t]) continue;
+if (!range_ok(ax, ay, tlim_x[t], tlim_y[t])) {
+out_costs[g + t] = kImpossibleCost;
+active[t] = false;
+continue;
+}
+const __m256i idx = _mm256_add_epi32(
+_mm256_mullo_epi32(_mm256_min_epi32(ax, tmax_x[t]), tmul[t]),
+_mm256_min_epi32(ay, tmax_y[t]));
+__m256i vlen;
+if (use_permute[t]) {
+vlen = permute_cost_lookup(clo[t], chi[t], idx, vone);
+} else {
+const __m256i len_off = _mm256_add_epi32(
+_mm256_slli_epi32(idx, 1), vone);
+vlen = _mm256_i32gather_epi32(tbase[t], len_off, 4);
+}
+const __m256i vlength  = _mm256_and_si256(vlen, byte_mask);
+const __m256i vlinbits = _mm256_and_si256(
+_mm256_srli_epi32(vlen, 8), byte_mask);
+if (has_invalid_entry(vlength)) {
+out_costs[g + t] = kImpossibleCost;
+active[t] = false;
+continue;
+}
+acc[t] = _mm256_add_epi32(acc[t], _mm256_add_epi32(
+_mm256_add_epi32(vlength, vlinbits), signs));
+}
+}
+for (; i < n; ++i) {
+for (std::size_t t = 0; t < gn; ++t) {
+if (!active[t]) continue;
+const std::size_t c = core::bit_cost(*tables[g + t], pairs[i]);
+if (c == kImpossibleCost) {
+out_costs[g + t] = kImpossibleCost;
+active[t] = false;
+} else {
+out_costs[g + t] += c;
+}
+}
+}
+for (std::size_t t = 0; t < gn; ++t) {
+if (!active[t]) continue;
+out_costs[g + t] += hsum_epi32(acc[t]);
+}
+}
+return core::detail::select_best_batch(out_costs.first(m));
 }
 
 // ============================================================================
@@ -495,7 +496,7 @@ compute_region_cost_avx2_batch(
 //  This implementation therefore delegates to the scalar bit-reader,
 //  which is already highly optimized (see `huffman.cpp::decode_pair`).
 //  The function exists to provide a uniform API surface: callers use
-//  `dispatch_avx2::huffman_decode_big_values(...)` and the dispatch
+//  `dispatch::avx2::huffman_decode_big_values(...)` and the dispatch
 //  layer transparently picks the best implementation for the CPU.
 //
 

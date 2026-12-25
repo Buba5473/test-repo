@@ -25,6 +25,7 @@
 #define MP3PACKER_CLI_I18N_HPP
 
 #include <atomic>
+#include <cstdio>
 #include <cstdint>
 #include <format>
 #include <optional>
@@ -307,6 +308,7 @@ enum class Str : u16 {
     MsgDiagPadding,               ///< fmt: padding granularity
     MsgDiagVbrHeader,             ///< fmt: VBR header flavour
     MsgDiagIsa,                   ///< fmt: active SIMD ISA
+    WarnSkipExistingNoEffect,     ///< --skip-existing ignored under --force
     _Count,
     };
 
@@ -325,8 +327,15 @@ template <typename... Args>
     try {
         return std::vformat(tr(key), std::make_format_args(args...));
     } catch (const std::format_error&) {
-        return std::string{tr(key)};
-    }
+            // Parity is checked by placeholder COUNT, not by argument TYPE.
+            // Report the drift once per process instead of degrading silently.
+            static std::atomic<bool> warned{false};
+            if (!warned.exchange(true)) {
+                std::fprintf(stderr, "i18n: format_error for key %u\n",
+                             static_cast<unsigned>(key));
+            }
+            return std::string{tr(key)};
+        }
 }
 
 } // namespace mp3packer::cli::i18n

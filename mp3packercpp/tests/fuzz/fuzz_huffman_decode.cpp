@@ -1,48 +1,18 @@
-// ============================================================================
-//  mp3packercpp — libFuzzer harness for Huffman decoding
-//  ---------------------------------------------------------------------------
-//  Портировано из go-mp3packer (FuzzHuffmanDecode).
-//
-//  Вход: произвольные байты. Первый байт — индекс таблицы,
-//  остальные — битовый поток. Мы пытаемся декодировать до
-//  kMaxBigValues пар; несовпадение длины кода или исчерпание
-//  бит — нормальный результат (не паника).
-//
-// ============================================================================
-
+// libFuzzer: Huffman big_values / count1 decoders on raw bitstreams.
+// License: MIT
 #include "core/huffman.hpp"
-
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-
-using namespace mp3packer::core;
-
-extern "C" int
-LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size)
+#include <span>
+extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size)
 {
-    if (size < 2) return 0;
-
-    // Первый байт — выбор таблицы (обёртка по модулю 34).
-    const std::uint8_t table_index =
-        static_cast<std::uint8_t>(data[0] % kNumHuffmanTables);
-
-    ByteView payload{data + 1, size - 1};
-    BitReader reader{payload};
-    const HuffmanTable& table = get_huffman_table(table_index);
-
-    // Пытаемся декодировать пары; при ошибке — останавливаемся.
-    for (std::size_t i = 0; i < kMaxBigValues; ++i) {
-        auto rc = decode_pair(reader, table);
-        if (!rc.has_value()) break;
-        if (!reader.ok()) break;
-    }
-
-    // Также пробуем count1 с обеими таблицами.
-    if (size > 3) {
-        const bool use_b = (data[1] & 1u) != 0;
-        BitReader r2{payload};
-        (void)decode_count1(r2, use_b, kMaxCount1Quads);
-    }
-
+    using namespace mp3packer::core;
+    if (size < 3) return 0;
+    const std::uint8_t table = static_cast<std::uint8_t>(data[0] % 32u);
+    const std::size_t  count = std::min<std::size_t>(data[1], 64u);
+    BitReader reader{std::span<const std::uint8_t>{data + 2, size - 2}};
+    (void)decode_big_values(reader, table, count);
+    (void)decode_count1(reader, (data[0] & 0x20u) != 0u, count);
     return 0;
 }

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "core/range_split.hpp"
+#include "core/thread_pool.hpp"
 #include "core/types.hpp"
 
 namespace mp3packer::core {
@@ -57,6 +58,20 @@ bool run_parallel_ranges(usize n, u32 threads, WorkFn&& work) noexcept
     // Never spawn more workers than there are items: empty ranges only
     // cost thread creation and join overhead.
     if (static_cast<usize>(threads) > n) threads = static_cast<u32>(n);
+
+    // Reusable per-thread pool: amortises worker creation across the many
+    // short parallel sections (one per chunk / per file). Falls back to the
+    // spawn-per-call path below when pooling is unavailable, disabled, or
+    // when we are already inside a pool worker (nesting guard).
+    if (threads > 1) {
+        if (auto* pool = detail::acquire_pool(threads - 1)) {
+            auto pooled = split_ranges(n, threads);
+            if (!pooled.empty()) {
+                return pool->run(pooled.size(),
+                                 [&](std::size_t i) { work(pooled[i], i); });
+            }
+        }
+    }
 
     auto ranges = split_ranges(n, threads);
     if (ranges.empty()) {
@@ -112,6 +127,9 @@ bool run_parallel_indexed(usize n, u32 threads, WorkFn&& work) noexcept
     std::atomic<bool> failed{false};
     auto runner = [&](usize widx) {
         for (;;) {
+            // Stop handing out work once any worker failed: the caller
+            // already has an error, the remaining items are pure waste.
+            if (failed.load(std::memory_order_relaxed)) return;
             const usize i = cursor.fetch_add(1, std::memory_order_relaxed);
             if (i >= n) return;
             try { work(i, widx); }

@@ -444,6 +444,30 @@ is_reserved_name(std::u8string_view name) noexcept;
 validate_component(std::u8string_view name) noexcept;
 
 // ============================================================================
+//  ASCII case folding (shared helpers)
+// ============================================================================
+/// ASCII case-insensitive equality. Non-ASCII bytes compare byte-exact.
+/// Shared by the batch suffix filter and the CLI null-output probe, which
+/// previously carried their own hand-rolled folding loops.
+[[nodiscard]] bool
+ascii_iequals(std::string_view a, std::string_view b) noexcept;
+
+/// ASCII case-insensitive ends-with (used to skip the batch's own outputs).
+[[nodiscard]] bool
+ascii_iends_with(std::string_view s, std::string_view suffix) noexcept;
+
+/// ASCII-only lowercase of one byte. Locale-INDEPENDENT, unlike
+/// std::tolower: under tr_TR, std::tolower('I') is not 'i', which made
+/// "--cbr 128KBIT" and ".MP3" comparisons fail. Single folding rule for
+/// the language parser, extension matcher and bitrate-suffix parser.
+[[nodiscard]] constexpr char
+ascii_tolower_char(char c) noexcept
+{
+    return (c >= 'A' && c <= 'Z')
+         ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+// ============================================================================
 //  Utilities
 // ============================================================================
 

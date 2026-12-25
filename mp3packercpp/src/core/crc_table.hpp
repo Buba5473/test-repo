@@ -45,9 +45,10 @@ build_table() noexcept
     for (std::uint32_t i = 0; i < 256; ++i) {
         std::uint16_t crc = static_cast<std::uint16_t>(i << 8);
         for (int bit = 0; bit < 8; ++bit) {
+            const std::uint32_t shifted = static_cast<std::uint32_t>(crc) << 1;
             crc = (crc & 0x8000u)
-                ? static_cast<std::uint16_t>((crc << 1) ^ 0x8005u)
-                : static_cast<std::uint16_t>(crc << 1);
+                ? static_cast<std::uint16_t>(shifted ^ 0x8005u)
+                : static_cast<std::uint16_t>(shifted);
         }
         table[i] = crc;
     }

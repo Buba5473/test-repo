@@ -13,6 +13,7 @@ using namespace mp3packer::simd;
 static void BM_DetectIsa(benchmark::State& state) {
     for (auto _ : state) {
         benchmark::DoNotOptimize(detect_isa());
+        benchmark::ClobberMemory();
     }
 }
 

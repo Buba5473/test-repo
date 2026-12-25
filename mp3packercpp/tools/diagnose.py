@@ -28,7 +28,11 @@ def read_frames(path):
         pad = (w >> 9)  & 0x1
         mod = (w >> 6)  & 0x3
         crc = not ((w >> 16) & 0x1)
-        if ver == 1 or lay == 0 or bri in (0, 15) or sri == 3:
+        # Match the C++ parser contract exactly: MPEG-1/2 only (ver 3/2),
+        # Layer III only (lay == 1). MPEG-2.5 (ver 0) uses 11025/12000/8000 Hz
+        # and Layer I/II a different frame formula — accepting them here
+        # silently desynchronised every following frame.
+        if ver not in (2, 3) or lay != 1 or bri in (0, 15) or sri == 3:
             pos += 1
             continue
         br = [0,32,40,48,56,64,80,96,112,128,160,192,224,256,320,0][bri] \

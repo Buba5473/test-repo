@@ -89,19 +89,23 @@ inline constexpr IndexMask kMaskCopyright     { 3,  1};
 inline constexpr IndexMask kMaskOriginal      { 2,  1};
 inline constexpr IndexMask kMaskEmphasis      { 0,  2};
 
-// Compile-time audit of the ISO/IEC 11172-3 §2.4.1.3 bit positions.
-// Exercises IndexMask::offset()/width() so the accessors are checked
-// rather than merely declared.
-static_assert(kMaskSync.offset() == 21 && kMaskSync.width() == 11);
-static_assert(kMaskVersion.offset() == 19 && kMaskVersion.width() == 2);
-static_assert(kMaskLayer.offset() == 17 && kMaskLayer.width() == 2);
-static_assert(kMaskProtection.offset() == 16 && kMaskProtection.width() == 1);
-static_assert(kMaskBitrateIndex.offset() == 12 && kMaskBitrateIndex.width() == 4);
-static_assert(kMaskSampleRateIdx.offset() == 10 && kMaskSampleRateIdx.width() == 2);
-static_assert(kMaskPadding.offset() == 9 && kMaskPadding.width() == 1);
-static_assert(kMaskChannelMode.offset() == 6 && kMaskChannelMode.width() == 2);
-static_assert(kMaskModeExt.offset() == 4 && kMaskModeExt.width() == 2);
-static_assert(kMaskEmphasis.offset() == 0 && kMaskEmphasis.width() == 2);
+// Single source of truth: one compile-time loop over the canonical masks.
+inline constexpr std::array<IndexMask, 13> kHeaderMasks = {
+    kMaskSync, kMaskVersion, kMaskLayer, kMaskProtection, kMaskBitrateIndex,
+    kMaskSampleRateIdx, kMaskPadding, kMaskPrivate, kMaskChannelMode,
+    kMaskModeExt, kMaskCopyright, kMaskOriginal, kMaskEmphasis};
+inline constexpr std::array<std::pair<std::uint8_t, std::uint8_t>, 13>
+kHeaderMaskExpect = {{
+    {21,11},{19,2},{17,2},{16,1},{12,4},{10,2},{9,1},{8,1},
+    {6,2},{4,2},{3,1},{2,1},{0,2}}};
+constexpr bool header_masks_valid() noexcept {
+    for (std::size_t i = 0; i < kHeaderMasks.size(); ++i)
+        if (kHeaderMasks[i].offset() != kHeaderMaskExpect[i].first
+            || kHeaderMasks[i].width() != kHeaderMaskExpect[i].second) return false;
+    return true;
+}
+static_assert(header_masks_valid(),
+              "canonical MPEG header masks must match ISO bit positions");
 
 } // namespace mp3packer::core
 

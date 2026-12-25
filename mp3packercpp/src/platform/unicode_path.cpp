@@ -67,6 +67,9 @@
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
 #  include <windows.h>
 #endif
 
@@ -297,13 +300,6 @@ invalid_component_cp(std::uint32_t cp) noexcept
 #endif
     return false;
 }
-/// Is the given ASCII byte a slash character (either direction)?
-[[nodiscard]] constexpr bool
-is_slash(char8_t c) noexcept
-{
-    return c == u8'/' || c == u8'\\';
-}
-
 /// Lowercase an ASCII byte. Non-ASCII bytes are returned unchanged.
 [[nodiscard]] constexpr char8_t
 ascii_tolower(char8_t c) noexcept
@@ -1255,8 +1251,7 @@ has_extension(const fs::path& p, std::string_view ext) noexcept
         return false;
     }
     for (char c : ext) {
-        want.push_back(static_cast<char>(
-            std::tolower(static_cast<unsigned char>(c))));
+        want.push_back(ascii_tolower_char(c));
     }
 
     // If caller passed without dot, prepend one for comparison.
@@ -1265,6 +1260,22 @@ has_extension(const fs::path& p, std::string_view ext) noexcept
     }
 
     return have == want;
+}
+
+bool
+ascii_iequals(std::string_view a, std::string_view b) noexcept
+{
+    // Delegate to the existing u8 implementation: one folding rule.
+    return ascii_iequals(
+        std::u8string_view{reinterpret_cast<const char8_t*>(a.data()), a.size()},
+        std::u8string_view{reinterpret_cast<const char8_t*>(b.data()), b.size()});
+}
+
+bool
+ascii_iends_with(std::string_view s, std::string_view suffix) noexcept
+{
+    if (s.size() < suffix.size()) return false;
+    return ascii_iequals(s.substr(s.size() - suffix.size()), suffix);
 }
 
 fs::path
@@ -1319,6 +1330,24 @@ is_absolute(const fs::path& p) noexcept
 bool
 is_valid_utf8_path(const fs::path& p) noexcept
 {
+    #if MP3PACKER_PLATFORM_WINDOWS
+        // to_utf8() collapses an invalid surrogate sequence to an empty
+        // string, which would pass the UTF-8 check below. Validate the
+        // native UTF-16 first.
+        const std::wstring& w = p.native();
+        for (std::size_t i = 0; i < w.size(); ++i) {
+            const auto c = static_cast<std::uint16_t>(w[i]);
+            if (c == 0) return false;
+            if (c >= 0xD800u && c <= 0xDBFFu) {
+                if (i + 1 >= w.size()) return false;
+                const auto d = static_cast<std::uint16_t>(w[i + 1]);
+                if (d < 0xDC00u || d > 0xDFFFu) return false;
+                ++i;
+            } else if (c >= 0xDC00u && c <= 0xDFFFu) {
+                return false;
+            }
+        }
+    #endif
     const std::u8string u8 = to_utf8(p);
     if (validate_utf8(u8).has_value()) {
         return false;

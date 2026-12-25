@@ -40,6 +40,7 @@
 
 #include "core/bitrate_ctrl.hpp"
 #include "core/mpeg_tables.hpp"
+#include "platform/unicode_path.hpp"
 
 #include <algorithm>
 #include <array>
@@ -95,16 +96,16 @@ BitrateController::compute(
     std::span<const FrameHeader>      headers) noexcept
 {
     if (measurements.empty()) {
-        return std::unexpected(BitrateCtrlError::EmptyInput);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::EmptyInput);
     }
     if (measurements.size() != headers.size()) {
-        return std::unexpected(BitrateCtrlError::SizeMismatch);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::SizeMismatch);
     }
 
     if (cfg_.enforce_min_bitrate) {
         const MpegVersion v = headers[0].version;
         if (!is_valid_bitrate(v, cfg_.min_bitrate_kbps)) {
-            return std::unexpected(BitrateCtrlError::InvalidBitrate);  // Descriptive error
+            return std::unexpected(BitrateCtrlError::InvalidBitrate);
         }
     }
 
@@ -116,10 +117,10 @@ BitrateController::compute(
 
         for (usize i = 1; i < headers.size(); ++i) {
             if (headers[i].version != v_ref) {
-                return std::unexpected(BitrateCtrlError::InconsistentVersion);  // Descriptive error
+                return std::unexpected(BitrateCtrlError::InconsistentVersion);
             }
             if (headers[i].sample_rate_hz() != sr_ref) {
-                return std::unexpected(BitrateCtrlError::InconsistentSampleRate);  // Descriptive error
+                return std::unexpected(BitrateCtrlError::InconsistentSampleRate);
             }
             // Legal MP3 streams may switch between the three
             // 2-channel modes (Stereo / JointStereo / DualChannel)
@@ -131,7 +132,7 @@ BitrateController::compute(
             const bool cur_mono = (headers[i].mode == ChannelMode::Mono);
             const bool ref_mono = (m_ref == ChannelMode::Mono);
             if (cur_mono != ref_mono) {
-                return std::unexpected(BitrateCtrlError::InconsistentChannelMode);  // Descriptive error
+                return std::unexpected(BitrateCtrlError::InconsistentChannelMode);
             }
         }
     }
@@ -140,7 +141,7 @@ BitrateController::compute(
     try {
         directives.resize(measurements.size());
     } catch (...) {
-        return std::unexpected(BitrateCtrlError::OutOfMemory);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::OutOfMemory);
     }
 
     stats_ = BitrateCtrlStats{};
@@ -191,7 +192,7 @@ BitrateController::compute(
                     d.padding = true;
                 } else if (cfg_.strict_fit) {
                     stats_.frames_too_large++;
-                    return std::unexpected(BitrateCtrlError::BitrateTooLow);  // Descriptive error
+                    return std::unexpected(BitrateCtrlError::BitrateTooLow);
                 }
             }
         }
@@ -199,14 +200,7 @@ BitrateController::compute(
         if (cfg_.padding_granularity != PaddingGranularity::SlotDefault) {
             d.padding = compute_padding(m, version, mode, sr,
                                         d.bitrate_idx, h.has_crc);
-            if (d.padding != h.padding) {
-                stats_.frames_repadded++;
             }
-            // New padding bytes added (as opposed to preserved).
-            if (d.padding && !h.padding) {
-                stats_.total_padding_bytes_added++;
-            }
-        }
 
         apply_placement_policy(m, h, d);
     }
@@ -235,13 +229,17 @@ BitrateController::compute(
             }
         }
         if (changed > 0) {
-            stats_.frames_repadded += changed;
-            if (uniform) {
-                stats_.total_padding_bytes_added += changed;
-            }
+            // Padding accounting happens once, after the post-pass.
         }
     }
 
+    // Single final padding accounting (no double count with the post-pass).
+    for (usize i = 0; i < directives.size(); ++i) {
+        if (directives[i].padding != headers[i].padding) {
+            ++stats_.frames_repadded;
+            if (directives[i].padding) ++stats_.total_padding_bytes_added;
+        }
+    }
     return directives;
 }
 
@@ -255,7 +253,7 @@ BitrateController::apply(
     std::span<FrameHeader>          headers) const noexcept
 {
     if (directives.size() != headers.size()) {
-        return std::unexpected(BitrateCtrlError::SizeMismatch);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::SizeMismatch);
     }
 
     for (usize i = 0; i < directives.size(); ++i) {
@@ -263,7 +261,7 @@ BitrateController::apply(
         FrameHeader&          h = headers[i];
 
         if (!mpeg_tables::is_valid_bitrate_index(d.bitrate_idx)) {
-            return std::unexpected(BitrateCtrlError::InvalidBitrate);  // Descriptive error
+            return std::unexpected(BitrateCtrlError::InvalidBitrate);
         }
 
         if (d.bitrate_lowered || d.bitrate_idx < h.bitrate_idx) {
@@ -278,6 +276,15 @@ BitrateController::apply(
         h.padding     = d.padding;
     }
 
+    // cfg_.verify_application post-pass: confirm every directive landed.
+    if (cfg_.verify_application) {
+        for (usize i = 0; i < directives.size(); ++i) {
+            if (headers[i].bitrate_idx != directives[i].bitrate_idx
+                || headers[i].padding != directives[i].padding) {
+                return std::unexpected(BitrateCtrlError::InvalidBitrate);
+            }
+        }
+    }
     return {};
 }
 
@@ -532,10 +539,10 @@ parse_bitrate_arg(std::string_view arg) noexcept
     }
 
     if (arg.empty()) {
-        return std::unexpected(BitrateCtrlError::InvalidBitrate);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::InvalidBitrate);
     }
     if (arg.front() == '-' || arg.front() == '+') {
-        return std::unexpected(BitrateCtrlError::InvalidBitrate);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::InvalidBitrate);
     }
 
     usize num_end = 0;
@@ -545,7 +552,7 @@ parse_bitrate_arg(std::string_view arg) noexcept
         ++num_end;
     }
     if (num_end == 0) {
-        return std::unexpected(BitrateCtrlError::InvalidBitrate);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::InvalidBitrate);
     }
 
     const std::string_view num_part = arg.substr(0, num_end);
@@ -561,9 +568,8 @@ parse_bitrate_arg(std::string_view arg) noexcept
     }
 
 
-    auto to_lower = [](char c) -> char {
-        return static_cast<char>(
-            std::tolower(static_cast<unsigned char>(c)));
+    const auto to_lower = [](char c) -> char {
+        return mp3packer::platform::upath::ascii_tolower_char(c);
     };
 
     std::array<char, 8> lower_suffix{};
@@ -579,7 +585,7 @@ parse_bitrate_arg(std::string_view arg) noexcept
         && sfx != "kbit"
         && sfx != "kbit/s")
     {
-        return std::unexpected(BitrateCtrlError::InvalidBitrate);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::InvalidBitrate);
     }
 
     u32 value = 0;
@@ -589,11 +595,11 @@ parse_bitrate_arg(std::string_view arg) noexcept
     if (parse_result.ec != std::errc{} ||
         parse_result.ptr != num_part.data() + num_part.size())
     {
-        return std::unexpected(BitrateCtrlError::InvalidBitrate);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::InvalidBitrate);
     }
 
     if (value == 0 || value > 320) {
-        return std::unexpected(BitrateCtrlError::InvalidBitrate);  // Descriptive error
+        return std::unexpected(BitrateCtrlError::InvalidBitrate);
     }
     // Must also be a legal MPEG bitrate for at least one version,
     // so --cbr 100 / -b 100 fail early with a clear message

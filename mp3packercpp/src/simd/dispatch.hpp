@@ -283,9 +283,8 @@ simd_register_bytes(Isa isa) noexcept
     return 0;
 }
 
-/// String view for the given ISA. Mirrors isa_name(); provided
-/// so that generic to_string dispatchers work on Isa.
-/// API extension (external use only): generic to_string dispatcher.
+/// String view for the given ISA. Mirrors isa_name().
+/// IN-TREE: the CLI -vv configuration block prints it.
 [[nodiscard]] constexpr std::string_view
 to_string(Isa isa) noexcept {
     return isa_name(isa);

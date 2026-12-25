@@ -30,8 +30,16 @@
 #ifndef MP3PACKER_SIMD_TARGET_ATTRS_HPP
 #define MP3PACKER_SIMD_TARGET_ATTRS_HPP
 
+#include <algorithm> // std::min (fallback batch clamp)
 #include <cstddef>   // std::size_t
+#include <cstdint>
+#include <expected>  // std::expected (forwarder signatures)
 #include <limits>    // std::numeric_limits
+#include <span>      // std::span
+#include "core/types.hpp"  // MP3PACKER_SIMD_SEAM
+// NOTE: the macros below expand inside namespace mp3packer::simd and
+// reference core::QuantPair / BitReader / BitWriter. The includer must
+// have core/huffman.hpp visible first (every huffman_*.hpp does).
 
 #if defined(__GNUC__) || defined(__clang__)
 #  define MP3PACKER_HAS_TARGET_ATTR 1
@@ -142,7 +150,7 @@ compute_region_cost(std::span<const core::QuantPair> pairs,                     
                     const core::HuffmanTable&        table) noexcept            \
 {                                                                               \
     if (pairs.size() >= (MINPAIRS)                                              \
-        && simd::detail::dispatch_isa() == Isa::ISAENUM) {                      \
+        && simd::detail::dispatch_isa() >= Isa::ISAENUM) {                      \
         return compute_region_cost_##SUFFIX(pairs, table);                      \
     }                                                                           \
     return core::compute_region_cost_scalar(pairs, table);                      \
@@ -153,7 +161,7 @@ compute_region_cost_batch(std::span<const core::QuantPair>     pairs,           
                           std::span<std::size_t>               out_costs) noexcept \
 {                                                                               \
     if (pairs.size() >= (MINPAIRS) && tables.size() > 1                         \
-        && simd::detail::dispatch_isa() == Isa::ISAENUM) {                      \
+        && simd::detail::dispatch_isa() >= Isa::ISAENUM) {                      \
         return compute_region_cost_##SUFFIX##_batch(pairs, tables, out_costs);  \
     }                                                                           \
     return core::compute_region_cost_batch_scalar(pairs, tables, out_costs);    \
@@ -165,7 +173,7 @@ huffman_decode_big_values(core::BitReader&           reader,                    
                           std::span<core::QuantPair> out) noexcept              \
 {                                                                               \
     if (num_pairs >= (MINPAIRS)                                                 \
-        && simd::detail::dispatch_isa() == Isa::ISAENUM) {                      \
+        && simd::detail::dispatch_isa() >= Isa::ISAENUM) {                      \
         return huffman_decode_big_values_##SUFFIX(reader, table_index, num_pairs, out); \
     }                                                                           \
     return core::decode_big_values_batched(reader, table_index, num_pairs, out);\
@@ -176,7 +184,7 @@ huffman_encode_big_values(core::BitWriter&                 writer,              
                           std::span<const core::QuantPair> pairs) noexcept      \
 {                                                                               \
     if (pairs.size() >= (MINPAIRS)                                              \
-        && simd::detail::dispatch_isa() == Isa::ISAENUM) {                      \
+        && simd::detail::dispatch_isa() >= Isa::ISAENUM) {                      \
         return huffman_encode_big_values_##SUFFIX(writer, table_index, pairs);  \
     }                                                                           \
     return core::encode_big_values_batched(writer, table_index, pairs);         \

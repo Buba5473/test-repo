@@ -1154,6 +1154,42 @@ inline constexpr auto g_tables = []() constexpr {
 }();
 
 
+// ---- Compile-time per-pair cost LUTs (tables 0..31) ----
+// cost(cx,cy) = length + linbits + sign bits at clamped indices.
+// Escape values (> max) share the clamped entry's cost because the
+// linbits field width is constant; range validity is checked by the
+// caller against max + huffman_ext_max(linbits).
+template <std::uint8_t T>
+constexpr std::array<std::uint8_t, 256> _build_cost_lut() noexcept {
+std::array<std::uint8_t, 256> lut{};
+const auto& enc = std::get<T>(g_encode_all);
+if constexpr (enc.size() != 0) {
+const auto& m = mp3packer_mp3_huff_table_meta[T];
+const std::size_t stride = static_cast<std::size_t>(m.max_y) + 1u;
+for (std::size_t cx = 0; cx <= m.max_x; ++cx) {
+for (std::size_t cy = 0; cy <= m.max_y; ++cy) {
+const auto& e = enc[cx * stride + cy];
+if (e.length == 0) continue;
+const std::uint32_t cost = static_cast<std::uint32_t>(e.length)
++ e.linbits + (cx != 0 ? 1u : 0u) + (cy != 0 ? 1u : 0u);
+lut[cx * 16 + cy] = static_cast<std::uint8_t>(cost);
+}
+}
+}
+return lut;
+}
+template <std::size_t... Is>
+constexpr auto make_cost_luts(std::index_sequence<Is...>) noexcept {
+return std::array<std::array<std::uint8_t, 256>, 32>{{
+_build_cost_lut<Is>()...
+}};
+}
+inline constexpr auto g_cost_luts =
+make_cost_luts(std::make_index_sequence<32>{});
+static_assert(g_cost_luts[1][0] == 1,
+"table1 (0,0): 1-bit code, no sign bits");
+static_assert(g_cost_luts[1][1 * 16 + 1] == 3 + 2,
+"table1 (1,1): 3-bit code + 2 sign bits (ISO B.7)");
 [[nodiscard]] const HuffmanTable& _missing_table() noexcept {
     static constexpr HuffmanTable empty{};
     return empty;
@@ -1162,8 +1198,21 @@ inline constexpr auto g_tables = []() constexpr {
 } // anonymous namespace
 
 const HuffmanTable& get_huffman_table(std::uint8_t index) noexcept {
-    if (index >= kNumHuffmanTables) return _missing_table();
-    return g_tables[index];
+if (index >= kNumHuffmanTables) return _missing_table();
+return g_tables[index];
+}
+const std::array<std::uint8_t, 256>*
+huffman_cost_lut(const HuffmanTable& table) noexcept {
+    // Pointer identity against the canonical array: well-defined ==
+    // comparison, no address-range arithmetic on unrelated objects
+    // (the previous uintptr_t range check was implementation-defined).
+    // 32 entries, found early for the hot tables; count1 / external
+    // tables fall through and return nullptr.
+    // NOTE: keep in sync with tools/generate_huffman_minimp3.py.
+    for (std::size_t i = 0; i < 32; ++i) {
+        if (&table == &g_tables[i]) return &g_cost_luts[i];
+    }
+    return nullptr;
 }
 
 // Count1 A[15] = (0x0001, 6): Kraft=1.0, prefix-free, FFmpeg master.

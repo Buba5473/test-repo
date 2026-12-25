@@ -31,11 +31,17 @@
 
 // paths_equal() из platform/unicode_path.hpp нужен
 // is_input_safe_to_delete() для case-insensitive guard.
+// LAYERING: platform/unicode_path is part of mp3packercore, not an
+// optional add-on: the core needs Unicode-correct paths_equal() for the
+// --delete-input guard. There is no core build that could drop it.
 #include "platform/unicode_path.hpp"
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
 #  endif
 #  include <windows.h>
 #  include <io.h>
@@ -44,6 +50,9 @@
 #else
 #  include <unistd.h>
 #  include <fcntl.h>
+#endif
+#ifndef _WIN32
+#  include <sys/mman.h>
 #endif
 
 namespace mp3packer::core::file_io {
@@ -192,7 +201,8 @@ read_file_bytes(const fs::path& path) noexcept
 [[nodiscard]] inline WriteResult
 write_file_bytes(const fs::path& path,
                  ByteView        data,
-                 bool            overwrite) noexcept
+                 bool            overwrite,
+                 bool            sync_data = true) noexcept
 {
     WriteResult result;
 
@@ -247,7 +257,11 @@ write_file_bytes(const fs::path& path,
         const int fd = ::open(tmp.c_str(),
             O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
         if (fd >= 0) fp = ::fdopen(fd, "wb");
-        if (fd >= 0 && fp == nullptr) ::close(fd);
+        if (fd >= 0 && fp == nullptr) {
+            ::close(fd);
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);   // fdopen failed: do not orphan the .tmp
+        }
         if (fd < 0 && errno != EEXIST) break;
     #endif
     }
@@ -255,13 +269,14 @@ write_file_bytes(const fs::path& path,
         result.error = "cannot open for writing";
         return result;
     }
-const usize written = std::fwrite(data.data(), 1, data.size(), fp);
+const usize written = data.empty() ? 0u
+                        : std::fwrite(data.data(), 1, data.size(), fp);
 const int   ferr    = std::ferror(fp);
 std::fflush(fp);
 #if defined(_WIN32)
-const int   synced  = ::_commit(::_fileno(fp));
+    const int   synced  = sync_data ? ::_commit(::_fileno(fp)) : 0;
 #else
-const int   synced  = ::fsync(::fileno(fp));
+    const int   synced  = sync_data ? ::fsync(::fileno(fp)) : 0;
 #endif
 const int   closed  = std::fclose(fp);
 if (written != data.size() || ferr != 0 || closed != 0 || synced != 0) {
@@ -282,15 +297,34 @@ if (!overwrite) {
 }
 std::error_code ren_ec;
 #if defined(_WIN32)
-const fs::path tmp_eff = platform::upath::to_extended_path(tmp);
-const fs::path dst_eff = platform::upath::to_extended_path(path);
-if (!::MoveFileExW(tmp_eff.wstring().c_str(), dst_eff.wstring().c_str(),
-                   MOVEFILE_REPLACE_EXISTING)) {
-    ren_ec = std::error_code(static_cast<int>(::GetLastError()),
-                             std::system_category());
-}
+    const fs::path tmp_eff = platform::upath::to_extended_path(tmp);
+    const fs::path dst_eff = platform::upath::to_extended_path(path);
+    // Without --force the move must FAIL if the target appeared since the
+    // pre-check; MOVEFILE_REPLACE_EXISTING would silently clobber it.
+    const DWORD mv_flags = overwrite ? MOVEFILE_REPLACE_EXISTING : 0;
+    if (!::MoveFileExW(tmp_eff.wstring().c_str(), dst_eff.wstring().c_str(),
+                       mv_flags)) {
+        const DWORD err = ::GetLastError();
+        if (!overwrite
+            && (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS)) {
+            std::error_code rm_ec;
+            fs::remove(tmp, rm_ec);
+            result.error = "output exists (use --force)";
+            return result;
+        }
+        ren_ec = std::error_code(static_cast<int>(err),
+                                 std::system_category());
+    }
 #else
-fs::rename(tmp, path, ren_ec);
+    if (overwrite) {
+        fs::rename(tmp, path, ren_ec);
+    } else if (::link(tmp.c_str(), path.c_str()) != 0) {
+        // link() is atomic and fails with EEXIST: closes the TOCTOU window
+        // that fs::rename() (silent replace) leaves open.
+        ren_ec = std::error_code(errno, std::generic_category());
+    } else {
+        ::unlink(tmp.c_str());
+    }
 #endif
 if (ren_ec) {
     std::error_code rm_ec;
@@ -302,6 +336,83 @@ if (ren_ec) {
 result.ok = true;
 return result;
 }
+
+// ---------------------------------------------------------------------------
+//  MappedFile — read-only whole-file mapping (mmap / CreateFileMappingW).
+//  Avoids duplicating multi-hour files in RAM when --chunk-frames bounds
+//  only the frame structures. Falls back to read_file_bytes on any failure.
+//  NOTE: MAP_PRIVATE read-only; if another process truncates the file
+//  mid-read the OS may raise SIGBUS. Callers facing concurrent writers
+//  should prefer read_file_bytes (snapshot copy).
+// ---------------------------------------------------------------------------
+class MappedFile {
+public:
+    MappedFile() noexcept = default;
+    ~MappedFile() noexcept { close(); }
+    MappedFile(const MappedFile&)            = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    MappedFile(MappedFile&& o) noexcept { move_from(o); }
+    MappedFile& operator=(MappedFile&& o) noexcept {
+        if (this != &o) { close(); move_from(o); }
+        return *this;
+    }
+    [[nodiscard]] static MappedFile open(const fs::path& p) noexcept {
+        MappedFile m;
+        std::error_code ec;
+        const auto sz = fs::file_size(p, ec);
+        if (ec || sz == 0 || sz > std::numeric_limits<usize>::max()) return m;
+#if defined(_WIN32)
+        const fs::path eff = platform::upath::to_extended_path(p);
+        m.hfile_ = ::CreateFileW(eff.wstring().c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (m.hfile_ == INVALID_HANDLE_VALUE) { m.hfile_ = nullptr; return m; }
+        m.hmap_ = ::CreateFileMappingW(m.hfile_, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (m.hmap_ == nullptr) { m.close(); return m; }
+        m.data_ = ::MapViewOfFile(m.hmap_, FILE_MAP_READ, 0, 0, 0);
+        if (m.data_ == nullptr) { m.close(); return m; }
+#else
+        const int fd = ::open(p.c_str(), O_RDONLY);
+        if (fd < 0) return m;
+        m.data_ = ::mmap(nullptr, static_cast<usize>(sz), PROT_READ, MAP_PRIVATE, fd, 0);
+        ::close(fd);                       // mapping survives fd close
+        if (m.data_ == MAP_FAILED) { m.data_ = nullptr; return m; }
+#endif
+        m.size_ = static_cast<usize>(sz);
+        return m;
+    }
+    [[nodiscard]] bool valid() const noexcept { return data_ != nullptr; }
+    [[nodiscard]] ByteView view() const noexcept {
+        return {static_cast<const u8*>(data_), size_};
+    }
+    [[nodiscard]] usize size() const noexcept { return size_; }
+    void close() noexcept {
+#if defined(_WIN32)
+        if (data_ != nullptr) ::UnmapViewOfFile(data_);
+        if (hmap_  != nullptr) ::CloseHandle(hmap_);
+        if (hfile_ != nullptr) ::CloseHandle(hfile_);
+        hmap_ = hfile_ = nullptr;
+#else
+        if (data_ != nullptr) ::munmap(const_cast<void*>(data_), size_);
+#endif
+        data_ = nullptr; size_ = 0;
+    }
+private:
+    void move_from(MappedFile& o) noexcept {
+        data_ = o.data_; size_ = o.size_;
+#if defined(_WIN32)
+        hfile_ = o.hfile_; hmap_ = o.hmap_;
+        o.hfile_ = o.hmap_ = nullptr;
+#endif
+        o.data_ = nullptr; o.size_ = 0;
+    }
+    const void* data_{nullptr};
+    usize size_{0};
+#if defined(_WIN32)
+    void* hfile_{nullptr};
+    void* hmap_{nullptr};
+#endif
+};
 
 // ---------------------------------------------------------------------------
 //  is_input_safe_to_delete

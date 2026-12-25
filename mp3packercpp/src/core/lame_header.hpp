@@ -432,6 +432,8 @@ struct XingWriterConfig {
     /// Strategy for choosing the XING header's reserved size.
     enum class ReserveStrategy : u8 {
         Exact   = 0,   ///< exact bytes required by the flags
+        // 1 is deliberately unused: a legacy "auto" spelling. Every
+        // unknown value falls through to MaxSize in xing_reserve_size().
         MaxSize = 2,   ///< worst-case size (kXingHeaderMaxSize + LAME)
     };
 

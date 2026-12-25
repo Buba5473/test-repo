@@ -164,7 +164,7 @@ bool val_min_bitrate(ParseCtx& c)
 bool val_jobs(ParseCtx& c)
 {
     u32 n = 0;
-    if (!parse_uint_strict(c.value, n) || n == 0 || n > 256u) {
+    if (!parse_uint_strict(c.value, n) || n > 256u) {  // 0 = auto
         c.result.error = i18n::trf(i18n::Str::ErrInvalidJobs, c.value);
         return false;
     }
@@ -174,10 +174,22 @@ bool val_jobs(ParseCtx& c)
 
 bool val_depth(ParseCtx& c)
 {
-    if (c.value == "quick")     { c.o.self_test_depth = 0; return true; }
-    if (c.value == "full")      { c.o.self_test_depth = 1; return true; }
-    c.result.error = i18n::trf(i18n::Str::ErrInvalidDepth, c.value);
-    return false;
+    // Validate first: parse_args() is public API; a rejected parse must
+    // not leave a half-applied options struct behind (see val_cbr).
+    std::uint8_t depth = 0;
+    if (c.value == "quick")     depth = 0;
+    else if (c.value == "full") depth = 1;
+    else {
+        c.result.error = i18n::trf(i18n::Str::ErrInvalidDepth, c.value);
+        return false;
+    }
+    if (c.mode_set && c.o.mode != CliMode::SelfTest) {
+        c.result.error = i18n::trf(i18n::Str::ErrConflictingModes, c.name);
+        return false;
+    }
+    c.o.self_test_depth     = depth;
+    c.o.self_test_requested = true;
+    return true;
 }
 
 bool val_seed(ParseCtx& c)
@@ -187,7 +199,12 @@ bool val_seed(ParseCtx& c)
         c.result.error = i18n::trf(i18n::Str::ErrInvalidSeed, c.value);
         return false;
     }
-    c.o.self_test_seed = n;
+    if (c.mode_set && c.o.mode != CliMode::SelfTest) {
+        c.result.error = i18n::trf(i18n::Str::ErrConflictingModes, c.name);
+        return false;
+    }
+    c.o.self_test_seed      = n;
+    c.o.self_test_requested = true;
     return true;
 }
 
@@ -198,12 +215,13 @@ bool val_fuzz_lite(ParseCtx& c)
         c.result.error = i18n::trf(i18n::Str::ErrInvalidFuzzLite, c.value);
         return false;
     }
-    c.o.self_test_fuzz_iters = static_cast<std::size_t>(n);
     // symmetric with set_mode() — explicit other mode is an error.
     if (c.mode_set && c.o.mode != CliMode::SelfTest) {
         c.result.error = i18n::trf(i18n::Str::ErrConflictingModes, c.name);
         return false;
     }
+    c.o.self_test_fuzz_iters = static_cast<std::size_t>(n);
+    c.o.self_test_requested = true;
     if (!c.mode_set) { c.o.mode = CliMode::SelfTest; c.mode_set = true; }
     return true;
 }
@@ -268,20 +286,23 @@ bool val_lang(ParseCtx& c)
 bool val_cbr(ParseCtx& c)
 {
     // "max" revives VbrToCbrConfig::TargetMode::MatchMaximum.
+    // Validate the value and the mode BEFORE mutating CliOptions:
+    // parse_args() is public API; a rejected parse must not leave a
+    // half-applied options struct behind.
     if (c.value == "max") {
+        if (!set_mode<CliMode::Cbr>(c)) return false;
         c.o.cbr_match_max   = true;
         c.o.cbr_target_kbps = 0;
-        return set_mode<CliMode::Cbr>(c);
+        return true;
     }
-    c.o.cbr_match_max = false;
-    // validate the value BEFORE switching mode.
     const auto parsed = parse_bitrate_arg(c.value);
     if (!parsed.has_value()) {
         c.result.error = i18n::trf(i18n::Str::ErrInvalidCbrBitrate, c.value);
         return false;
     }
-    c.o.cbr_target_kbps = *parsed;
     if (!set_mode<CliMode::Cbr>(c)) return false;
+    c.o.cbr_match_max   = false;
+    c.o.cbr_target_kbps = *parsed;
     return true;
 }
 
@@ -292,8 +313,9 @@ bool val_abr(ParseCtx& c)
         c.result.error = i18n::trf(i18n::Str::ErrInvalidAbrBitrate, c.value);
         return false;
     }
-    c.o.cbr_target_kbps = *parsed;
     if (!set_mode<CliMode::Abr>(c)) return false;
+        c.o.cbr_match_max = false;
+c.o.cbr_target_kbps = *parsed;
     return true;
 }
 
@@ -306,8 +328,8 @@ bool val_seek_toc(ParseCtx& c)
         c.result.error = i18n::trf(i18n::Str::ErrSeekTocFraction, c.value);
         return false;
     }
-    c.o.seek_fraction = frac;
     if (!set_mode<CliMode::SeekToc>(c)) return false;
+    c.o.seek_fraction = frac;
     return true;
 }
 
@@ -338,7 +360,8 @@ bool val_encoder_name(ParseCtx& c)
             i18n::trf(i18n::Str::ErrInvalidEncoderName, c.value);
         return false;
     }
-    for (unsigned char ch : c.value) {
+    for (const char ch8 : c.value) {
+        const auto ch = static_cast<unsigned char>(ch8);
         if (ch < 0x20u || ch > 0x7Eu) {
             c.result.error =
                 i18n::trf(i18n::Str::ErrInvalidEncoderName, c.value);
@@ -369,6 +392,11 @@ struct OptionRule {
     bool             takes_value;
     bool             accepts_equals;
     Setter           apply;
+    /// The two-character alias accepts an attached value ("-Len").
+    /// Declared per row so the dispatch loop stays option-agnostic.
+    /// Must be the LAST field: aggregate initializers in kOptionRules
+    /// list 5 fields by default; a 6th is added only for --lang.
+    bool             combined_short{false};
 };
 
 constexpr OptionRule kOptionRules[] = {
@@ -386,30 +414,30 @@ constexpr OptionRule kOptionRules[] = {
 
     // ---- mode + value ----------------------------------------------------
     {"--cbr",          {"", ""},                 true,  true,  &val_cbr},
-    {"--abr",          {"", ""},                 true,  false, &val_abr},
-    {"--seek-toc",     {"", ""},                 true,  false, &val_seek_toc},
+    {"--abr",          {"", ""},                 true,  true, &val_abr},
+    {"--seek-toc",     {"", ""},                 true,  true, &val_seek_toc},
 
     // ---- plain values ----------------------------------------------------
-    {"--output",       {"-o", ""},               true,  false, &val_output},
-    {"--min-bitrate",  {"-b", ""},               true,  false, &val_min_bitrate},
-    {"--jobs",         {"--threads", ""},        true,  false, &val_jobs},
-    {"--depth",        {"--self-test-depth", ""}, true, false, &val_depth},
-    {"--seed",         {"", ""},                 true,  false, &val_seed},
-    {"--fuzz-lite",    {"", ""},                 true,  false, &val_fuzz_lite},
-    {"--max-frames",   {"", ""},                 true,  false, &val_max_frames},
-    {"--chunk-frames", {"", ""},                 true,  false, &val_chunk_frames},
-    {"--fill-reservoir-max-raise", {"", ""},     true,  false, &val_fill_max_raise},
-    {"--max-candidates", {"", ""},               true,  false, &val_max_candidates},
-    {"--padding-granularity", {"", ""},          true,  false, &val_padding_granularity},
+    {"--output",       {"-o", ""},               true,  true, &val_output},
+    {"--min-bitrate",  {"-b", ""},               true,  true, &val_min_bitrate},
+    {"--jobs",         {"--threads", ""},        true,  true, &val_jobs},
+    {"--depth",        {"--self-test-depth", ""}, true, true, &val_depth},
+    {"--seed",         {"", ""},                 true,  true, &val_seed},
+    {"--fuzz-lite",    {"", ""},                 true,  true, &val_fuzz_lite},
+    {"--max-frames",   {"", ""},                 true,  true, &val_max_frames},
+    {"--chunk-frames", {"", ""},                 true,  true, &val_chunk_frames},
+    {"--fill-reservoir-max-raise", {"", ""},     true,  true, &val_fill_max_raise},
+    {"--max-candidates", {"", ""},               true,  true, &val_max_candidates},
+    {"--padding-granularity", {"", ""},          true,  true, &val_padding_granularity},
     {"--minimize-reservoir", {"-z", ""},         false, false, &set_bool<&CliOptions::minimize_reservoir, true>},
     {"--vbr-keep-bitrate", {"", ""},             false, false, &set_bool<&CliOptions::vbr_keep_bitrate, true>},
     {"--encoder-name", {"", ""},                true,  true,  &val_encoder_name},
-    {"--cbr-margin", {"", ""},                  true,  false, &val_cbr_margin},
+    {"--cbr-margin", {"", ""},                  true,  true, &val_cbr_margin},
     {"--lame-identity", {"", ""},               false, false, &set_bool<&CliOptions::lame_identity, true>},
 
     // ---- values that also accept "--name=value" --------------------------
     {"--vbr-header",   {"", ""},                 true,  true,  &val_vbr_header},
-    {"--lang",         {"-L", ""},               true,  true,  &val_lang},
+    {"--lang",         {"-L", ""},               true,  true,  &val_lang, true},
 
     // ---- boolean / numeric flags ----------------------------------------
     {"--help",         {"-h", ""},               false, false, &set_bool<&CliOptions::show_help, true>},
@@ -456,6 +484,9 @@ constexpr std::size_t kRuleCount =
         if (r.name.empty() || !r.name.starts_with("-")) return false;
         if (r.apply == nullptr) return false;
         if (r.accepts_equals && !r.takes_value) return false;
+        if (r.combined_short
+            && (!r.takes_value || r.alias[0].size() != 2
+                || !r.alias[0].starts_with("-")|| !r.alias[1].empty())) return false;
         for (const auto a : r.alias) {
             if (!a.empty() && !a.starts_with("-")) return false;
         }
@@ -468,6 +499,7 @@ constexpr std::size_t kRuleCount =
     for (std::size_t i = 0; i < kRuleCount; ++i) {
         for (std::size_t j = i + 1; j < kRuleCount; ++j) {
             const auto& a = kOptionRules[i];
+            if (!a.alias[0].empty() && a.alias[0] == a.alias[1]) return false;
             const auto& b = kOptionRules[j];
             if (a.name == b.name) return false;
             for (const auto al : a.alias) {
@@ -501,13 +533,27 @@ matches(const OptionRule& r, std::string_view token) noexcept
     return false;
 }
 
-[[nodiscard]] bool
-equals_form(const OptionRule& r, std::string_view token) noexcept
+// Length of the matched "--name=" / "--alias=" prefix, or 0.
+// Aliases participate too: "--threads=4" must parse exactly like
+// "--jobs=4" (the canonical-only check used to reject it).
+[[nodiscard]] std::size_t
+equals_prefix_len(const OptionRule& r, std::string_view token) noexcept
 {
-    return r.accepts_equals
-        && token.size() > r.name.size()
-        && token.compare(0, r.name.size(), r.name) == 0
-        && token[r.name.size()] == '=';
+    if (!r.accepts_equals) return 0;
+    const auto match = [&](std::string_view name) -> std::size_t {
+        if (name.empty()) return 0;
+        if (token.size() > name.size()
+            && token.compare(0, name.size(), name) == 0
+            && token[name.size()] == '=') {
+            return name.size();
+        }
+        return 0;
+    };
+    if (const std::size_t n = match(r.name)) return n;
+    for (const auto a : r.alias) {
+        if (const std::size_t n = match(a)) return n;
+    }
+    return 0;
 }
 
 }  // namespace
@@ -537,12 +583,38 @@ parse_args(int argc, char** argv)
 
         if (!positional_only) for (const auto& r : kOptionRules) {
             if (matches(r, token)) { rule = &r; break; }
-            if (equals_form(r, token)) {
+            if (const std::size_t plen = equals_prefix_len(r, token); plen != 0) {
                 rule         = &r;
                 has_inline   = true;
-                inline_value = token.substr(r.name.size() + 1);
+                inline_value = token.substr(plen + 1);
                 break;
             }
+            // "-o=value" / "-b=128": a short alias with an EXPLICIT '=' is
+            // unambiguous (unlike attached "-ovalue", which would swallow
+            // typos like "-output" — see the combined_short note below).
+            if (r.takes_value && r.accepts_equals
+                && r.alias[0].size() == 2 && token.size() >= 3
+                && token.compare(0, 2, r.alias[0]) == 0 && token[2] == '=') {
+                rule         = &r;
+                has_inline   = true;
+                inline_value = token.substr(3);
+                break;
+            }
+// Combined short form is opt-in per row (OptionRule::combined_short).
+// Enabling it for -o/-b would turn a typo like "-output" into
+// -o "utput" plus a positional, silently swallowing the token.
+if (r.combined_short && r.takes_value
+    && r.alias[0].size() == 2 && token.size() > 2
+    && token.compare(0, 2, r.alias[0]) == 0)
+{
+    rule         = &r;
+    has_inline   = true;
+    inline_value = token.substr(2);
+    if (!inline_value.empty() && inline_value.front() == '=') {
+        inline_value.remove_prefix(1);
+    }
+    break;
+}
         }
 
         // ---- not an option: positional input -----------------------------
@@ -585,12 +657,26 @@ parse_args(int argc, char** argv)
     }
 
     // ---- post-processing -------------------------------------------------
-    if (o.dry_run && !mode_set) {
-        o.mode   = CliMode::Estimate;
-        mode_set = true;
+    if (!mode_set && o.self_test_requested) {
+        o.mode = CliMode::SelfTest; mode_set = true;
     }
+    if (o.dry_run && !mode_set) {
+// --dry-run --depth/--fuzz-lite targets the self-test; route
+// honestly instead of silently ignoring the flags.
+// ONE source of truth: --depth quick / --seed <default> also set
+// self_test_requested, so testing the VALUES would misroute them.
+o.mode = o.self_test_requested ? CliMode::SelfTest : CliMode::Estimate;
+mode_set = true;
+}
     if (o.show_help || o.show_version) {
         result.ok = true;
+        return result;
+    }
+    // --depth / --seed / --fuzz-lite are self-test configuration, not generic
+    // options: combining them with another mode is an error (the same contract
+    // --fuzz-lite already enforces on its own).
+    if (o.self_test_requested && mode_set && o.mode != CliMode::SelfTest) {
+        result.error = i18n::trf(i18n::Str::ErrConflictingModes, "--self-test");
         return result;
     }
     if (o.push_backward && o.push_forward) {
