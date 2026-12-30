@@ -43,8 +43,22 @@ class WorkerPool {
 public:
     explicit WorkerPool(unsigned workers) {
         threads_.reserve(workers);
-        for (unsigned i = 0; i < workers; ++i) {
-            threads_.emplace_back([this] { loop(); });
+        try {
+            for (unsigned i = 0; i < workers; ++i) {
+                threads_.emplace_back([this] { loop(); });
+            }
+        } catch (...) {
+            // Partial construction: ~WorkerPool() will NOT run, so the
+            // threads already started must be stopped and joined here.
+            // Destroying a joinable std::thread calls std::terminate().
+            {
+                std::lock_guard<std::mutex> lk(m_);
+                stop_ = true;
+                ++gen_;
+            }
+            cv_work_.notify_all();
+            for (auto& t : threads_) if (t.joinable()) t.join();
+            throw;
         }
     }
     WorkerPool(const WorkerPool&)            = delete;

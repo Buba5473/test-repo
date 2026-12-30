@@ -218,6 +218,22 @@ const ParsedStream& reparsed = *reparsed_rc;
 
         MP3PACKER_VERIFY_NE_CTX(a.header.version, b.header.version, i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(a.header.mode, b.header.mode, i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex);
 
+        // Audio-critical header bits: mode_ext carries the MS-stereo flag
+        // for joint stereo, emphasis selects the decoder's de-emphasis
+        // filter, and the flag bits belong to the lossless contract.
+#define MP3PACKER_VERIFY_HDR(F)                                               \
+        MP3PACKER_VERIFY_NE_CTX(a.header.F, b.header.F, i,                    \
+            ::mp3packer::core::kNoVerifyIndex,                                \
+            ::mp3packer::core::kNoVerifyIndex,                                \
+            ::mp3packer::core::kNoVerifyIndex)
+        MP3PACKER_VERIFY_HDR(layer);
+        MP3PACKER_VERIFY_HDR(samplerate_idx);
+        MP3PACKER_VERIFY_HDR(mode_ext);
+        MP3PACKER_VERIFY_HDR(emphasis);
+        MP3PACKER_VERIFY_HDR(copyright);
+        MP3PACKER_VERIFY_HDR(original);
+        MP3PACKER_VERIFY_HDR(is_private);
+#undef MP3PACKER_VERIFY_HDR
         // scfsi must survive — it is not touched by any optimization stage.
         MP3PACKER_VERIFY_NE_CTX(a.side_info.scfsi[0], b.side_info.scfsi[0], i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex); MP3PACKER_VERIFY_NE_CTX(a.side_info.scfsi[1], b.side_info.scfsi[1], i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex);
         MP3PACKER_VERIFY_COND_CTX(b.side_info.main_data_begin > max_main_data_begin(b.header.version), i, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex, ::mp3packer::core::kNoVerifyIndex);

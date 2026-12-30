@@ -36,8 +36,7 @@ while read -r sr mode br; do
     name="sr${sr}_${mode}_${br}_s${SEED}"
     src="${TMP_DIR}/${name}.mp3"
     raw="${TMP_DIR}/noise.raw"
-    # lame -r defaults to 2-channel 16-bit input, so sr*4 bytes ≈ 1 second
-    # (sr*2 was only ~0.5 s of stereo).
+    # lame -r defaults to 2-channel 16-bit input, so sr*4 bytes ≈ 1 second.
     head -c $(( sr * 4 )) /dev/urandom > "$raw" 2>/dev/null || { skipped=$((skipped + 1)); continue; }
     sr_khz="$(awk -v s="$sr" 'BEGIN{printf "%g", s/1000}')"
     lame --silent -r -s "$sr_khz" -m "$mode" -b "$br" \

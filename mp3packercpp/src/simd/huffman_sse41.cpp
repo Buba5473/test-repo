@@ -310,7 +310,19 @@ compute_region_cost_sse41(
     const __m128i vlim_y = _mm_add_epi32(vmax_y, vext);
 
     const core::HuffmanEncodeEntry* encode = table.encode.data();
-
+    // Small grids (tables 0,1,2,3,5,6; linbits == 0): the whole cost
+    // table fits one XMM; pshufb replaces the store-to-load gather.
+    const std::size_t grid =
+        (static_cast<std::size_t>(table.max_x) + 1u) *
+        (static_cast<std::size_t>(table.max_y) + 1u);
+    const bool use_permute = grid <= 16 && table.linbits == 0;
+    __m128i vcost = _mm_setzero_si128();
+    if (use_permute) {
+        alignas(16) std::uint8_t c8[16] = {};
+        for (std::size_t k = 0; k < grid; ++k) c8[k] = encode[k].length;
+        vcost = _mm_load_si128(reinterpret_cast<const __m128i*>(c8));
+    }
+    const __m128i vbyte = _mm_set1_epi32(0xFF);
     std::size_t total_bits = 0;
     __m128i acc = _mm_setzero_si128();
     std::size_t i = 0;
@@ -341,9 +353,17 @@ compute_region_cost_sse41(
         //   SSE4.1 has no gather. We spill the index vector to a stack
         //   array and do 4 scalar lookups. The compiler typically keeps
         //   these in L1 thanks to the small encode table.
-        const GatheredLenLinbits g = scalar_gather_4(encode, idx);
-        if (!g.ok) {
-            return kImpossibleCost;
+        __m128i vlen, vlin;
+        if (use_permute) {
+            vlen = _mm_and_si128(_mm_shuffle_epi8(vcost, idx), vbyte);
+            vlin = _mm_setzero_si128();
+            const __m128i bad = _mm_cmpeq_epi32(vlen, _mm_setzero_si128());
+            if (_mm_movemask_ps(_mm_castsi128_ps(bad)) != 0)
+                return kImpossibleCost;
+        } else {
+            const GatheredLenLinbits g = scalar_gather_4(encode, idx);
+            if (!g.ok) return kImpossibleCost;
+            vlen = g.length; vlin = g.linbits;
         }
 
         // ---- 6. Sign bits ------------------------------------------------
@@ -352,7 +372,7 @@ compute_region_cost_sse41(
 
         // ---- 7. Combine: length + linbits + x_sign + y_sign --------------
         const __m128i sum = _mm_add_epi32(
-            _mm_add_epi32(g.length, g.linbits),
+            _mm_add_epi32(vlen, vlin),
             _mm_add_epi32(x_sign, y_sign));
 
         // ---- 8. Horizontal reduce ----------------------------------------

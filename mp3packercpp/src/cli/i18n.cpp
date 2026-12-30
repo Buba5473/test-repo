@@ -160,7 +160,9 @@ General options:
                       The freed bytes join the main-data region;
                       actual size reduction happens only when this
                       also removes a padding bit (<=1 byte per frame).
-  --verify            After processing, re-parse the output and
+                      Not applied by --recompress: rewriting side
+                      info requires a fresh CRC, so the field stays.
+--verify            After processing, re-parse the output and
                       verify structural lossless correctness.
 --preserve-vbri-body  When the source carries a VBRI header, re-emit
                       the raw VBRI body (patching only counts)
@@ -422,6 +424,7 @@ Exit codes:
         "  VBR header        : {}",
         "  SIMD ISA          : {}",
         "warning: --skip-existing has no effect together with --force",
+        "  Packer            : CRC {} recomputed, {} fallback, {} mdb rewritten, {} padding cleared",
 }};
 
 // ---------------------------------------------------------------------------
@@ -550,7 +553,9 @@ constexpr std::array<std::string_view, kStrCount> kRu = {{
                       Освободившиеся байты входят в область main data;
                       фактическое уменьшение размера происходит только
                       при снятии padding-бита (<=1 байт на кадр).
-  --verify            После обработки повторно разобрать выход и
+                      Не применяется в --recompress: перезапись
+                      side info требует свежего CRC, поле остаётся.
+--verify            После обработки повторно разобрать выход и
                       проверить структурную lossless-корректность.
 --preserve-vbri-body  Если исходник несёт VBRI-заголовок,
                       переиздать сырое тело VBRI (латая только
@@ -812,6 +817,7 @@ constexpr std::array<std::string_view, kStrCount> kRu = {{
         "  VBR-заголовок     : {}",
         "  SIMD ISA          : {}",
         "предупреждение: --skip-existing не действует вместе с --force",
+        "  Упаковка          : CRC {} пересчитан, {} восстановлено, {} mdb изменён, {} padding снят",
 }};
 
 static_assert(kEn.size() == kStrCount);
@@ -921,10 +927,26 @@ if (code.size() == 4) return Lang::Russian;
 const char next = code[4];
 if (next == '_' || next == '-' || next == ':' || next == '.'
 || next == ' ') return Lang::Russian;
-if (code.size() == 14
-&& (std::memcmp(code.data(), "русский", 14) == 0
-|| std::memcmp(code.data(), "Русский", 14) == 0))
-return Lang::Russian;
+if (code.size() == 14) {
+    // Case-insensitive full-word match: fold Cyrillic
+    // U+0410..U+042F to lower case, so "РУССКИЙ" and any mixed
+    // spelling are accepted, not just two hand-listed forms.
+    char folded[14];
+    for (std::size_t i = 0; i + 1 < 14; i += 2) {
+        auto b0 = static_cast<unsigned char>(code[i]);
+        auto b1 = static_cast<unsigned char>(code[i + 1]);
+        if (b0 == 0xD0 && b1 >= 0x90 && b1 <= 0x9F) {
+            b1 = static_cast<unsigned char>(b1 + 0x20);
+        } else if (b0 == 0xD0 && b1 >= 0xA0 && b1 <= 0xAF) {
+            b0 = static_cast<unsigned char>(0xD1);
+            b1 = static_cast<unsigned char>(b1 - 0x20);
+        }
+        folded[i]     = static_cast<char>(b0);
+        folded[i + 1] = static_cast<char>(b1);
+    }
+    if (std::memcmp(folded, "русский", 14) == 0)
+        return Lang::Russian;
+}
 return std::nullopt;
 }
 

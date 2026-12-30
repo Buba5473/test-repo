@@ -396,7 +396,7 @@ public:
     //
     [[nodiscard]] std::expected<void, BitrateCtrlError>
     apply(std::span<const FrameDirective> directives,
-          std::span<FrameHeader>          headers) const noexcept;
+          std::span<FrameHeader>          headers) noexcept;
 
     // -------------------------------------------------------------------
     //  Reservoir configuration adapter
@@ -491,9 +491,9 @@ private:
     //  Data members
     // -------------------------------------------------------------------
     BitrateCtrlConfig        cfg_;
-    // `apply()` is const but may increment frames_lowered;
-    // stats_ is therefore mutable.
-    mutable BitrateCtrlStats stats_{};
+    // apply() is non-const: it mutates stats_. One instance per thread;
+    // the signature makes that contract explicit.
+    BitrateCtrlStats stats_{};
 };
 
 // ============================================================================

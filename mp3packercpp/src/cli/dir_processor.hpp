@@ -206,15 +206,15 @@ struct FileResult {
     isize bytes_saved{0};
 
     /// Compression ratio (output / input). 1.0 on failure.
-    /// API extension (external use only): per-file ratio / frame_count are external diagnostics; the batch
-    /// summary aggregates bytes, not per-file ratios.
-    f64 compression_ratio{1.0};
+    /// API extension: per-file diagnostic; the batch summary aggregates
+    /// bytes, not per-file ratios.
+    MP3PACKER_API_EXTENSION f64 compression_ratio{1.0};
 
     /// Wall-clock time spent on this file.
     std::chrono::microseconds duration{0};
 
-    /// Frame count in the input.
-    usize frame_count{0};
+    /// Frame count in the input. API extension: per-file diagnostic.
+    MP3PACKER_API_EXTENSION usize frame_count{0};
 
     [[nodiscard]] constexpr bool succeeded() const noexcept {
         return status == FileStatus::Success;
@@ -623,7 +623,8 @@ private:
 
     /// Process a single file. Called from worker threads.
     [[nodiscard]] FileResult
-    process_one(const fs::path& input, const fs::path& root) noexcept;
+    process_one(const fs::path& input, const fs::path& root,
+                u32 inner_threads) noexcept;
 
     /// Общий параллельный цикл (динамический разбор работ через
     /// run_parallel_indexed), используемый `process()` и
@@ -648,12 +649,13 @@ private:
 
     // Thread-safe state shared between workers during a batch run.
     mutable std::mutex       progress_mutex_;
-    std::atomic<usize>       atomic_files_succeeded_{0};
-    std::atomic<usize>       atomic_files_failed_{0};
-    std::atomic<usize>       atomic_files_skipped_{0};
-std::atomic<usize>       atomic_files_collision_{0};
-    std::atomic<i64>       atomic_bytes_saved_{0};
-    std::atomic<usize>       atomic_consecutive_failures_{0};
+    alignas(64) std::atomic<usize> atomic_files_succeeded_{0};
+    alignas(64) std::atomic<usize> atomic_files_failed_{0};
+    alignas(64) std::atomic<usize> atomic_files_skipped_{0};
+    alignas(64) std::atomic<usize> atomic_files_collision_{0};
+    alignas(64) std::atomic<i64>   atomic_bytes_saved_{0};
+    alignas(64) std::atomic<u64>   atomic_bytes_processed_{0};
+    alignas(64) std::atomic<usize> atomic_consecutive_failures_{0};
     std::atomic<bool>        atomic_cancelled_{false};
     // True when WE latched the caller's cancel_flag from a progress
     // callback. Cleared (and the flag reset) at the next batch start so a
@@ -662,6 +664,9 @@ std::atomic<usize>       atomic_files_collision_{0};
     std::chrono::steady_clock::time_point batch_start_time_{};
     // sizes recorded by accept_file(), reused by the sort pass.
     mutable std::unordered_map<fs::path, u64> size_cache_{};
+    /// Set when the default filter could not be allocated (OOM): the
+    /// processor then accepts NOTHING instead of processing every file.
+    bool filter_install_failed_{false};
 };
 
 // ============================================================================

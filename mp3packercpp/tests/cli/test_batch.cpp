@@ -6,6 +6,7 @@
 #include <fstream>
 #include <string>
 #include "cli/dir_processor.hpp"
+#include "cli/self_test_corpus.hpp"
 using namespace mp3packer;
 using namespace mp3packer::cli;
 namespace fs = std::filesystem;
@@ -18,8 +19,16 @@ struct TempTree {
                 + std::to_string(reinterpret_cast<std::uintptr_t>(this)));
         fs::create_directories(root / "a");
         fs::create_directories(root / "b");
-        std::ofstream(root / "a" / "same.mp3") << "x";
-        std::ofstream(root / "b" / "same.mp3") << "y";
+        // Valid MPEG frames, not junk: dry-run still runs the FULL
+        // pipeline, so a 1-byte "x" legitimately fails to parse and
+        // pollutes files_failed. The test must isolate the collision
+        // (configuration error) from processing outcome.
+        const auto frame = selftest::make_frame(selftest::FrameSpec{});
+        for (const char* sub : {"a", "b"}) {
+            std::ofstream f(root / sub / "same.mp3", std::ios::binary);
+            f.write(reinterpret_cast<const char*>(frame.data()),
+                    static_cast<std::streamsize>(frame.size()));
+        }
     }
     ~TempTree() { std::error_code ec; fs::remove_all(root, ec); }
 };

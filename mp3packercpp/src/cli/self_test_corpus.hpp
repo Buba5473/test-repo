@@ -116,6 +116,14 @@ crc16_reference(u16 crc, const u8* p, usize n) noexcept
 struct FrameSpec {
     MpegVersion version{MpegVersion::Mpeg1};
     ChannelMode mode{ChannelMode::Stereo};
+    // Audio-critical header bits. mode_ext carries MS-stereo / intensity
+    // stereo for JointStereo; emphasis 2 is RESERVED and must never be
+    // emitted (make_frame() rejects it, mirroring FrameHeader::from_u32).
+    u8   mode_ext{0};
+    u8   emphasis{0};          // 0 none | 1 50/15 ms | 3 CCIT J.17
+    bool copyright{false};
+    bool original{true};
+    bool is_private{false};
     u8  bitrate_idx{9};        // 128 kbps (MPEG-1)
     u8  samplerate_idx{0};
     bool padding{false};
@@ -221,6 +229,9 @@ inline void put_quads(RawBits& out, bool use_b, u32 count, Rng& rng)
 //      18 pairs in region 0 and up to 270 in region 1, on every sample rate.
 [[nodiscard]] inline std::vector<u8> make_frame(const FrameSpec& s)
 {
+    // Reserved emphasis (2) is not a legal header; refuse to emit it so the
+    // corpus can never "verify" a frame no decoder would accept.
+    if ((s.emphasis & 3u) == 2u) return {};
     const u32 gr_n = (s.version == MpegVersion::Mpeg1) ? 2u : 1u;
     const u32 ch_n = (s.mode == ChannelMode::Mono) ? 1u : 2u;
     const u32 fb   = frame_bytes_of(s);
@@ -301,7 +312,12 @@ inline void put_quads(RawBits& out, bool use_b, u32 count, Rng& rng)
         | (static_cast<u32>(s.bitrate_idx) << 12)
         | (static_cast<u32>(s.samplerate_idx) << 10)
         | ((s.padding ? 1u : 0u) << 9)
-        | (static_cast<u32>(s.mode) << 6);
+        | ((s.is_private ? 1u : 0u) << 8)
+        | (static_cast<u32>(s.mode) << 6)
+        | ((static_cast<u32>(s.mode_ext) & 3u) << 4)
+        | ((s.copyright ? 1u : 0u) << 3)
+        | ((s.original ? 1u : 0u) << 2)
+        | (static_cast<u32>(s.emphasis) & 3u);
     out[0] = static_cast<u8>(word >> 24);
     out[1] = static_cast<u8>(word >> 16);
     out[2] = static_cast<u8>(word >> 8);
@@ -384,5 +400,40 @@ make_stream(const std::vector<FrameSpec>& specs)
     return v;
 }
 
+/// One XING/VBRI metadata frame decodes to a full silence frame in
+/// minimp3 (external decoders skip it). When the two PCM vectors differ
+/// by exactly N whole frames and that block is verifiably all-zero on
+/// the longer side, drop it so PCM identity compares AUDIO only.
+/// No-op otherwise: a real divergence still fails loudly.
+inline void drop_metadata_silence(std::vector<std::int16_t>& a,
+                                  std::vector<std::int16_t>& b,
+                                  int sample_rate, int channels) noexcept
+{
+    // Defensive guards: prevent division by zero or wild shifts on
+    // corrupted decoder output (which previously caused SEGFAULTs in
+    // the Golden test when minimp3 returned garbage sample_rate/channels).
+    if (sample_rate <= 0 || sample_rate > 96000) return;
+    if (channels <= 0 || channels > 8) return;
+    if (a.empty() || b.empty()) return;
+
+    const std::size_t spf = (sample_rate > 0 && sample_rate <= 24000)
+        ? 576u : 1152u;
+    const std::size_t ch = static_cast<std::size_t>(channels);
+    const std::size_t frame_samples = spf * ch;
+    if (frame_samples == 0 || a.size() == b.size()) return;
+    std::vector<std::int16_t>& big = (a.size() > b.size()) ? a : b;
+    const std::size_t extra = (a.size() > b.size())
+        ? a.size() - b.size() : b.size() - a.size();
+    if (extra % frame_samples != 0 || big.size() < extra) return;
+    auto all_zero = [&](std::size_t from, std::size_t to) noexcept {
+        for (std::size_t i = from; i < to; ++i)
+            if (big[i] != 0) return false;
+        return true;
+    };
+    const auto extra_off = static_cast<std::ptrdiff_t>(extra);
+    if (all_zero(0, extra)) big.erase(big.begin(), big.begin() + extra_off);
+    else if (all_zero(big.size() - extra, big.size()))
+        big.resize(big.size() - extra);
+}
 } // namespace mp3packer::cli::selftest
 #endif // MP3PACKER_CLI_SELF_TEST_CORPUS_HPP

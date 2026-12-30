@@ -35,6 +35,18 @@ option(MP3PACKER_ENABLE_ASAN
   "Instrument targets with AddressSanitizer (toolchain runtime)" OFF)
 option(MP3PACKER_ENABLE_UBSAN
   "Instrument targets with UndefinedBehaviorSanitizer (toolchain runtime)" OFF)
+option(MP3PACKER_ENABLE_TSAN
+  "Instrument targets with ThreadSanitizer (toolchain runtime)" OFF)
+
+# TSan and ASan map the same shadow address space and cannot be combined.
+if(MP3PACKER_ENABLE_TSAN AND MP3PACKER_ENABLE_ASAN)
+  message(FATAL_ERROR
+    "MP3PACKER_ENABLE_TSAN and MP3PACKER_ENABLE_ASAN are mutually "
+    "exclusive; configure two separate build directories.")
+endif()
+if(MP3PACKER_ENABLE_TSAN AND WIN32)
+  message(FATAL_ERROR "ThreadSanitizer is not available on Windows.")
+endif()
 
 # Deprecated knobs from the removed LLVM-source build: accept but ignore.
 if(DEFINED MP3PACKER_ASAN_LLVM_TAG)
@@ -50,8 +62,9 @@ endif()
 
 set(MP3PACKER_ASAN_STATUS "OFF")
 set(MP3PACKER_UBSAN_STATUS "OFF")
+set(MP3PACKER_TSAN_STATUS "OFF")
 
-if(MP3PACKER_ENABLE_ASAN OR MP3PACKER_ENABLE_UBSAN)
+if(MP3PACKER_ENABLE_ASAN OR MP3PACKER_ENABLE_UBSAN OR MP3PACKER_ENABLE_TSAN)
   if(NOT CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     message(FATAL_ERROR
       "Sanitizers require GCC or Clang "
@@ -81,6 +94,9 @@ mp3packer_bench)
   endif()
   if(MP3PACKER_ENABLE_UBSAN)
     list(APPEND _mp3packer_san_flags "undefined")
+  endif()
+  if(MP3PACKER_ENABLE_TSAN)
+    list(APPEND _mp3packer_san_flags "thread")
   endif()
   string(REPLACE ";" "," _mp3packer_san_list "${_mp3packer_san_flags}")
 
@@ -149,6 +165,9 @@ mp3packer_bench)
   endif()
   if(MP3PACKER_ENABLE_UBSAN)
     set(MP3PACKER_UBSAN_STATUS "ON (toolchain runtime)")
+  endif()
+  if(MP3PACKER_ENABLE_TSAN)
+    set(MP3PACKER_TSAN_STATUS "ON (toolchain runtime)")
   endif()
   message(STATUS
     "mp3packercpp: sanitizers enabled: ${_mp3packer_san_list}")

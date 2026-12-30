@@ -247,6 +247,11 @@ struct VbrToCbrConfig {
     std::uint32_t explicit_target_kbps{0};
 
     bool variable_padding{true};
+
+    /// Frame index this conversion starts at. The padding accumulator is
+    /// seeded from it so chunked CBR/ABR keeps the same fractional padding
+    /// phase as a whole-stream conversion (0 = start of stream).
+    std::size_t padding_frame_offset{0};
     std::size_t safety_margin{kDefaultSafetyMargin};
 
     /// Data placement policy (-r / -R semantics). Biases per-frame
@@ -330,7 +335,8 @@ select_cbr_target(const BitrateAnalysis& analysis,
 compute_padding_pattern(std::uint32_t bitrate_kbps,
                         std::uint32_t sample_rate_hz,
                         std::size_t   n,
-                        MpegVersion   version = MpegVersion::Mpeg1) noexcept;
+                        MpegVersion   version = MpegVersion::Mpeg1,
+                        std::size_t   phase_offset = 0) noexcept;
 
 // ============================================================================
 //  Diagnostic helpers
@@ -729,6 +735,7 @@ public:
         // reuse pattern) does not inherit invalidity from a prior run.
         invalid_ = false;
         inconsistent_ = false;
+        inconsistent_sr_ = false;
         has_crc_ = false;
     }
 
@@ -742,9 +749,13 @@ public:
             channel_mode_ = m.channel_mode;
             sample_rate_hz_ = m.sample_rate_hz;
             initialized_ = true;
-        } else if (m.version != version_
-                   || m.sample_rate_hz != sample_rate_hz_) {
+        } else if (m.version != version_) {
             inconsistent_ = true;
+            return;
+        } else if (m.sample_rate_hz != sample_rate_hz_) {
+            // A sample-rate change is not a version change: reporting it as
+            // one hides the real cause from the caller.
+            inconsistent_sr_ = true;
             return;
         }
         const std::uint32_t kbps = mpeg_tables::bitrate_kbps(
@@ -771,6 +782,9 @@ public:
         }
         if (inconsistent_) {
             return std::unexpected(VbrCbrError::InconsistentVersion);  // Descriptive error
+        }
+        if (inconsistent_sr_) {
+            return std::unexpected(VbrCbrError::InconsistentSampleRate);
         }
         if (count_ < 1) {
             return std::unexpected(VbrCbrError::InsufficientFrames);  // Descriptive error
@@ -822,6 +836,7 @@ private:
     bool          initialized_{false};
     bool          invalid_{false};
     bool          inconsistent_{false};
+    bool          inconsistent_sr_{false};
     bool          has_crc_{false};
 };
 
@@ -932,7 +947,8 @@ convert_with_analysis(
     if (cfg_.variable_padding) {
         const auto pad_bool = compute_padding_pattern(
             target_kbps, analysis.sample_rate_hz,
-            measurements.size(), analysis.version);
+            measurements.size(), analysis.version,
+            cfg_.padding_frame_offset);
         for (std::size_t i = 0; i < pad_bool.size(); ++i) {
             if (cfg_.target_mode == VbrToCbrConfig::TargetMode::Abr
                 && idx_per_frame[i] > target_idx) {

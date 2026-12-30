@@ -221,16 +221,7 @@ BitrateController::compute(
         // Only force "all padded" when at least one frame truly
         // requires it; otherwise strip the occasional padded frame.
         const bool uniform = any_required;
-        usize changed = 0;
-        for (auto& d : directives) {
-            if (d.padding != uniform) {
-                d.padding = uniform;
-                ++changed;
-            }
-        }
-        if (changed > 0) {
-            // Padding accounting happens once, after the post-pass.
-        }
+        for (auto& d : directives) d.padding = uniform;
     }
 
     // Single final padding accounting (no double count with the post-pass).
@@ -250,7 +241,7 @@ BitrateController::compute(
 std::expected<void, BitrateCtrlError>
 BitrateController::apply(
     std::span<const FrameDirective> directives,
-    std::span<FrameHeader>          headers) const noexcept
+    std::span<FrameHeader>          headers) noexcept
 {
     if (directives.size() != headers.size()) {
         return std::unexpected(BitrateCtrlError::SizeMismatch);

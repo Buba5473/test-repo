@@ -318,8 +318,7 @@ max_tables_per_batch(Isa isa) noexcept
 namespace detail {
 /// ISA used for kernel selection.
 /// Release: cached once. Debug: uncached, so testing::force_isa() takes
-/// effect immediately (the old unconditional static cache froze the ISA
-/// on first call, making every cross-ISA test compare a path to itself).
+/// effect immediately and cross-ISA tests exercise distinct kernels.
 [[nodiscard]] inline Isa dispatch_isa() noexcept
 {
 #ifdef NDEBUG

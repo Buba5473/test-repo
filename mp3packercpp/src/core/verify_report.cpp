@@ -107,6 +107,8 @@ std::string consume_verify_detail(std::string msg) {
 
 PcmDiff pcm_diff(const short* a, std::size_t na, const short* b, std::size_t nb) noexcept {
     PcmDiff d; d.n_a = na; d.n_b = nb;
+    // Guard against null pointers from empty vectors (data() can be null).
+    if (a == nullptr || b == nullptr || na == 0 || nb == 0) return d;
     const std::size_t n = na < nb ? na : nb;
     for (std::size_t i = 0; i < n; ++i) {
         if (a[i] != b[i]) { d.first = i; d.va = a[i]; d.vb = b[i]; break; }
@@ -115,11 +117,12 @@ PcmDiff pcm_diff(const short* a, std::size_t na, const short* b, std::size_t nb)
 }
 
 std::size_t format_pcm_diff(const PcmDiff& d, unsigned channels,
-unsigned samples_per_frame,
-char* buf, std::size_t cap) noexcept {
+                            unsigned samples_per_frame,
+                            char* buf, std::size_t cap) noexcept {
     if (buf == nullptr || cap == 0) return 0;
     Appender a{buf, buf + cap - 1};
-    const unsigned ch = channels != 0 ? channels : 1u;
+    // Guard against zero or absurd channels (would cause division by zero below).
+    const unsigned ch = (channels != 0 && channels <= 8) ? channels : 2u;
     a.sv("PCM mismatch: samples "); a.u(d.n_a);
     a.sv(" vs "); a.u(d.n_b);
     a.sv(" (delta ");

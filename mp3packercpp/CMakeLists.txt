@@ -611,9 +611,17 @@ if(MP3PACKER_BUILD_CLI)
     #  GCC library directory (which is on the linker path for MinGW /
     #  Linux). If not found, the check below aborts the configure step
     #  with a clear message rather than failing at link time.
+    # Invalidate cached experimental-library paths when the compiler changes:
+    # a stale STDCXXEXP_LIBRARY from another GCC version breaks std::print links.
+    set(_mp3packer_cxx_sig "${CMAKE_CXX_COMPILER_ID}-${CMAKE_CXX_COMPILER_VERSION}")
+    if(DEFINED MP3PACKER_CXX_SIG AND NOT MP3PACKER_CXX_SIG STREQUAL _mp3packer_cxx_sig)
+        unset(STDCXXEXP_LIBRARY CACHE)
+        unset(CXXEXP_LIBRARY CACHE)
+    endif()
+    set(MP3PACKER_CXX_SIG "${_mp3packer_cxx_sig}" CACHE INTERNAL "")
     if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-       AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "14")
-        find_library(STDCXXEXP_LIBRARY
+        AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL "14")
+    find_library(STDCXXEXP_LIBRARY
             NAMES stdc++exp
             DOC "GCC experimental C++23 library (std::print runtime)")
         if(NOT STDCXXEXP_LIBRARY)
@@ -921,6 +929,11 @@ include(CPack)
 if(MP3PACKER_BUILD_TESTS AND MP3PACKER_BUILD_CLI AND TARGET mp3packer)
 add_test(NAME self-test COMMAND mp3packer --self-test --depth quick)
 set_tests_properties(self-test PROPERTIES LABELS "core")
+if(UNIX)
+    add_test(NAME hygiene.single_minimp3_impl
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check_single_definition.sh")
+    set_tests_properties(hygiene.single_minimp3_impl PROPERTIES LABELS "unit")
+endif()
 endif()
 if(MP3PACKER_BUILD_TESTS AND UNIX AND MP3PACKER_BUILD_CLI)
     # Integration scripts (require lame/ffmpeg/mpg123/mp3val;
@@ -1039,6 +1052,7 @@ message(STATUS "  AVX2            : ${MP3PACKER_ENABLE_AVX2}")
 message(STATUS "  AVX-512         : ${MP3PACKER_ENABLE_AVX512}")
 message(STATUS "  ASan            : ${MP3PACKER_ASAN_STATUS}")
 message(STATUS "  UBSan           : ${MP3PACKER_UBSAN_STATUS}")
+message(STATUS "  TSan            : ${MP3PACKER_TSAN_STATUS}")
 message(STATUS "  PGO             : ${MP3PACKER_ENABLE_PGO}")
 message(STATUS "  Static runtime  : ${MP3PACKER_STATIC_RUNTIME}")
 message(STATUS "  Build CLI       : ${MP3PACKER_BUILD_CLI}")

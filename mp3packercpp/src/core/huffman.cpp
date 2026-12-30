@@ -92,8 +92,8 @@ decode_big_values(BitReader&   reader,
 // ---------------------------------------------------------------------------
 //  count1 sign decoding — ONE reader-based implementation
 // ---------------------------------------------------------------------------
-//  decode_count1() and the two BitReader fallbacks inside
-//  decode_count1_batched() carried three identical sign lambdas.
+//  decode_count1() and the BitReader fallbacks inside
+//  decode_count1_batched() share this reader-based implementation.
 //  The 32-bit-window path in the batched fast loop stays separate: it
 //  reads from a peeked window, not from the reader.
 // ---------------------------------------------------------------------------
@@ -487,105 +487,33 @@ encode_big_values_batched(BitWriter& writer,
     }
     const HuffmanTable& table = get_huffman_table(table_index);
     const std::size_t start = writer.bit_position();
-
     std::uint64_t accum = 0;
-    int accum_bits = 0;
-    auto flush = [&]() {
-        if (accum_bits > 0) {
-            // accum holds the bit sequence right-aligned (low bits
-            // hold the most recently ORed code). BitWriter::write()
-            // consumes the low `accum_bits` bits directly.
-            writer.write(static_cast<std::uint32_t>(accum),
-                         static_cast<std::uint32_t>(accum_bits));
+    std::uint32_t accum_bits = 0;
+    auto flush = [&]() noexcept {
+        if (accum_bits != 0) {
+            writer.write(static_cast<std::uint32_t>(accum), accum_bits);
             accum = 0;
             accum_bits = 0;
         }
     };
-
     for (const QuantPair& p : pairs) {
-        const std::uint32_t ax = p.abs_x();
-        const std::uint32_t ay = p.abs_y();
-        // Linbits tables (16..31) encode values up to
-        // max_x + (1<<linbits)-1 via an escape code. Honour the
-        // true range so that any region that picked a linbits
-        // table via cost estimation can be packed.
-        const std::uint32_t ext_x = huffman_ext_max(table.linbits);
-const std::uint32_t ext_y = ext_x;
-        if (ax > static_cast<std::uint32_t>(table.max_x) + ext_x
-            || ay > static_cast<std::uint32_t>(table.max_y) + ext_y)
-        {
-            return std::unexpected(HuffmanError::ValueOutOfRange);
-        }
-        // Escape triggers for values >= max_x (see bit_cost() and
-        // encode_pair()), not only for == max_x.
-        const std::size_t idx = huffman_flat_index(table, ax, ay);
-        if (idx >= table.encode.size()) {
-            return std::unexpected(HuffmanError::ValueOutOfRange);
-        }
-        const HuffmanEncodeEntry& e = table.encode[idx];
-        if (e.length == 0) {
-            return std::unexpected(HuffmanError::InvalidCode);
-        }
-
-        int width = e.length;
-        if (table.linbits > 0 && ax >= table.max_x)
-            width += table.linbits;
-        if (table.linbits > 0 && ay >= table.max_y)
-            width += table.linbits;
-        if (ax != 0) width += 1;
-        if (ay != 0) width += 1;
-
-        // A single symbol's width (code + linbits×2 + sign×2) can
-        // exceed 32 bits (up to 47 for table 15/13 escapes). The
-        // accumulator is 32 bits, so symbols that don't fit are
-        // written directly (each individual writer.write() call is
-        // <= 19 bits). Shrinking the flush threshold from 64 to 32
-        // keeps accum_bits <= 32 at every flush site.
-        if (accum_bits + width > 32) {
-            flush();
-        }
-
-        if (width > 32) {
-            // Direct emission: each component fits in 32 bits.
-            writer.write(e.code, e.length);
-            if (table.linbits > 0 && ax >= table.max_x)
-                writer.write(ax - table.max_x, table.linbits);
-            if (ax != 0) writer.write_bit(p.x < 0 ? 1u : 0u);
-            if (table.linbits > 0 && ay >= table.max_y)
-                writer.write(ay - table.max_y, table.linbits);
-            if (ay != 0) writer.write_bit(p.y < 0 ? 1u : 0u);
+        // Bit layout comes from the SAME helper encode_pair() uses; only
+        // the buffering differs here.
+        const auto sym = detail::huffman_symbol_bits(table, p);
+        if (!sym.ok) return std::unexpected(sym.error);
+        if (accum_bits + sym.width > 32u) flush();
+        if (sym.width > 32u) {
+            writer.write(static_cast<std::uint32_t>(sym.bits >> 32),
+                         sym.width - 32u);
+            writer.write(static_cast<std::uint32_t>(sym.bits), 32u);
         } else {
-            // After flush, accum_bits == 0 and width <= 32, so
-            // accum_bits + width <= 32 at every step.
-            accum = (accum << e.length) | e.code;
-            accum_bits += e.length;
-            if (table.linbits > 0 && ax >= table.max_x) {
-                accum = (accum << table.linbits)
-                      | (ax - table.max_x);
-                accum_bits += table.linbits;
-            }
-            if (ax != 0) {
-                accum = (accum << 1) | (p.x < 0 ? 1u : 0u);
-                accum_bits += 1;
-            }
-            if (table.linbits > 0 && ay >= table.max_y) {
-                accum = (accum << table.linbits)
-                      | (ay - table.max_y);
-                accum_bits += table.linbits;
-            }
-            if (ay != 0) {
-                accum = (accum << 1) | (p.y < 0 ? 1u : 0u);
-                accum_bits += 1;
-            }
+            accum = (accum << sym.width) | sym.bits;
+            accum_bits += sym.width;
         }
-        if (!writer.ok()) {
-            return std::unexpected(writer.error());
-        }
+        if (!writer.ok()) return std::unexpected(writer.error());
     }
     flush();
-    if (!writer.ok()) {
-        return std::unexpected(writer.error());
-    }
+    if (!writer.ok()) return std::unexpected(writer.error());
     return writer.bit_position() - start;
 }
 
@@ -639,6 +567,8 @@ cost_cfg_equal(const RecompressionConfig& a,
                const RecompressionConfig& b) noexcept {
     return a.brute_force         == b.brute_force
         && a.keep_original_table == b.keep_original_table
+                && a.switch_count1_table == b.switch_count1_table
+                        && a.switch_big_values_table == b.switch_big_values_table
         && a.use_simd            == b.use_simd
         && a.max_candidates      == b.max_candidates
         && a.min_savings         == b.min_savings
@@ -790,7 +720,29 @@ std::array<u32, 16 * 16>& pruning_mask() noexcept {
 
 } // anonymous namespace
 
-std::span<const std::uint8_t>
+namespace {
+// Admissible per-table lower bounds for brute-force pruning:
+// cost(t) >= zeros*zero_cost + nonzeros*min_len + sign_bits, because
+// sign bits are table-independent and escape linbits >= 0.
+struct TableCostBounds { std::uint8_t min_len; std::uint8_t zero_cost; };
+std::array<TableCostBounds, 32>& table_cost_bounds() noexcept {
+    static std::array<TableCostBounds, 32> b{};
+    static std::once_flag flag;
+    std::call_once(flag, [] {
+        for (std::uint32_t i = 0; i < 32; ++i) {
+            const auto& t = get_huffman_table(static_cast<std::uint8_t>(i));
+            std::uint8_t mn = 0xFF;
+            for (const auto& e : t.encode)
+                if (e.length != 0 && e.length < mn) mn = e.length;
+            b[i] = { mn == 0xFF ? std::uint8_t{0} : mn,
+                     t.encode.empty() ? std::uint8_t{0} : t.encode[0].length };
+        }
+    });
+    return b;
+}
+} // anonymous namespace
+
+CandidateList
 candidate_tables_for(std::span<const QuantPair> pairs) noexcept
 {
     // Track the *true* maximum: linbits tables encode beyond max_x
@@ -806,8 +758,7 @@ candidate_tables_for(std::span<const QuantPair> pairs) noexcept
 
     u32 mask = pruning_mask()[mx * 16 + my];
 
-    thread_local std::array<std::uint8_t, kNumHuffmanTables> buf;
-    std::size_t n = 0;
+    CandidateList out;
     while (mask != 0u) {
             const std::uint32_t i =
                 static_cast<std::uint32_t>(std::countr_zero(mask));
@@ -818,9 +769,9 @@ candidate_tables_for(std::span<const QuantPair> pairs) noexcept
         const std::uint32_t ext = huffman_ext_max(t.linbits);
         if (mx_true > static_cast<std::uint32_t>(t.max_x) + ext) continue;
         if (my_true > static_cast<std::uint32_t>(t.max_y) + ext) continue;
-        buf[n++] = static_cast<std::uint8_t>(i);
+        out.ids[out.count++] = static_cast<std::uint8_t>(i);
     }
-    return std::span<const std::uint8_t>{ buf.data(), n };
+    return out;
 }
 
 // ============================================================================
@@ -846,11 +797,11 @@ HuffmanRecompressor::recompress_region(
         return res;
     }
 
-    if (cfg_.keep_original_table) {
-        res.best_table = original_table;
-        res.best_bits  = res.original_bits;
-        return res;
-    }
+    if (cfg_.keep_original_table || !cfg_.switch_big_values_table) {
+            res.best_table = original_table;
+            res.best_bits  = res.original_bits;
+            return res;
+        }
 
     // Content-addressed memo: identical (pairs, table, cfg) => identical
     // result, including the verify_round_trip outcome computed below.
@@ -911,29 +862,51 @@ HuffmanRecompressor::recompress_region(
         // of impossible tables are never loaded or gathered. Exhaustive semantics
         // are preserved: every feasible table is still evaluated.
         const auto candidates = candidate_tables_for(pairs);
-        for (std::size_t base = 0; base < candidates.size(); base += batch_size)
-        {
-            const std::size_t n = std::min(batch_size, candidates.size() - base);
-            for (std::size_t k = 0; k < n; ++k) {
-                const auto* t = &get_huffman_table(candidates[base + k]);
+        usize zero_pairs = 0, sign_total = 0;
+        for (const auto& p : pairs) {
+            if (p.is_zero()) ++zero_pairs;
+            sign_total += static_cast<usize>(p.x != 0)
+                        + static_cast<usize>(p.y != 0);
+        }
+        const auto& bounds = table_cost_bounds();
+        auto lower_bound = [&](std::uint8_t t) noexcept -> std::size_t {
+            const auto& bd = bounds[t];
+            return zero_pairs * bd.zero_cost
+                 + (pairs.size() - zero_pairs) * bd.min_len + sign_total;
+        };
+        // Skipping bound >= best preserves the exhaustive result AND
+        // the earliest-table tie-break (replacement requires strict <).
+        std::array<std::uint8_t, 8> sel{};
+        std::size_t sel_n = 0;
+        auto flush_batch = [&]() noexcept {
+            for (std::size_t k = 0; k < sel_n; ++k) {
+                const auto* t = &get_huffman_table(sel[k]);
                 tbl_ptrs[k] = t->encode.empty() ? nullptr : t;
             }
             const std::uint8_t local_idx = cfg_.use_simd
                 ? simd::dispatch::compute_region_cost_batch(
-                      pairs,
-                      std::span<const HuffmanTable*>{tbl_ptrs.data(), n},
-                      std::span<std::size_t>{tbl_costs.data(), n})
+                    pairs,
+                    std::span<const HuffmanTable*>{tbl_ptrs.data(), sel_n},
+                    std::span<std::size_t>{tbl_costs.data(), sel_n})
                 : compute_region_cost_batch_scalar(
-                      pairs,
-                      std::span<const HuffmanTable*>{tbl_ptrs.data(), n},
-                      std::span<std::size_t>{tbl_costs.data(), n});
+                    pairs,
+                    std::span<const HuffmanTable*>{tbl_ptrs.data(), sel_n},
+                    std::span<std::size_t>{tbl_costs.data(), sel_n});
             if (local_idx != kInvalidTable
                 && tbl_costs[local_idx] < res.best_bits)
             {
                 res.best_bits  = tbl_costs[local_idx];
-                res.best_table = candidates[base + local_idx];
+                res.best_table = sel[local_idx];
             }
+            sel_n = 0;
+        };
+        for (std::size_t ci = 0; ci < candidates.count; ++ci) {
+            const std::uint8_t t = candidates.ids[ci];
+            if (lower_bound(t) >= res.best_bits) continue;
+            sel[sel_n++] = t;
+            if (sel_n == batch_size) flush_batch();
         }
+        if (sel_n != 0) flush_batch();
         } else {
         // Non-brute-force path: consult the candidate mask, then
         // cap the list to RecompressionConfig::max_candidates when
@@ -942,11 +915,11 @@ HuffmanRecompressor::recompress_region(
         const auto candidates = candidate_tables_for(pairs);
         const std::size_t limit =
             (cfg_.max_candidates > 0)
-                ? std::min<std::size_t>(candidates.size(),
+                ? std::min<std::size_t>(candidates.count,
                                         cfg_.max_candidates)
-                : candidates.size();
+                : candidates.count;
         for (std::size_t ci = 0; ci < limit; ++ci) {
-            try_table(candidates[ci]);
+            try_table(candidates.ids[ci]);
         }
     }
 
@@ -1028,13 +1001,12 @@ HuffmanRecompressor::recompress_count1(
 
     res.original_bits = original_uses_table_b ? cost_b : cost_a;
 
-    if (cfg_.keep_original_table) {
-        res.best_table = res.original_table;
-        res.best_bits  = res.original_bits;
-        return res;
-    }
-
-    if (cost_a <= cost_b) {
+    if (cfg_.keep_original_table || !cfg_.switch_count1_table) {
+            res.best_table = res.original_table;
+            res.best_bits  = res.original_bits;
+            return res;
+        }
+        if (cost_a <= cost_b) {
         res.best_table = kCount1TableA;
         res.best_bits  = cost_a;
     } else {

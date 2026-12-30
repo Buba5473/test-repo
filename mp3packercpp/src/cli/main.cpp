@@ -198,11 +198,15 @@ void print_version(int verbosity)
 [[nodiscard]] inline bool
 is_null_output_path(const fs::path& p) noexcept
 {
+    try {
     namespace upath = mp3packer::platform::upath;
     const std::string s = upath::to_utf8_string(p);
 return upath::ascii_iequals(s, "nul")
     || upath::ascii_iequals(s, "nul:")
-    || s == "/dev/null";
+        || s == "/dev/null";
+    } catch (...) {  // mp3packer-patch:cli-null-output-probe-guard
+        return false;
+    }
 }
 
 [[nodiscard]] inline mp3packer::core::file_io::WriteResult
@@ -310,18 +314,26 @@ private:
             : 0.0;
 
         if (is_tty_) {
-            std::print("\r[{: >3}%] {}/{} frames  "
+            // Two stages report progress; map each onto its half of a
+            // single 0..100% bar and name the stage.
+            const u32 pct = info.frame_count > 0
+                ? static_cast<u32>((info.frame_index * 100u)
+                                   / info.frame_count)
+                : 0u;
+            u32 overall = pct;
+            if (info.stage == "recompressing") overall = pct / 2u;
+            else if (info.stage == "packing")  overall = 50u + pct / 2u;
+            std::print("\r[{: >3}%] {:<12} {}/{} frames  "
                        "ratio {:.3f}  {:.1f}s elapsed{}",
-                info.frame_count > 0
-                    ? (info.frame_index * 100u) / info.frame_count
-                    : 0,
-                info.frame_index,
-                info.frame_count,
-                info.compression_ratio,
-                elapsed_s,
-                info.eta.has_value()
-                    ? std::format("  ETA {:.1f}s", eta_s)
-                    : std::string{});
+                       overall,
+                       info.stage,
+                       info.frame_index,
+                       info.frame_count,
+                       info.compression_ratio,
+                       elapsed_s,
+                       info.eta.has_value()
+                           ? std::format("  ETA {:.1f}s", eta_s)
+                           : std::string{});
             std::fflush(stdout);
         } else {
             std::print("[{}] {}/{} frames, ratio {:.3f}, {:.1f}s",
@@ -747,7 +759,10 @@ void print_analysis(const OptimizeStats& stats, const CliOptions& cli)
         std::print("{}\n", i18n::trf(i18n::Str::MsgDiagVbrHeader,
                    to_string(dc.vbr_header_type)));
         std::print("{}\n", i18n::trf(i18n::Str::MsgDiagIsa,
-                   simd::to_string(simd::detect_isa())));
+            simd::to_string(simd::detect_isa())));
+        std::print("{}\n", i18n::trf(i18n::Str::MsgDiagPacker,
+            stats.crc_recomputed, stats.crc_fallback_computed,
+            stats.mdb_rewritten, stats.padding_bits_removed));
     }
 
     std::print("\n");

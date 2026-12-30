@@ -280,7 +280,8 @@ std::vector<bool>
 compute_padding_pattern(std::uint32_t bitrate_kbps,
                         std::uint32_t sample_rate_hz,
                         std::size_t   n,
-                        MpegVersion   version) noexcept
+                        MpegVersion   version,
+                        std::size_t   phase_offset) noexcept
 {
     if (n == 0) return {};
     if (bitrate_kbps == 0 || sample_rate_hz == 0) {
@@ -291,7 +292,10 @@ compute_padding_pattern(std::uint32_t bitrate_kbps,
     std::vector<bool> pattern;
     try { pattern.assign(n, false); } catch (...) { return {}; }
     if (pf.frac == 0) return pattern;
-    std::uint64_t accum = 0;
+    // Continue the fractional-bitrate accumulator across chunk boundaries:
+    // restarting it per chunk drifts the achieved average bitrate.
+    std::uint64_t accum =
+        (pf.frac * (phase_offset % pf.denominator)) % pf.denominator;
     for (std::size_t i = 0; i < n; ++i) {
         accum += pf.frac;
         if (accum >= pf.denominator) {

@@ -143,7 +143,7 @@ inline constexpr std::size_t kImpossibleCost =
 // No #if needed: when kernels are absent, MP3PACKER_DEFINE_SIMD_FALLBACKS
 // provides same-named scalar shims, and dispatch_isa() can never select
 // an ISA the binary lacks.
-#define MP3PACKER_DEFINE_HUFFMAN_DISPATCH(NS, ISAENUM, MINPAIRS, SUFFIX)        \
+#define MP3PACKER_DEFINE_HUFFMAN_DISPATCH(NS, ISAENUM, MINPAIRS, SUFFIX, BATCHMIN) \
 namespace dispatch::NS {                                                        \
 [[nodiscard]] inline std::size_t                                                \
 compute_region_cost(std::span<const core::QuantPair> pairs,                     \
@@ -160,7 +160,7 @@ compute_region_cost_batch(std::span<const core::QuantPair>     pairs,           
                           std::span<const core::HuffmanTable*> tables,          \
                           std::span<std::size_t>               out_costs) noexcept \
 {                                                                               \
-    if (pairs.size() >= (MINPAIRS) && tables.size() > 1                         \
+    if (pairs.size() >= (BATCHMIN) && tables.size() > 1                        \
         && simd::detail::dispatch_isa() >= Isa::ISAENUM) {                      \
         return compute_region_cost_##SUFFIX##_batch(pairs, tables, out_costs);  \
     }                                                                           \

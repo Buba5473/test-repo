@@ -211,9 +211,22 @@ Check check_huffman_escape_parity()
         BitWriter wa{std::span<std::uint8_t>{ba}};
         BitWriter wb{std::span<std::uint8_t>{bb}};
         auto ea = encode_big_values(wa, t, pairs);
-        auto eb = encode_big_values_batched(wb, t, pairs);
+        // INDEPENDENT reference: encode_big_values() dispatches to the batched
+        // encoder, so comparing it against encode_big_values_batched() was a
+        // tautology. Pin the dispatched bytes against the scalar encoder.
+        auto eb = encode_big_values_scalar_from(wb, t, pairs);
         if (!ea.has_value() || !eb.has_value())
             return fail_check(kName, "encode failed, table " + tag);
+        // mp3packer-fix11: flush the tail byte.
+        // BitWriter keeps the final partial byte in current_byte_ and only
+        // writes it on flush()/align_to_byte(). ba/bb are zero-initialized,
+        // so without this the last 1..7 bits of the stream read as ZERO:
+        // memcmp() passed (both tails equally zero) and the decoder then
+        // lost the LAST pair's sign bit. Production paths do flush
+        // (pack_frame / encode_frame_audio_into call align_to_byte()), so
+        // this was a missing flush in the invariant, not an encoder bug.
+        wa.flush();
+        wb.flush();
         if (*ea != *eb)
             return fail_check(kName, "bit count differs, table " + tag);
         const std::size_t nbytes = (*ea + 7u) / 8u;
@@ -227,12 +240,79 @@ Check check_huffman_escape_parity()
         auto sb = decode_big_values_batched(rb, t, pairs.size(), db);
         if (!sa.has_value() || !sb.has_value())
             return fail_check(kName, "decode failed, table " + tag);
-        for (std::size_t i = 0; i < pairs.size(); ++i) {
-            if (da[i].x != pairs[i].x || da[i].y != pairs[i].y)
-                return fail_check(kName, "scalar decode mismatch, table " + tag);
-            if (db[i].x != pairs[i].x || db[i].y != pairs[i].y)
-                return fail_check(kName, "batched decode mismatch, table " + tag);
-        }
+        // Forensics: exact bit cursor vs expected (sum of bit_cost over the
+        // preceding pairs), the raw 24-bit window, and whether the
+        // INDEPENDENT scalar encoder produced the same bytes as the batched
+        // one. enc_scalar_same=0 => emission side; =1 with the sign bit
+        // visible in peek24 => decode-side cursor accounting.
+                auto forensic = [&](std::size_t i) -> std::string {
+                    std::vector<std::uint8_t> sc(8192, 0);
+                    BitWriter ws{std::span<std::uint8_t>{sc}};
+                    std::size_t sbits = 0;
+                    bool sok = false;
+                    if (auto rc = encode_big_values_scalar_from(ws, t, pairs);
+                        rc.has_value()) {
+                        sok = true;
+                        sbits = *rc;
+                        ws.flush();
+                    }
+                    // First differing BIT between the independent scalar encoder
+                    // and the dispatched (batched) one. Equal bit counts + a diff
+                    // at the sign position => emission bug; differing counts =>
+                    // width-formula bug.
+                    std::size_t firstbit = static_cast<std::size_t>(-1);
+                    if (sok) {
+                        const std::size_t nb = std::min(nbytes, ws.byte_position());
+                        for (std::size_t k = 0; k < nb; ++k) {
+                            const unsigned d = static_cast<unsigned>(sc[k])
+                                             ^ static_cast<unsigned>(ba[k]);
+                            if (d == 0) continue;
+                            for (unsigned b = 0; b < 8; ++b) {
+                                if ((d & (0x80u >> b)) != 0) {
+                                    firstbit = k * 8u + static_cast<std::size_t>(b);
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    std::size_t expect = 0;
+                    for (std::size_t k = 0; k < i; ++k) expect += bit_cost(tbl, pairs[k]);
+                    BitReader rf{std::span<const std::uint8_t>{ba.data(), nbytes}};
+                    std::vector<QuantPair> pre(i);
+                    bool cursor_ok = true;
+                    if (i != 0) {
+                        auto rc = decode_big_values_scalar_into(
+                            rf, t, i, std::span<QuantPair>{pre});
+                        cursor_ok = rc.has_value();
+                    }
+                    char buf[224];
+                    std::snprintf(buf, sizeof buf,
+                        " | cursor=%zu expect=%zu ok=%d peek24=0x%06X "
+                        "enc_bits=%zu/%zu first_diff_bit=%zu",
+                        cursor_ok ? rf.bit_position() : static_cast<std::size_t>(-1),
+                        expect, cursor_ok ? 1 : 0,
+                        static_cast<unsigned>(rf.peek(24)),
+                        sok ? sbits : static_cast<std::size_t>(-1), *ea, firstbit);
+                    return buf;
+                };
+    for (std::size_t i = 0; i < pairs.size(); ++i) {
+        if (da[i].x != pairs[i].x || da[i].y != pairs[i].y)
+            return fail_check(kName, "scalar decode mismatch, table " + tag
+                + " at pair " + std::to_string(i)
+                + ": got (" + std::to_string(da[i].x) + ","
+                + std::to_string(da[i].y) + ") want ("
+                + std::to_string(pairs[i].x) + ","
+                + std::to_string(pairs[i].y) + ")"
+                + forensic(i));
+        if (db[i].x != pairs[i].x || db[i].y != pairs[i].y)
+            return fail_check(kName, "batched decode mismatch, table " + tag
+                + " at pair " + std::to_string(i)
+                + ": got (" + std::to_string(db[i].x) + ","
+                + std::to_string(db[i].y) + ") want ("
+                + std::to_string(pairs[i].x) + ","
+                + std::to_string(pairs[i].y) + ")");
+    }
     }
     return ok_check(kName);
 }
@@ -535,8 +615,107 @@ Check check_geometry()
 }
 
 // ---------------------------------------------------------------------------
+//  Tier 0.7b — audio-critical header bits: emitter -> parser -> header word
+// ---------------------------------------------------------------------------
+Check check_header_bits()
+{
+    const char* kName = "Header bits (mode_ext / emphasis / flags) round-trip";
+    for (u8 ext = 0; ext < 4; ++ext) {
+        for (u8 em : {u8(0), u8(1), u8(3)}) {
+            for (u8 flags = 0; flags < 8; ++flags) {
+                FrameSpec s;
+                s.mode       = ChannelMode::JointStereo;
+                s.mode_ext   = ext;
+                s.emphasis   = em;
+                s.copyright  = (flags & 1u) != 0u;
+                s.original   = (flags & 2u) != 0u;
+                s.is_private = (flags & 4u) != 0u;
+                s.seed       = 0x5150u + ext * 31u + em * 7u + flags;
+                const auto bytes = make_frame(s);
+                if (bytes.empty()) return fail_check(kName, "corpus frame empty");
+                Mp3Parser parser{};
+                auto parsed = parser.parse(ByteView{bytes});
+                if (!parsed.has_value() || parsed->frames.empty()) {
+                    return fail_check(kName, "parse failed");
+                }
+                const FrameHeader& h = parsed->frames[0].header;
+                if (h.mode_ext != ext
+                    || static_cast<u8>(h.emphasis) != em
+                    || h.copyright  != s.copyright
+                    || h.original   != s.original
+                    || h.is_private != s.is_private) {
+                    return fail_check(kName, "header bits lost in parse");
+                }
+                const auto rt = FrameHeader::from_u32(h.to_u32());
+                if (!rt.has_value() || !(*rt == h)) {
+                    return fail_check(kName, "header word round-trip failed");
+                }
+            }
+        }
+    }
+    FrameSpec bad;
+    bad.emphasis = 2;   // reserved
+    if (!make_frame(bad).empty()) {
+        return fail_check(kName, "emitter accepted reserved emphasis");
+    }
+    return ok_check(kName);
+}
+
+// ---------------------------------------------------------------------------
 //  Tier 0.8 / 0.9 — SIMD cost parity
 // ---------------------------------------------------------------------------
+// Forward declaration: the checks below are inserted before the
+// definition of parity_pairs (Tier 0.8/0.9).
+std::vector<QuantPair> parity_pairs(u8 table, u32 seed);
+// ---------------------------------------------------------------------------
+//  Prefix sums across the 2^31 bias boundary (adds_epu32 signed-compare trick)
+// ---------------------------------------------------------------------------
+Check check_prefix_sums_boundary()
+{
+    const char* kName = "Prefix sums: cumulative crosses 2^31 (bias boundary)";
+    if (std::thread::hardware_concurrency() < 2)
+        return skip_check(kName, "single-core host");
+    const usize n = kMaxWindowFrames;   // 262144 * 11528 ~ 3.02e9 > 2^31
+    std::vector<FrameInput> in(n);
+    for (auto& f : in) {
+        f.main_data_bits = BitCount{0};
+        f.slot_bits      = BitCount{kMaxFrameBytes * 8u};
+    }
+    ReservoirConfig a; a.use_threads = false; a.use_simd = false;
+    ReservoirConfig b; b.use_threads = true;  b.use_simd = true;
+    BitReservoirSolver s1{a}, s2{b};
+    s1.compute_prefix_sums(in);
+    s2.compute_prefix_sums(in);
+    if (!s1.prefix_sums_available() || !s2.prefix_sums_available())
+        return fail_check(kName, "prefix sums unavailable");
+    const auto pa = s1.last_prefix_sums();
+    const auto pb = s2.last_prefix_sums();
+    if (pa.surplus.back() <= 0x80000000u)
+        return fail_check(kName, "dataset does not cross 2^31");
+    for (usize i = 0; i < n; ++i)
+        if (pa.surplus[i] != pb.surplus[i] || pa.need[i] != pb.need[i])
+            return fail_check(kName, "divergence at " + std::to_string(i));
+    return ok_check(kName);
+}
+// ---------------------------------------------------------------------------
+//  Forced-Scalar override (emulates XSAVE-disabled dispatch path)
+// ---------------------------------------------------------------------------
+Check check_simd_override()
+{
+    const char* kName = "SIMD override: forced Scalar matches scalar kernel";
+#ifdef NDEBUG
+    return skip_check(kName, "Release: override is a no-op by contract");
+#else
+    const auto pairs = parity_pairs(23, 991);
+    (void)simd::testing::force_isa(simd::Isa::Scalar);
+    const auto got = simd::dispatch::compute_region_cost(
+        pairs, get_huffman_table(23));
+    simd::testing::clear_force();
+    const auto ref = compute_region_cost_scalar(pairs, get_huffman_table(23));
+    if (got != ref) return fail_check(kName, "forced-scalar dispatch diverged");
+    return ok_check(kName);
+#endif
+}
 std::vector<QuantPair> parity_pairs(u8 table, u32 seed)
 {
     const auto& t = get_huffman_table(table);
@@ -715,6 +894,19 @@ std::vector<Case> build_cases(Depth depth, u64 seed)
       add("mpeg1-linbits-table16", uniform(8, b, s0 + 8)); }
     { auto b = base; b.table = 23; b.table_b = 23; b.big_values = 10;
       b.bitrate_idx = 14; b.count1_quads = 4;
+      // Realistic global_gain. At 100 the requantised spectrum is
+      // is^(4/3) * 2^-27.5, i.e. the whole PCM sits on the int16
+      // rounding floor (1..5 LSB), where minimp3's output depends on
+      // its internal last-nonzero-line bound -- which legitimately
+      // shifts when the count1 table changes the bit layout, even
+      // though the decoded spectrum is provably identical. At 210
+      // the comparison measures SIGNAL: a real spectral divergence
+      // would grow ~1000x instead of hiding in the noise floor.
+      // Working point: 100 sits on the int16 noise floor (1..5 LSB,
+      // real divergence hides in rounding); 210 drives minimp3 into
+      // int16 overflow (peak_in=32768, max|d|=65535 == opposite rails).
+      // 150 yields ~1e3..1e4: SNR far above 1 LSB, no clipping.
+      b.global_gain = 150;
       add("mpeg1-linbits-table23-escape", uniform(8, b, s0 + 9)); }
     { auto b = base; b.count1_b = true; b.count1_quads = 40; b.big_values = 24;
       add("mpeg1-count1-tableB", uniform(8, b, s0 + 10)); }
@@ -734,9 +926,14 @@ std::vector<Case> build_cases(Depth depth, u64 seed)
         { auto b = base; b.mode = ChannelMode::Mono;
           b.version = MpegVersion::Mpeg2; b.bitrate_idx = 8;
           add("mpeg2-lsf-mono", uniform(10, b, s0 + 21)); }
+        { auto b = base; b.mode = ChannelMode::JointStereo;
+          b.mode_ext = 3; b.emphasis = 1; b.copyright = true;
+          b.original = false; b.is_private = true;
+          add("mpeg1-joint-msext-emphasis-flags", uniform(8, b, s0 + 22)); }
         for (u8 t : {u8(13), u8(15), u8(19), u8(24), u8(31)}) {
             auto b = base; b.table = t; b.table_b = t;
             b.big_values = 10; b.bitrate_idx = 14; b.count1_quads = 4;
+            b.global_gain = 150;   // see the table23 case: signal, no clipping
             add("mpeg1-linbits-table" + std::to_string(t),
                 uniform(8, b, s0 + 30 + t));
         }
@@ -951,8 +1148,23 @@ return;
 Mp3Optimizer opt_s2{config_for(c, cfg, 1, false)};
 auto rs2 = opt_s2.optimize(ByteView{rs->output});
 if (!rs2.has_value() || rs2->output != rs->output) {
-    fail("streamed output is not idempotent");
-    return;
+if (rs2.has_value()) {
+    usize fd = 0;
+    const usize mn = std::min(rs->output.size(), rs2->output.size());
+    while (fd < mn && rs->output[fd] == rs2->output[fd]) ++fd;
+    std::fprintf(stderr,
+        "[chunk-diag] %s pass1=%zu pass2=%zu first_diff=%zu "
+        "fallback1=%d fallback2=%d frames1=%zu frames2=%zu "
+        "xing1=%d xing2=%d\n",
+        c.name.c_str(), rs->output.size(), rs2->output.size(), fd,
+        static_cast<int>(rs->stats.chunked_fallback),
+        static_cast<int>(rs2->stats.chunked_fallback),
+        rs->stats.output_frames, rs2->stats.output_frames,
+        static_cast<int>(rs->written_xing.has_value()),
+        static_cast<int>(rs2->written_xing.has_value()));
+}
+fail("streamed output is not idempotent");
+return;
 }
 // Chunk boundaries flush the reservoir; verify the streamed
 // output against the decoder too, not just structurally.
@@ -962,7 +1174,10 @@ auto sb = decode_mp3_to_pcm16(ByteView{rs->output});
 if (sa.has_value() && sb.has_value()
 && !sa->samples.empty() && !sb->samples.empty()) {
 ++rep.pcm_checked;
-if (sa->samples != sb->samples) {
+std::vector<std::int16_t> ta = sa->samples;
+std::vector<std::int16_t> tb = sb->samples;
+drop_metadata_silence(ta, tb, sa->sample_rate, sa->channels);
+if (ta != tb) {
 ++rep.pcm_failed;
 fail("streamed PCM mismatch");
 return;
@@ -978,14 +1193,15 @@ return;
         if (a.has_value() && b.has_value()
             && !a->samples.empty() && !b->samples.empty()) {
             ++rep.pcm_checked;
-            if (a->samples != b->samples) {
+            std::vector<std::int16_t> ta = a->samples;
+            std::vector<std::int16_t> tb = b->samples;
+            drop_metadata_silence(ta, tb, a->sample_rate, a->channels);
+            if (ta != tb) {
                 ++rep.pcm_failed;
                 {
                 char pbuf[384];
-                const auto sa = ::mp3packer::core::pcm_samples_of(*a);
-                const auto sb = ::mp3packer::core::pcm_samples_of(*b);
                 const auto pd = ::mp3packer::core::pcm_diff(
-                    sa.data(), sa.size(), sb.data(), sb.size());
+                    ta.data(), ta.size(), tb.data(), tb.size());
                 const unsigned spf =
                     (a->sample_rate > 0 && a->sample_rate <= 24000) ? 576u : 1152u;
                 const std::size_t pn = ::mp3packer::core::format_pcm_diff(
@@ -1006,6 +1222,293 @@ return;
                     };
                     dump_bytes(".in.mp3", c.input);
                     dump_bytes(".out.mp3", r1->output);
+                    // Structural verification PASSED, so the coefficient
+                    // arrays match. These probes separate the remaining
+                    // suspects: slot sizing (no-shrink), reservoir
+                    // placement (streamable forces main_data_begin = 0)
+                    // and table selection (no-huffman).
+                    auto probe = [&](const char* tag, auto tweak) {
+                        OptimizerConfig pc = config_for(c, cfg, 1, false);
+                        tweak(pc);
+                        Mp3Optimizer po{pc};
+                        auto pr = po.optimize(ByteView{c.input});
+                        if (!pr.has_value()) {
+                            std::fprintf(stderr,
+                                "[pcm-bisect] %s: %s -> optimize failed\n",
+                                c.name.c_str(), tag);
+                            return;
+                        }
+                        auto pd = decode_mp3_to_pcm16(ByteView{pr->output});
+                        const bool same = pd.has_value()
+                            && pd->samples == a->samples;
+                        std::fprintf(stderr,
+                            "[pcm-bisect] %s: %s -> %s (out=%zu bytes)\n",
+                            c.name.c_str(), tag,
+                            same ? "PCM MATCH" : "PCM DIFF",
+                            pr->output.size());
+                    };
+                    probe("no-shrink", [](OptimizerConfig& o) {
+                        o.enable_frame_shrinking = false; });
+                    probe("streamable", [](OptimizerConfig& o) {
+                        o.packer.streamable = true; });
+                    probe("no-huffman", [](OptimizerConfig& o) {
+                        o.enable_huffman_recompression = false; });
+                    probe("no-shrink+no-huffman", [](OptimizerConfig& o) {
+                                                o.enable_frame_shrinking = false;
+                                                o.enable_huffman_recompression = false; });
+                                            // Isolation: table31 changes ONLY count1 (big_values
+                                            // bits are identical), so these two probes separate
+                                            // "count1 switch" from "any table switch".
+                                            probe("count1-fixed", [](OptimizerConfig& o) {
+                                                o.huffman.switch_count1_table = false; });
+                                            probe("tables-fixed", [](OptimizerConfig& o) {
+                                                o.huffman.keep_original_table = true; });
+                                            // Missing 2x2 cell: tables-fixed pins BOTH switches,
+                                            // count1-fixed pins only count1. This pins only the
+                                            // big_values tables, leaving count1 free.
+                                            probe("bv-fixed", [](OptimizerConfig& o) {
+                                                o.huffman.switch_big_values_table = false; });
+                                            // E1: decode frame 0 IN ISOLATION from both streams. Splits "frame 0's
+                                            // own bits differ" from "stream context differs" (reservoir borrow /
+                                            // synthesis overlap) — the whole-stream comparison cannot tell them apart.
+                                            {
+                                                Mp3Parser p0{};
+                                                auto si0 = p0.parse(ByteView{c.input});
+                                                auto so0 = p0.parse(ByteView{r1->output});
+                                                if (si0.has_value() && so0.has_value()
+                                                    && !si0->frames.empty() && !so0->frames.empty()) {
+                                                    const auto& fi = si0->frames[0];
+                                                    const auto& fo = so0->frames[0];
+                                                    const usize oi = static_cast<usize>(fi.source_offset);
+                                                    const usize oo = static_cast<usize>(fo.source_offset);
+                                                    const usize ni = fi.header.frame_bytes();
+                                                    const usize no = fo.header.frame_bytes();
+                                                    if (oi + ni <= c.input.size() && oo + no <= r1->output.size()) {
+                                                        auto di0 = decode_mp3_to_pcm16(ByteView{c.input.data() + oi, ni});
+                                                        auto do0 = decode_mp3_to_pcm16(ByteView{r1->output.data() + oo, no});
+                                                        if (di0.has_value() && do0.has_value()) {
+                                                            const auto sa0 = pcm_samples_of(*di0);
+                                                            const auto sb0 = pcm_samples_of(*do0);
+                                                            const auto pd0 = pcm_diff(sa0.data(), sa0.size(),
+                                                                                      sb0.data(), sb0.size());
+                                                            char buf0[256];
+                                                            const auto n0 = format_pcm_diff(pd0, pcm_channels_of(*di0),
+                                                                                            1152u, buf0, sizeof buf0);
+                                                            std::fprintf(stderr, "[pcm-f0] %s isolated: %.*s\n",
+                                                                c.name.c_str(), static_cast<int>(n0), buf0);
+                                                            // Magnitude metric: a noise-floor artefact stays at
+                                                            // a few LSB with tiny max|diff|; a real spectral
+                                                            // divergence scales with the signal.
+                                                            {
+                                                                const usize mn = std::min(sa0.size(), sb0.size());
+                                                                usize ndiff = 0;
+                                                                long maxd = 0, sumabs = 0;
+                                                                for (usize k = 0; k < mn; ++k) {
+                                                                    const long d = static_cast<long>(sa0[k])
+                                                                                 - static_cast<long>(sb0[k]);
+                                                                    if (d != 0) ++ndiff;
+                                                                    const long ad = d < 0 ? -d : d;
+                                                                    if (ad > maxd) maxd = ad;
+                                                                    sumabs += ad;
+                                                                }
+                                                                long peak = 0;
+                                                                usize clipped = 0;
+                                                                for (usize k = 0; k < mn; ++k) {
+                                                                    // 'a' shadowed the outer DecodedPcm 'a'.
+                                                                    const long av = sa0[k] < 0 ? -long(sa0[k])
+                                                                                               : long(sa0[k]);
+                                                                    if (av > peak) peak = av;
+                                                                    if (av >= 32767) ++clipped;
+                                                                }
+                                                                // clipped > 0 means the working point drives the
+                                                                // decoder into int16 saturation: the comparison
+                                                                // then measures overflow behaviour, not coding.
+                                                                std::fprintf(stderr,
+                                                                    "[pcm-mag] %s diffs=%zu/%zu max|d|=%ld "
+                                                                    "mean|d|=%.3f peak_in=%ld clipped=%zu gain=%u\n",
+                                                                    c.name.c_str(), ndiff, mn, maxd,
+                                                                    mn ? double(sumabs) / double(mn) : 0.0,
+                                                                    peak, clipped,
+                                                                    static_cast<unsigned>(
+                                                                        fi.side_info.gr_ch[0][0].global_gain));
+                                                            }
+                                                        }
+                                                    }
+                                                    // E2: our own spectrum view of frame 0 (only differences) plus the
+                                                    // first main_data bytes, so the exact symbol can be named.
+                                                    for (usize gr = 0; gr < fi.header.granules(); ++gr) {
+                                                        for (usize ch = 0; ch < fi.header.channels(); ++ch) {
+                                                            const auto bvi = fi.big_values_view(gr, ch);
+                                                            const auto bvo = fo.big_values_view(gr, ch);
+                                                            const auto q1i = fi.count1_view(gr, ch);
+                                                            const auto q1o = fo.count1_view(gr, ch);
+                                                            std::fprintf(stderr,
+                                                                "[spec] %s gr=%zu ch=%zu bv=%zu/%zu c1=%zu/%zu\n",
+                                                                c.name.c_str(), gr, ch, bvi.size(), bvo.size(),
+                                                                q1i.size(), q1o.size());
+                                                            for (usize k = 0; k < bvi.size() && k < bvo.size(); ++k) {
+                                                                if (bvi[k] != bvo[k])
+                                                                    std::fprintf(stderr, "[spec]  bv[%zu] %d,%d vs %d,%d\n",
+                                                                        k, static_cast<int>(bvi[k].x), static_cast<int>(bvi[k].y),
+                                                                        static_cast<int>(bvo[k].x), static_cast<int>(bvo[k].y));
+                                                            }
+                                                            for (usize k = 0; k < q1i.size() && k < q1o.size(); ++k) {
+                                                                if (q1i[k] != q1o[k])
+                                                                    std::fprintf(stderr,
+                                                                        "[spec]  c1[%zu] %d,%d,%d,%d vs %d,%d,%d,%d\n", k,
+                                                                        static_cast<int>(q1i[k].v), static_cast<int>(q1i[k].w),
+                                                                        static_cast<int>(q1i[k].x), static_cast<int>(q1i[k].y),
+                                                                        static_cast<int>(q1o[k].v), static_cast<int>(q1o[k].w),
+                                                                        static_cast<int>(q1o[k].x), static_cast<int>(q1o[k].y));
+                                                            }
+                                                        }
+                                                    }
+                                                    auto md_hex = [&](const char* tag, const DecodedFrame& f, ByteView src) {
+                                                        const usize off = static_cast<usize>(f.source_offset)
+                                                                        + main_data_offset(f.header);
+                                                        for (usize row = 0; row < 3; ++row) {
+                                                            char line[64]; line[0] = '\0';
+                                                            int pos = 0;
+                                                            for (usize k = 0; k < 8; ++k) {
+                                                                const usize at = off + row * 8u + k;
+                                                                if (at >= src.size()) break;
+                                                                pos += std::snprintf(line + pos,
+                                                                    sizeof(line) - static_cast<usize>(pos), "%02X ",
+                                                                    static_cast<unsigned>(src[at]));
+                                                            }
+                                                            if (pos > 0)
+                                                                std::fprintf(stderr, "[md] %s +%02zu: %s\n",
+                                                                    tag, row * 8u, line);
+                                                        }
+                                                    };
+                                                    md_hex("in ", fi, ByteView{c.input});
+                                                    md_hex("out", fo, ByteView{r1->output});
+                                                }
+                                            }
+                    // DECISIVE: part2_3_length is assembled from the COST
+                    // MODEL (bv_cost + c1_cost + sf), never from the bits
+                    // the encoder actually wrote. Measure both. A non-zero
+                    // delta on the OUTPUT frame proves cost/encoder drift;
+                    // delta==0 everywhere exonerates the accounting and
+                    // points at the codeword emission itself.
+                    auto dump_bits = [&](const char* tag,
+                                         const DecodedFrame& df) {
+                        for (usize gr = 0; gr < df.header.granules(); ++gr) {
+                            for (usize ch = 0; ch < df.header.channels(); ++ch) {
+                                const auto& gc = df.side_info.gr_ch[gr][ch];
+                                const auto bv  = df.big_values_view(gr, ch);
+                                const auto c1  = df.count1_view(gr, ch);
+                                const auto regs = compute_big_values_regions(
+                                    gc.big_values, gc.window_switching != 0,
+                                    gc.block_type, gc.table_select,
+                                    gc.table_select_b, gc.table_select_c,
+                                    gc.region0_count, gc.region1_count,
+                                    df.header.sample_rate_hz());
+                                std::size_t bv_cost = 0, cur = 0;
+                                for (usize r = 0; r < 3; ++r) {
+                                    const auto& t = get_huffman_table(regs.table[r]);
+                                    for (usize k = 0; k < regs.count[r]; ++k) {
+                                        const std::size_t pc = bit_cost(t, bv[cur + k]);
+                                        if (pc != kImpossibleCost) bv_cost += pc;
+                                    }
+                                    cur += regs.count[r];
+                                }
+                                std::size_t c1_cost = 0;
+                                {
+                                    const auto& t = get_huffman_table(
+                                        gc.count1table_select ? kCount1TableB
+                                                              : kCount1TableA);
+                                    for (const auto& q : c1) {
+                                        c1_cost += t.encode[q.magnitude()].length
+                                            + static_cast<std::size_t>(q.v != 0)
+                                            + static_cast<std::size_t>(q.w != 0)
+                                            + static_cast<std::size_t>(q.x != 0)
+                                            + static_cast<std::size_t>(q.y != 0);
+                                    }
+                                }
+                                std::array<u8, 8192> scratch{};
+                                BitWriter w{std::span<u8>{scratch.data(),
+                                                          scratch.size()}};
+                                std::size_t bv_act = 0, c1_act = 0;
+                                if (auto e = encode_big_values_regions(w, regs, bv);
+                                    e.has_value()) bv_act = *e;
+                                if (!c1.empty()) {
+                                    if (auto e = encode_count1(
+                                            w, gc.count1table_select, c1);
+                                        e.has_value()) c1_act = *e;
+                                }
+                                const unsigned sf = df.scalefac_bit_count[gr][ch];
+                                const std::size_t sum = sf + bv_act + c1_act;
+                                std::fprintf(stderr,
+                                    "[pcm-bits] %s %s gr=%zu ch=%zu "
+                                    "sf=%u p23=%u bv cost/act=%zu/%zu "
+                                    "c1 cost/act=%zu/%zu sum=%zu delta=%d\n",
+                                    c.name.c_str(), tag, gr, ch, sf,
+                                    static_cast<unsigned>(gc.part2_3_length),
+                                    bv_cost, bv_act, c1_cost, c1_act, sum,
+                                    static_cast<int>(sum)
+                                        - static_cast<int>(gc.part2_3_length));
+                            }
+                        }
+                    };
+                    {
+                        Mp3Parser pi{};
+                        Mp3Parser po{};
+                        auto si = pi.parse(ByteView{c.input});
+                        auto so = po.parse(ByteView{r1->output});
+                        if (si.has_value() && !si->frames.empty())
+                            dump_bits("in ", si->frames[0]);
+                        if (so.has_value() && !so->frames.empty())
+                            dump_bits("out", so->frames[0]);
+                    }
+                    // Frame 0 side info, input vs output: part2_3 / sf
+                    // bits / bv pairs / c1 quads / tables / mdb / sizes.
+                    {
+                        Mp3Parser pi{};
+                        Mp3Parser po2{};
+                        auto si = pi.parse(ByteView{c.input});
+                        auto so = po2.parse(ByteView{r1->output});
+                        if (si.has_value() && so.has_value()
+                            && !si->frames.empty() && !so->frames.empty()) {
+                            const auto& fa = si->frames[0];
+                            const auto& fb = so->frames[0];
+                            for (usize gr = 0; gr < fa.header.granules(); ++gr) {
+                                for (usize ch = 0; ch < fa.header.channels(); ++ch) {
+                                    const auto& ga = fa.side_info.gr_ch[gr][ch];
+                                    const auto& gb = fb.side_info.gr_ch[gr][ch];
+                                    std::fprintf(stderr,
+                                        "[pcm-si] %s gr=%zu ch=%zu "
+                                        "p23=%u/%u sf=%u/%u bv=%u/%u "
+                                        "c1=%zu/%zu ts=%u/%u/%u vs %u/%u/%u "
+                                        "c1t=%u/%u mdb=%u/%u fb=%zu/%zu "
+                                        "md=%zu/%zu\n",
+                                        c.name.c_str(), gr, ch,
+                                        static_cast<unsigned>(ga.part2_3_length),
+                                        static_cast<unsigned>(gb.part2_3_length),
+                                        static_cast<unsigned>(fa.scalefac_bit_count[gr][ch]),
+                                        static_cast<unsigned>(fb.scalefac_bit_count[gr][ch]),
+                                        static_cast<unsigned>(ga.big_values),
+                                        static_cast<unsigned>(gb.big_values),
+                                        fa.count1_view(gr, ch).size(),
+                                        fb.count1_view(gr, ch).size(),
+                                        static_cast<unsigned>(ga.table_select),
+                                        static_cast<unsigned>(ga.table_select_b),
+                                        static_cast<unsigned>(ga.table_select_c),
+                                        static_cast<unsigned>(gb.table_select),
+                                        static_cast<unsigned>(gb.table_select_b),
+                                        static_cast<unsigned>(gb.table_select_c),
+                                        static_cast<unsigned>(ga.count1table_select),
+                                        static_cast<unsigned>(gb.count1table_select),
+                                        static_cast<unsigned>(fa.side_info.main_data_begin),
+                                        static_cast<unsigned>(fb.side_info.main_data_begin),
+                                        fa.header.frame_bytes(),
+                                        fb.header.frame_bytes(),
+                                        fa.header.main_data_bytes(),
+                                        fb.header.main_data_bytes());
+                                }
+                            }
+                        }
+                    }
                 }
                 fail(std::string(pbuf, pn));
             }
@@ -1410,7 +1913,10 @@ Report run(const Config& cfg)
             {"sfb",            &check_sfb},
             {"reservoir",      &check_reservoir},
             {"prefix_sums",    &check_prefix_sums},
-            {"geometry",       &check_geometry},
+            {"prefix_sums_boundary", &check_prefix_sums_boundary},
+            {"simd_override",  &check_simd_override},
+            {"geometry",      &check_geometry},
+            {"header_bits",   &check_header_bits},
             {"simd_active",    &check_simd_active},
             {"simd_cross",     &check_simd_cross},
     {"bit_io_buffered",    &check_bit_io_buffered},

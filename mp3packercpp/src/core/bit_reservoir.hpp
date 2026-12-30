@@ -172,11 +172,10 @@ struct ByteCount {
 
     [[nodiscard]] constexpr auto operator<=>(const ByteCount&) const noexcept = default;
 
-    // Public API (external use only): arithmetic operators are not consulted by the
-    // in-tree pipeline (BitCount operators handle every aggregate).
-    // Exposed so external callers can maintain byte-denominated
-    // running totals without manual `.value` juggling.
-    [[nodiscard]] constexpr ByteCount operator+(ByteCount o) const noexcept {
+    /// API extension: byte-denominated running totals for embedders; the
+    /// in-tree pipeline aggregates through BitCount.
+    [[nodiscard]] MP3PACKER_API_EXTENSION constexpr ByteCount
+    operator+(ByteCount o) const noexcept {
         return ByteCount{value + o.value};
     }
     [[nodiscard]] constexpr ByteCount operator-(ByteCount o) const noexcept {
@@ -909,9 +908,20 @@ enum class MpegVersion : std::uint8_t;
 enum class ChannelMode : std::uint8_t;
 /// Geometry-aware theoretical minimum: per-frame overhead is 4 header bytes
 /// plus the side-info block (32/17 MPEG-1 stereo/mono, 17/9 MPEG-2 LSF).
+/// 64-bit precise lower bound (no 4 GiB saturation). IN-TREE: feeds
+/// OptimizeStats::theoretical_min_bytes (usize) directly.
+[[nodiscard]] std::uint64_t
+theoretical_minimum_bytes64(std::span<const FrameInput> input,
+                            MpegVersion version, ChannelMode mode) noexcept;
+[[nodiscard]] std::uint64_t
+theoretical_minimum_bytes64_from_totals(std::uint64_t total_main_data_bits,
+                                        usize frames,
+                                        MpegVersion version,
+                                        ChannelMode mode) noexcept;
+/// API extension: u32-denominated wrapper (saturates at 4 GiB).
 [[nodiscard]] ByteCount
 theoretical_minimum_size(std::span<const FrameInput> input,
-MpegVersion version, ChannelMode mode) noexcept;
+                         MpegVersion version, ChannelMode mode) noexcept;
 
 /// Geometry-aware lower bound from pre-aggregated totals (O(1)
 /// memory). Single source of truth shared by the span overload and

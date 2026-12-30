@@ -645,21 +645,38 @@ bytes, std::numeric_limits<std::uint32_t>::max()))};
 // intentionally not duplicated in this translation unit.
 
 // Geometry-aware overload (see declaration in bit_reservoir.hpp).
+std::uint64_t
+theoretical_minimum_bytes64_from_totals(std::uint64_t total_main_data_bits,
+                                        usize frames,
+                                        MpegVersion version,
+                                        ChannelMode mode) noexcept
+{
+    if (frames == 0) return 0;
+    // ONE overhead formula: mpeg_tables::frame_overhead_bytes().
+    const std::uint64_t overhead =
+        mpeg_tables::frame_overhead_bytes(version, mode);
+    const std::uint64_t bits =
+        total_main_data_bits + frames * overhead * 8ull;
+    return (bits + 7u) >> 3u;
+}
+std::uint64_t
+theoretical_minimum_bytes64(std::span<const FrameInput> input,
+                            MpegVersion version, ChannelMode mode) noexcept
+{
+    if (input.empty()) return 0;
+    std::uint64_t total = 0;
+    for (const auto& f : input) total += f.main_data_bits.value;
+    return theoretical_minimum_bytes64_from_totals(
+        total, input.size(), version, mode);
+}
 ByteCount
 theoretical_minimum_size_from_totals(std::uint64_t total_main_data_bits,
                                      usize frames,
                                      MpegVersion version,
                                      ChannelMode mode) noexcept
 {
-    if (frames == 0) return ByteCount{0};
-    // ONE overhead formula: mpeg_tables::frame_overhead_bytes() is the
-    // same helper FrameHeader::side_info_bytes() feeds, so the copies
-    // of the 32/17/17/9 table cannot drift.
-    const std::uint64_t overhead =
-        mpeg_tables::frame_overhead_bytes(version, mode);
-    const std::uint64_t bits =
-        total_main_data_bits + frames * overhead * 8ull;
-    const std::uint64_t bytes = (bits + 7u) >> 3u;
+    const std::uint64_t bytes = theoretical_minimum_bytes64_from_totals(
+        total_main_data_bits, frames, version, mode);
     return ByteCount{static_cast<std::uint32_t>(
         std::min<std::uint64_t>(bytes,
             std::numeric_limits<std::uint32_t>::max()))};

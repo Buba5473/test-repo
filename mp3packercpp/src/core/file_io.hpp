@@ -80,9 +80,13 @@ open_file(const fs::path& path, const char* mode) noexcept
         wmode[i] = static_cast<wchar_t>(
             static_cast<unsigned char>(mode[i]));
     }
-    const fs::path eff = (path.native().size() > 240)
-    ? platform::upath::to_extended_path(path) : path;
-return ::_wfopen(eff.wstring().c_str(), wmode);
+    try {
+        const fs::path eff = (path.native().size() > 240)
+            ? platform::upath::to_extended_path(path) : path;
+        return ::_wfopen(eff.wstring().c_str(), wmode);
+    } catch (...) {
+        return nullptr;   // noexcept: allocation failure -> open error
+    }
 }
 
 #else  // POSIX
@@ -90,7 +94,11 @@ return ::_wfopen(eff.wstring().c_str(), wmode);
 [[nodiscard]] inline std::FILE*
 open_file(const fs::path& path, const char* mode) noexcept
 {
-    return std::fopen(path.string().c_str(), mode);
+    try {
+        return std::fopen(path.string().c_str(), mode);
+    } catch (...) {
+        return nullptr;   // noexcept: allocation failure -> open error
+    }
 }
 
 #endif
@@ -240,11 +248,17 @@ write_file_bytes(const fs::path& path,
     for (int attempt = 0; attempt < 100 && fp == nullptr; ++attempt) {
         const auto ticks = static_cast<unsigned long long>(
             std::chrono::steady_clock::now().time_since_epoch().count());
-        const std::string leaf = ".mp3packer-" + std::to_string(pid)
-            + "-" + std::to_string(
-                tmp_counter.fetch_add(1, std::memory_order_relaxed))
-            + "-" + std::to_string(ticks) + ".tmp";
-        tmp = parent.empty() ? fs::path{leaf} : parent / leaf;
+        std::string leaf;
+        try {
+            leaf = ".mp3packer-" + std::to_string(pid)
+                + "-" + std::to_string(
+                    tmp_counter.fetch_add(1, std::memory_order_relaxed))
+                + "-" + std::to_string(ticks) + ".tmp";
+            tmp = parent.empty() ? fs::path{leaf} : parent / leaf;
+        } catch (...) {
+            result.error = detail::safe_string("out of memory");
+            return result;
+        }
     #if defined(_WIN32)
         const fs::path eff = platform::upath::to_extended_path(tmp);
         const int fd = ::_wopen(eff.wstring().c_str(),
@@ -362,8 +376,13 @@ public:
         const auto sz = fs::file_size(p, ec);
         if (ec || sz == 0 || sz > std::numeric_limits<usize>::max()) return m;
 #if defined(_WIN32)
-        const fs::path eff = platform::upath::to_extended_path(p);
-        m.hfile_ = ::CreateFileW(eff.wstring().c_str(), GENERIC_READ,
+        std::wstring eff_w;
+        try {
+            eff_w = platform::upath::to_extended_path(p).wstring();
+        } catch (...) {
+            return m;   // OOM: caller falls back to read_file_bytes()
+        }
+        m.hfile_ = ::CreateFileW(eff_w.c_str(), GENERIC_READ,
                                  FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                  FILE_ATTRIBUTE_NORMAL, nullptr);
         if (m.hfile_ == INVALID_HANDLE_VALUE) { m.hfile_ = nullptr; return m; }

@@ -782,6 +782,7 @@ to_utf8_string(const fs::path& p)
 std::expected<fs::path, PathError>
 normalize_for_storage(const fs::path& p) noexcept
 {
+    try {
     // NUL is illegal on every platform.
     for (const auto& c : p.native()) {
         if (c == static_cast<decltype(c)>(0)) {
@@ -812,6 +813,9 @@ normalize_for_storage(const fs::path& p) noexcept
 #else
     return p;
 #endif
+    } catch (...) {  // mp3packer-patch:upath-normalize-for-storage
+        return std::unexpected(PathError::ConversionFailed);
+    }
 }
 
 fs::path
@@ -878,6 +882,7 @@ has_extended_prefix(const fs::path& p) noexcept
 fs::path
 to_extended_path(const fs::path& p) noexcept
 {
+    try {
 #if MP3PACKER_PLATFORM_WINDOWS
     if (has_extended_prefix(p)) return p;
     if (!p.is_absolute()) return p;
@@ -907,6 +912,9 @@ to_extended_path(const fs::path& p) noexcept
 #else
     return p;
 #endif
+    } catch (...) {  // mp3packer-patch:upath-to-extended-path
+        return {};
+    }
 }
 
 fs::path
@@ -941,6 +949,7 @@ from_extended_path(const fs::path& p) noexcept
 std::expected<fs::path, PathError>
 join_safe(const fs::path& parent, const fs::path& child) noexcept
 {
+    try {
     // ---- Reject absolute child -------------------------------------------
     if (is_absolute(child)) {
         return std::unexpected(PathError::AbsolutePathNotAllowed);  // Descriptive error
@@ -976,6 +985,9 @@ join_safe(const fs::path& parent, const fs::path& child) noexcept
     // ---- Concatenate -----------------------------------------------------
     fs::path result = parent / child;
     return result;
+    } catch (...) {  // mp3packer-patch:upath-join-safe
+        return std::unexpected(PathError::ConversionFailed);
+    }
 }
 
 // ============================================================================
@@ -986,6 +998,7 @@ std::expected<fs::path, PathError>
 sanitize_filename(const fs::path& p,
                   char            replacement) noexcept
 {
+    try {
     std::u8string u8 = to_utf8(p);
 
     if (u8.empty()) {
@@ -1069,12 +1082,16 @@ sanitize_filename(const fs::path& p,
     }
 
     return from_utf8(std::u8string_view{out.data(), out.size()});
+    } catch (...) {  // mp3packer-patch:upath-sanitize-filename
+        return std::unexpected(PathError::ConversionFailed);
+    }
 }
 
 std::expected<fs::path, PathError>
 sanitize_path(const fs::path& p,
               char            replacement) noexcept
 {
+    try {
     // ---- Sanitize each component -----------------------------------------
     fs::path out;
     for (const auto& part : p) {
@@ -1111,6 +1128,9 @@ sanitize_path(const fs::path& p,
     }
 
     return out;
+    } catch (...) {  // mp3packer-patch:upath-sanitize-path
+        return std::unexpected(PathError::ConversionFailed);
+    }
 }
 
 // ============================================================================
@@ -1188,6 +1208,7 @@ validate_component(std::u8string_view name) noexcept
 std::expected<void, PathError>
 validate_for_creation(const fs::path& p) noexcept
 {
+    try {
     // ---- Length ----------------------------------------------------------
     if (p.native().size() > kMaxPathLength) {
         return std::unexpected(PathError::TooLong);  // Descriptive error
@@ -1216,6 +1237,9 @@ validate_for_creation(const fs::path& p) noexcept
     }
 
     return {};
+    } catch (...) {  // mp3packer-patch:upath-validate-for-creation
+        return std::unexpected(PathError::ConversionFailed);
+    }
 }
 
 // ============================================================================
@@ -1225,6 +1249,7 @@ validate_for_creation(const fs::path& p) noexcept
 std::string
 extension_lower(const fs::path& p) noexcept
 {
+    try {
     const auto ext = to_utf8(p.extension());
     std::string out;
     try {
@@ -1236,11 +1261,15 @@ extension_lower(const fs::path& p) noexcept
         out.push_back(static_cast<char>(ascii_tolower(c)));
     }
     return out;
+    } catch (...) {  // mp3packer-patch:upath-extension-lower
+        return {};
+    }
 }
 
 bool
 has_extension(const fs::path& p, std::string_view ext) noexcept
 {
+    try {
     const std::string have = extension_lower(p);
 
     // Compare case-insensitively. Caller passes ".mp3" or "mp3".
@@ -1260,6 +1289,9 @@ has_extension(const fs::path& p, std::string_view ext) noexcept
     }
 
     return have == want;
+    } catch (...) {  // mp3packer-patch:upath-has-extension
+        return false;
+    }
 }
 
 bool
@@ -1300,16 +1332,21 @@ basename_utf8(const fs::path& p)
 fs::path
 parent_dir(const fs::path& p) noexcept
 {
+    try {
         fs::path parent = p.parent_path();
     if (parent.empty()) {
         return {};
     }
     return parent;
+    } catch (...) {  // mp3packer-patch:upath-parent-dir
+        return {};
+    }
 }
 
 fs::path
 relative_safe(const fs::path& p, const fs::path& base) noexcept
 {
+    try {
     std::error_code ec;
     fs::path rel = fs::relative(p, base, ec);
     if (ec || rel.empty()) {
@@ -1319,6 +1356,9 @@ relative_safe(const fs::path& p, const fs::path& base) noexcept
         if (part == fs::path{".."}) return p.filename();
     }
     return rel;
+    } catch (...) {  // mp3packer-patch:upath-relative-safe
+        return {};
+    }
 }
 
 bool
@@ -1330,6 +1370,7 @@ is_absolute(const fs::path& p) noexcept
 bool
 is_valid_utf8_path(const fs::path& p) noexcept
 {
+    try {
     #if MP3PACKER_PLATFORM_WINDOWS
         // to_utf8() collapses an invalid surrogate sequence to an empty
         // string, which would pass the UTF-8 check below. Validate the
@@ -1356,6 +1397,9 @@ is_valid_utf8_path(const fs::path& p) noexcept
         if (c == u8'\0') return false;
     }
     return true;
+    } catch (...) {  // mp3packer-patch:upath-is-valid-utf8-path
+        return false;   // fail closed on allocation failure
+    }
 }
 
 // ============================================================================

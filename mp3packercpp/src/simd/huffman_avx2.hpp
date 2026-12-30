@@ -153,7 +153,7 @@ MP3PACKER_DEFINE_SIMD_FALLBACKS(avx2, kAvx2BatchTables)
 //  Runtime dispatch helpers
 // ============================================================================
 
-MP3PACKER_DEFINE_HUFFMAN_DISPATCH(avx2, Avx2, kAvx2MinPairs, avx2)
+MP3PACKER_DEFINE_HUFFMAN_DISPATCH(avx2, Avx2, kAvx2MinPairs, avx2, kAvx2MinPairs)
 
 // ============================================================================
 //  Compile-time validation

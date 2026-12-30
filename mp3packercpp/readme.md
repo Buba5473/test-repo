@@ -857,7 +857,7 @@ cmake --build build-bench --parallel
 
 | Аспект | Поведение |
 | :--- | :--- |
-| `--verify` | Доходит до **всех** слоёв: структурный re-parse, per-granule `verify_granule_recompression`, план резервуара в конвертерах, `bitrate_ctrl.verify_application`. |
+| `--verify` | Доходит до **всех** слоёв: структурный re-parse (включая audio-critical биты заголовка `mode_ext`/`emphasis`/`copyright`/`original`/`is_private`), per-granule `verify_granule_recompression`, план резервуара в конвертерах, `bitrate_ctrl.verify_application`. |
 | `-r` / `-R` | Пробрасываются в `vbr_to_cbr.placement` и `cbr_to_vbr.placement`, поэтому действуют и при `--cbr` / `--abr` / `--vbr`. |
 | `--cbr-margin N` | Запас авто-выбора CBR-цели; явный `--cbr N` его не использует. |
 | `--encoder-name` / `--lame-identity` | Управление идентификатором в LAME-теге. |
@@ -882,7 +882,9 @@ cmake --build build-bench --parallel
 - Linux / macOS (Clang): встроенный compiler-rt тулчейна;
 - Windows (MSYS2 CLANG64): пакет `mingw-w64-clang-x86_64-compiler-rt`
   (ASan-DLL копируется рядом с exe автоматически);
-- MSYS2 UCRT64 (GCC): санитайзеры не поддерживаются — используйте CLANG64.
+- MSYS2 UCRT64 (GCC): санитайзеры не поддерживаются — используйте CLANG64;
+- ThreadSanitizer: `-DMP3PACKER_ENABLE_TSAN=ON` (Linux/macOS, несовместим с ASan);
+  в CI — job `linux-tsan`.
 
 ```bash
 cmake -S . -B build-asan -G Ninja \
@@ -897,6 +899,17 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
 compiler-rt ставится автоматически). Опции `MP3PACKER_ASAN_LLVM_TAG` /
 `MP3PACKER_ASAN_REQUIRE_PINNED` больше не используются.
 
+## 🧵 Модель потоков
+| Объект | Потокобезопасность |
+| :--- | :--- |
+| `Mp3Optimizer` | **Один инстанс на поток.** Мутирует состояние прогона; `config()` стабилен во время прогона только при отсутствии `set_config()`. |
+| `BitrateController` | `apply()` non-const: один инстанс на поток. |
+| `DirProcessor` | `process()`/`process_files()` не вызывать конкурентно на одном инстансе; callback сериализуется `serialize_progress`. `cfg_` не мутируется во время прогона. |
+| `WorkerPool` | `thread_local` на вызывающий поток; nesting-guard запрещает вложенный пул; `MP3PACKER_NO_THREAD_POOL=1` отключает. |
+| `Mp3Parser` | Stateless между вызовами; общий инстанс допустим при отдельных буферах. |
+| Атомики batch | `memory_order_relaxed`, `alignas(64)` против false sharing. |
+| SIMD dispatch | Кэш `detect_isa()` — magic static; `force_isa()` только Debug, до старта воркеров. |
+---
 ## 🚧 Ограничения
 
 ### Что **не** поддерживается
@@ -1113,6 +1126,8 @@ in-tree, помечено макросом `MP3PACKER_API_EXTENSION`.
 | `theoretical_minimum_size(span, version, mode)` | `analyze_parsed` |
 | `FrameMeasurement::is_first` | `BitrateController::compute` |
 | `LameTag::is_lame()` / `total_delay_samples()` | `--analyze -vv` |
+| `MP3PACKER_LIKELY` / `FORCE_INLINE` / `NOINLINE` / `HAS_BUILTIN` | hot-path подсказки (`BitReader::peek32`, `crc16::update`), холодные пути ошибок, гейт `ASSUME_ALIGNED` |
+| `FramePackerStats` (4 счётчика) | `OptimizeStats` → блок «Конфигурация» в `-vv` |
 
 ### Внешние расширения (не вызываются in-tree)
 - `optimize_mp3`, `parse_mp3`, `process_directory` — one-shot обёртки.
@@ -1120,7 +1135,7 @@ in-tree, помечено макросом `MP3PACKER_API_EXTENSION`.
 - `recompress_frame_huffman`, `solve_reservoir_range/into`
   (последние два используются тестами, но не конвейером).
 - `sign_extend`, `is_aligned(ptr)`, `read/write_be64*` — справочные утилиты.
-- `MP3PACKER_FORCE_INLINE` / `NOINLINE` / `RESTRICT` / `ASSUME_ALIGNED`.
+- `MP3PACKER_RESTRICT` / `MP3PACKER_ASSUME_ALIGNED`.
 - `kSfbShort`, `sfb_long_44k()`, `kSfbLong` — справочные таблицы B.8.
 
 ---
@@ -1992,7 +2007,7 @@ by self-test invariants; `theoretical_min_bytes` is filled in streaming mode too
 
 | Aspect | Behavior |
 | :--- | :--- |
-| `--verify` | Reaches **all** layers: structural re-parse, per-granule `verify_granule_recompression`, the reservoir plan in the converters, `bitrate_ctrl.verify_application`. |
+| `--verify` | Reaches **all** layers: structural re-parse (including the audio-critical header bits `mode_ext`/`emphasis`/`copyright`/`original`/`is_private`), per-granule `verify_granule_recompression`, the reservoir plan in the converters, `bitrate_ctrl.verify_application`. |
 | `-r` / `-R` | Forwarded into `vbr_to_cbr.placement` and `cbr_to_vbr.placement`, so they also apply with `--cbr` / `--abr` / `--vbr`. |
 | `--cbr-margin N` | Margin for auto-selecting the CBR target; explicit `--cbr N` does not use it. |
 | `--encoder-name` / `--lame-identity` | Control over the identifier in the LAME tag. |
@@ -2021,7 +2036,9 @@ The LLVM-source sanitizer build has been removed. Ready-made runtimes are used:
 - Linux / macOS (Clang): the toolchain's built-in compiler-rt;
 - Windows (MSYS2 CLANG64): the `mingw-w64-clang-x86_64-compiler-rt` package
   (the ASan DLL is copied next to the exe automatically);
-- MSYS2 UCRT64 (GCC): sanitizers are not supported — use CLANG64.
+- MSYS2 UCRT64 (GCC): sanitizers are not supported — use CLANG64;
+- ThreadSanitizer: `-DMP3PACKER_ENABLE_TSAN=ON` (Linux/macOS, mutually exclusive
+  with ASan); CI job `linux-tsan`.
 
 ```bash
 cmake -S . -B build-asan -G Ninja \
@@ -2036,6 +2053,17 @@ On MSYS2: `./build_msys2.sh --asan` / `--ubsan` (CLANG64; the compiler-rt
 package is installed automatically). The `MP3PACKER_ASAN_LLVM_TAG` /
 `MP3PACKER_ASAN_REQUIRE_PINNED` options are no longer used.
 
+## 🧵 Threading model
+| Object | Thread safety |
+| :--- | :--- |
+| `Mp3Optimizer` | **One instance per thread.** Mutates run state; `config()` is stable during a run unless `set_config()` is called. |
+| `BitrateController` | `apply()` is non-const: one instance per thread. |
+| `DirProcessor` | No concurrent `process()` on one instance; callbacks serialized via `serialize_progress`. `cfg_` is not mutated during a run. |
+| `WorkerPool` | `thread_local` per calling thread; nesting guard; `MP3PACKER_NO_THREAD_POOL=1` disables. |
+| `Mp3Parser` | Stateless between calls; shareable with separate buffers. |
+| Batch atomics | `memory_order_relaxed`, `alignas(64)` against false sharing. |
+| SIMD dispatch | `detect_isa()` cache is a magic static; `force_isa()` Debug-only, before workers start. |
+---
 ## 🚧 Limitations
 
 ### What is **not** supported
@@ -2254,6 +2282,8 @@ called in-tree is marked with the `MP3PACKER_API_EXTENSION` macro.
 | `theoretical_minimum_size(span, version, mode)` | `analyze_parsed` |
 | `FrameMeasurement::is_first` | `BitrateController::compute` |
 | `LameTag::is_lame()` / `total_delay_samples()` | `--analyze -vv` |
+| `MP3PACKER_LIKELY` / `FORCE_INLINE` / `NOINLINE` / `HAS_BUILTIN` | hot-path подсказки (`BitReader::peek32`, `crc16::update`), холодные пути ошибок, гейт `ASSUME_ALIGNED` |
+| `FramePackerStats` (4 счётчика) | `OptimizeStats` → блок «Конфигурация» в `-vv` |
 
 ### External extensions (not called in-tree)
 - `optimize_mp3`, `parse_mp3`, `process_directory` — one-shot wrappers.
@@ -2261,7 +2291,7 @@ called in-tree is marked with the `MP3PACKER_API_EXTENSION` macro.
 - `recompress_frame_huffman`, `solve_reservoir_range/into`
   (the last two are used by tests, but not by the pipeline).
 - `sign_extend`, `is_aligned(ptr)`, `read/write_be64*` — reference utilities.
-- `MP3PACKER_FORCE_INLINE` / `NOINLINE` / `RESTRICT` / `ASSUME_ALIGNED`.
+- `MP3PACKER_RESTRICT` / `MP3PACKER_ASSUME_ALIGNED`.
 - `kSfbShort`, `sfb_long_44k()`, `kSfbLong` — reference B.8 tables.
 
 ---

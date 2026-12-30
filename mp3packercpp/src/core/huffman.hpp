@@ -339,7 +339,7 @@ public:
          if (n > 32) n = 32;
 
          // fast path — aligned 32-bit load yields top n bits.
-         if (bit_pos_ == 0 && byte_pos_ + 4 <= data_.size()) {
+         if (MP3PACKER_LIKELY(bit_pos_ == 0 && byte_pos_ + 4 <= data_.size())) {
              const std::uint32_t w =
                    (static_cast<std::uint32_t>(data_[byte_pos_    ]) << 24)
                  | (static_cast<std::uint32_t>(data_[byte_pos_ + 1]) << 16)
@@ -677,7 +677,16 @@ decode_pair(BitReader& reader, const HuffmanTable& table) noexcept
 
          for (std::size_t i = 0; i < table.encode.size(); ++i) {
              const HuffmanEncodeEntry& en = table.encode[i];
-             if (en.length == 0 || en.length > 19u) continue;
+             // Codes <= kFastLookupBits are handled by the fast table.
+             // Prefix-freeness guarantees none of them can match a window
+             // whose fast slot was marked 0xFF, so skipping them is exact.
+            // Codes <= kFastLookupBits are handled by the fast table.
+            // Prefix-freeness guarantees none of them can match a window
+            // whose fast slot was marked 0xFF, so skipping them is exact.
+            // Optimisation only: the escape-parity failure it was once
+            // blamed for was a missing BitWriter flush in the invariant.
+            if (en.length == 0 || en.length > 19u
+                || en.length <= kFastLookupBits) continue;
              if ((bits19 >> (19u - en.length)) == en.code) {
                  clen  = en.length;
                  xf    = static_cast<std::int32_t>(i / stride);
@@ -868,52 +877,83 @@ recompress_big_values_regions(std::span<const QuantPair> pairs,
 }
 
 // ---------------------------------------------------------------------------
+//  ONE symbol bit-assembly implementation (code | linbits | sign bits).
+// ---------------------------------------------------------------------------
+//  encode_pair() and encode_big_values_batched() used to open-code the same
+//  field order / escape widths / sign emission. Both now share this helper
+//  and differ ONLY in buffering, so the two paths cannot drift apart.
+//  Max width = 19 + 13 + 1 + 13 + 1 = 47 bits, so u64 suffices.
+namespace detail {
+struct HuffmanSymbolBits {
+    std::uint64_t bits{0};
+    std::uint32_t width{0};
+    bool          ok{false};
+    HuffmanError  error{HuffmanError::Ok};
+};
+[[nodiscard]] inline HuffmanSymbolBits
+huffman_symbol_bits(const HuffmanTable& table, QuantPair pair) noexcept
+{
+    HuffmanSymbolBits s{};
+    const std::uint32_t ax = pair.abs_x();
+    const std::uint32_t ay = pair.abs_y();
+    const std::uint32_t ext = huffman_ext_max(table.linbits);
+    if (ax > static_cast<std::uint32_t>(table.max_x) + ext
+        || ay > static_cast<std::uint32_t>(table.max_y) + ext) {
+        s.error = HuffmanError::ValueOutOfRange;
+        return s;
+    }
+    const auto idx = huffman_flat_index(table, ax, ay);
+    if (idx >= table.encode.size()) {
+        s.error = HuffmanError::ValueOutOfRange;
+        return s;
+    }
+    const HuffmanEncodeEntry& e = table.encode[idx];
+    if (e.length == 0) {
+        s.error = HuffmanError::InvalidCode;
+        return s;
+    }
+    std::uint64_t w = e.code;
+    std::uint32_t n = e.length;
+    if (table.linbits > 0 && ax >= table.max_x) {
+        w = (w << table.linbits) | (ax - table.max_x);
+        n += table.linbits;
+    }
+    if (ax != 0) {
+        w = (w << 1) | (pair.x < 0 ? 1u : 0u);
+        n += 1u;
+    }
+    if (table.linbits > 0 && ay >= table.max_y) {
+        w = (w << table.linbits) | (ay - table.max_y);
+        n += table.linbits;
+    }
+    if (ay != 0) {
+        w = (w << 1) | (pair.y < 0 ? 1u : 0u);
+        n += 1u;
+    }
+    s.bits  = w;
+    s.width = n;
+    s.ok    = true;
+    return s;
+}
+} // namespace detail
+
+// ---------------------------------------------------------------------------
 //  encode_pair: linbits extension support
 // ---------------------------------------------------------------------------
-
 [[nodiscard]] inline std::expected<void, HuffmanError>
 encode_pair(BitWriter& writer, const HuffmanTable& table, QuantPair pair) noexcept
 {
-    const std::uint32_t ax = pair.abs_x();
-    const std::uint32_t ay = pair.abs_y();
-
-    const std::uint32_t ext_x = huffman_ext_max(table.linbits);
-const std::uint32_t ext_y = ext_x;
-
-     if (ax > table.max_x + ext_x || ay > table.max_y + ext_y) {
-         return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
-     }
-
-     if (table.linbits == 0
-         && (ax > table.max_x || ay > table.max_y)) {
-         return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
-     }
-
-     const auto idx = huffman_flat_index(table, ax, ay);
-     if (idx >= table.encode.size()) {
-         return std::unexpected(HuffmanError::ValueOutOfRange);  // Descriptive error
-     }
-
-     const HuffmanEncodeEntry& e = table.encode[idx];
-     if (e.length == 0) {
-         return std::unexpected(HuffmanError::InvalidCode);  // Descriptive error
-     }
-
-     writer.write(e.code, e.length);
-     if (table.linbits > 0 && ax >= table.max_x) {
-         writer.write(ax - table.max_x, table.linbits);
-     }
-     if (ax != 0) writer.write_bit(pair.x < 0 ? 1u : 0u);
-
-     if (table.linbits > 0 && ay >= table.max_y) {
-         writer.write(ay - table.max_y, table.linbits);
-     }
-     if (ay != 0) writer.write_bit(pair.y < 0 ? 1u : 0u);
-
-     if (!writer.ok()) {
-         return std::unexpected(writer.error());
-     }
-     return {};
+    const auto sym = detail::huffman_symbol_bits(table, pair);
+    if (!sym.ok) return std::unexpected(sym.error);
+    if (sym.width > 32u) {
+        writer.write(static_cast<std::uint32_t>(sym.bits >> 32),
+                     sym.width - 32u);
+        writer.write(static_cast<std::uint32_t>(sym.bits), 32u);
+    } else {
+        writer.write(static_cast<std::uint32_t>(sym.bits), sym.width);
+    }
+    if (!writer.ok()) return std::unexpected(writer.error());
+    return {};
 }
 
 [[nodiscard]] std::expected<std::size_t, HuffmanError>
@@ -1008,6 +1048,17 @@ struct RecompressionConfig {
     std::uint32_t max_candidates{0};
     std::size_t min_savings{1};
     bool verify_round_trip{false};
+    /// Allow switching the count1 quadruple table (A <-> B). Default true.
+    /// Isolation knob: on the synthetic linbits corpus a reference decoder
+    /// (minimp3) disagrees with our own decode after an A->B switch even though
+    /// big_values bits, scalefactors and part2_3_length are provably identical.
+    /// Set false to keep the source count1 table while still re-deriving
+    /// part2_3_length; used by the self-test isolation probes.
+    bool switch_count1_table{true};
+    /// Allow switching the big_values region tables. Default true.
+    /// Isolation knob, complement of switch_count1_table: keep_original_table
+    /// pins BOTH switches, so a 2x2 factorial needs this one separately.
+    bool switch_big_values_table{true};
 };
 
 class HuffmanRecompressor {
@@ -1159,9 +1210,13 @@ compute_region_cost_batch_scalar(
     return detail::select_best_batch(out_costs.first(n));
 }
 
-/// The returned span references a thread_local buffer; a subsequent
-/// call on the same thread invalidates it. Consume before the next call.
-[[nodiscard]] std::span<const std::uint8_t>
+/// Returned BY VALUE (35 bytes): no thread_local buffer, so a second
+/// call cannot invalidate a previously returned list.
+struct CandidateList {
+    std::array<std::uint8_t, kNumHuffmanTables> ids{};
+    std::uint8_t count{0};
+};
+[[nodiscard]] CandidateList
 candidate_tables_for(std::span<const QuantPair> pairs) noexcept;
 
 // ============================================================================

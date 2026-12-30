@@ -315,6 +315,7 @@ compute_region_cost_avx512_batch(
     // The batch kernel IS the recompressor hot loop (brute_force).
     alignas(64) std::uint16_t cost_tbl[8][64] = {};
     bool use_permute[8] = {};
+    __m512i tclo[8]{}, tchi[8]{};   // hoisted permute tables (24/32 ZMM used)
     for (std::size_t t = 0; t < m; ++t) {
         const auto* tbl = tables[t];
         if (tbl == nullptr || tbl->encode.empty()) continue;
@@ -332,6 +333,8 @@ compute_region_cost_avx512_batch(
             if (grid <= 64) {
                 use_permute[t] = true;
                 core::detail::pack_cost_table(*tbl, cost_tbl[t], grid);
+                tclo[t] = _mm512_load_si512(cost_tbl[t]);
+                tchi[t] = _mm512_load_si512(cost_tbl[t] + 32);
             }
     }
     __m512i acc[8]{};
@@ -374,9 +377,7 @@ continue;
                                               vmax_x[t], vmax_y[t]);
             __m512i vlen;
             if (use_permute[t]) {
-                const __m512i clo = _mm512_load_si512(cost_tbl[t]);
-                const __m512i chi = _mm512_load_si512(cost_tbl[t] + 32);
-                vlen = permute_cost_lookup(clo, chi, idx);
+                vlen = permute_cost_lookup(tclo[t], tchi[t], idx);
             } else {
                 const __m512i len_off = _mm512_add_epi32(
                     _mm512_slli_epi32(idx, 1), vone);

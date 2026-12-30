@@ -58,7 +58,7 @@ build_table() noexcept
 inline constexpr auto kTable = build_table();
 
 /// Incremental update. `crc` starts at 0xFFFF and is carried across calls.
-[[nodiscard]] inline std::uint16_t
+[[nodiscard]] MP3PACKER_FORCE_INLINE std::uint16_t
 update(std::uint16_t crc, const std::uint8_t* data, usize size) noexcept
 {
     for (usize i = 0; i < size; ++i) {

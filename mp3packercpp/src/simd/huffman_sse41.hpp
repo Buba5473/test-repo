@@ -161,7 +161,7 @@ MP3PACKER_DEFINE_SIMD_FALLBACKS(sse41, kSse41BatchTables)
 //  Runtime dispatch helpers
 // ============================================================================
 
-MP3PACKER_DEFINE_HUFFMAN_DISPATCH(sse41, Sse41, kSse41MinPairs, sse41)
+MP3PACKER_DEFINE_HUFFMAN_DISPATCH(sse41, Sse41, kSse41MinPairs, sse41, (kSse41BatchPairs * 2))
 
 // ============================================================================
 //  Compile-time validation

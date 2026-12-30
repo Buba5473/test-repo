@@ -104,11 +104,17 @@
 /* API extension: LIKELY unused in-tree; for embedders. */
 #  define MP3PACKER_LIKELY(x)      __builtin_expect(!!(x), 1)
 #  define MP3PACKER_UNLIKELY(x)    __builtin_expect(!!(x), 0)
-/* API extension: unused in-tree; provided for embedders. */
+/* IN-TREE: FORCE_INLINE (crc16::update), NOINLINE (cold error paths),
+   LIKELY/UNLIKELY (bit-reader / cost kernels). RESTRICT and ASSUME_ALIGNED
+   remain API extensions for embedders. */
 #  define MP3PACKER_FORCE_INLINE   inline __attribute__((always_inline))
 #  define MP3PACKER_NOINLINE       __attribute__((noinline))
 #  define MP3PACKER_RESTRICT       __restrict__
-#  define MP3PACKER_ASSUME_ALIGNED(p, a) __builtin_assume_aligned((p), (a))
+#  if MP3PACKER_HAS_BUILTIN(__builtin_assume_aligned)
+#    define MP3PACKER_ASSUME_ALIGNED(p, a) __builtin_assume_aligned((p), (a))
+#  else
+#    define MP3PACKER_ASSUME_ALIGNED(p, a) (p)
+#  endif
 #else
 #  define MP3PACKER_HAS_BUILTIN(x) 0
 #  define MP3PACKER_LIKELY(x)      (x)

@@ -4,9 +4,8 @@
 #   MATRIX_JOBS:  parallel cases (default min(nproc,8); 1 = serial)
 #   MP3PACKER_REQUIRE_TOOLS=1: missing lame/ffmpeg is a failure, not a skip
 #
-# Every case owns a private working directory: the previous version wrote
-# o.mp3 / a.pcm / b.pcm / s1.mp3 / s4.mp3 into ONE shared TMP_DIR, which
-# makes any parallel execution corrupt its own fixtures.
+# Every case owns a private working directory, so parallel execution
+# never shares fixtures (o.mp3 / a.pcm / b.pcm / s1.mp3 / s4.mp3).
 set -euo pipefail
 MP3_LIB="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib.sh"
 source "$MP3_LIB"

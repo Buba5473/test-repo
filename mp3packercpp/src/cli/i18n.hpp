@@ -309,6 +309,7 @@ enum class Str : u16 {
     MsgDiagVbrHeader,             ///< fmt: VBR header flavour
     MsgDiagIsa,                   ///< fmt: active SIMD ISA
     WarnSkipExistingNoEffect,     ///< --skip-existing ignored under --force
+    MsgDiagPacker,                ///< fmt: packer counters (-vv)
     _Count,
     };
 

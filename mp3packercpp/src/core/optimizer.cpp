@@ -27,7 +27,9 @@
 //
 //  * verify_round_trip() compares ONLY fields that must survive a
 //    lossless round-trip:
-//        - header.version / header.mode
+//        - header.version / header.mode / header.layer
+//        - header.samplerate_idx / mode_ext / emphasis
+//        - header.copyright / original / is_private
 //        - side_info.scfsi[0..1]
 //        - side_info.gr_ch[..].{window_switching, block_type,
 //                              mixed_block_flag, global_gain,
@@ -431,7 +433,7 @@ Mp3Optimizer::report_progress(const ProgressInfo& info) noexcept
 // ---------------------------------------------------------------------------
 //  Reservoir failure diagnostics (stderr, --debug-parse only)
 // ---------------------------------------------------------------------------
-void
+MP3PACKER_NOINLINE void
 Mp3Optimizer::report_reservoir_failure() noexcept
 {
 if (!cfg_.parse.debug_parse) return;
@@ -1014,24 +1016,40 @@ std::vector<FrameHeader> lowered_layout;
 try { lowered_layout = headers; }
 catch (...) { headers = original; stats.shrink_rolled_back = true; return {}; }
 ReservoirConfig rcfg = detail::effective_reservoir_config(cfg_);
-rcfg.verify_round_trip = false;
-std::vector<FrameOutput> probe;
-try { probe.resize(n); }
+const u32 soft_bits = detail::soft_limit_bits_of(rcfg);
+// Incremental pool cache (same recurrence as apply_fill_reservoir):
+// a raise at j only affects frames >= j, so recompute_from(j) is
+// O(local) instead of a full O(n) solve per iteration.
+std::vector<u32> pool;
+try { pool.assign(n + 1, 0); }
 catch (...) { headers = original; stats.shrink_rolled_back = true; return {}; }
 const usize flush_period = (cfg_.chunk_frames != 0)
-    ? std::min<usize>(cfg_.chunk_frames, n) : n;
-BitReservoirSolver shrink_solver{rcfg};
+? std::min<usize>(cfg_.chunk_frames, n) : n;
 const auto refresh_all = [&]() noexcept {
-    for (usize i = 0; i < n; ++i)
-        inputs[i] = detail::make_frame_input(
-            stream.frames[i], headers[i], flush_period, i);
+for (usize i = 0; i < n; ++i)
+inputs[i] = detail::make_frame_input(
+stream.frames[i], headers[i], flush_period, i);
 };
 refresh_all();
-// solve() is authoritative: the redundant can_satisfy() pre-walk is dropped,
-// and inputs[] is refreshed incrementally by raise_at() / apply_prefix().
+usize fail_idx = n;
+const auto recompute_from = [&](usize j) noexcept {
+for (usize i = j; i < n; ++i) {
+const FrameInput* nxt = (i + 1 < n) ? &inputs[i + 1] : nullptr;
+const auto s = detail::reservoir_step(
+inputs[i], nxt, pool[i], soft_bits,
+rcfg.maximize_carryover, rcfg.prefer_immediate_flush,
+rcfg.minimize_reservoir);
+if (!s.ok) { fail_idx = i; return; }
+const u32 nc = s.carry;
+const bool same = (nc == pool[i + 1]);
+pool[i + 1] = nc;
+if (same && fail_idx > i) return;
+}
+fail_idx = n;
+};
+recompute_from(0);
 const auto feasible_now = [&]() noexcept -> bool {
-    return shrink_solver.solve(std::span<const FrameInput>{inputs},
-                               std::span<FrameOutput>{probe}).has_value();
+return fail_idx == n;
 };
 // Padding-first: +1 byte is far cheaper than a whole bitrate step.
 const auto raise_at = [&](usize i) noexcept -> bool {
@@ -1039,6 +1057,7 @@ const auto raise_at = [&](usize i) noexcept -> bool {
         headers[i].padding = true;
         inputs[i] = detail::make_frame_input(
             stream.frames[i], headers[i], flush_period, i);
+        recompute_from(i);
         return true;
     }
     if (headers[i].bitrate_idx >= original[i].bitrate_idx) return false;
@@ -1048,20 +1067,15 @@ const auto raise_at = [&](usize i) noexcept -> bool {
     headers[i].bitrate_idx = mask_to<u8, 4>(next);
     inputs[i] = detail::make_frame_input(
         stream.frames[i], headers[i], flush_period, i);
+    recompute_from(i);
     return true;
 };
 const usize max_iters = std::min<usize>(n * 8u + 16u, kMaxLayoutPasses);
 bool feasible = false;
 for (usize iter = 0; iter < max_iters; ++iter) {
     if (feasible_now()) { feasible = true; break; }
-    const auto fi = detail::find_reservoir_failure(
-        stream, std::span<const FrameInput>{inputs}, true,
-        ReservoirError::ConstraintUnsatisfiable, rcfg);
-    if (!fi.valid || fi.frame_index >= n) break;
-    const usize k = fi.frame_index;
-    // Bounded backward donor scan (mirrors apply_fill_reservoir): one hard
-    // transition must not roll back the whole tail. Donors before the
-    // current chunk's flush boundary cannot help, so stop there.
+    const usize k = fail_idx;
+    if (k >= n) break;
     const usize chunk_floor =
         (flush_period != 0) ? (k / flush_period) * flush_period : 0;
     const usize lookback = 16;
@@ -1071,6 +1085,13 @@ for (usize iter = 0; iter < max_iters; ++iter) {
     for (usize j = k + 1; j-- > floor; ) {
         if (raise_at(j)) { raised = true; break; }
     }
+    // Adaptive expansion: a quiet run longer than lookback must not
+    // force a premature prefix rollback.
+    if (!raised && floor > chunk_floor) {
+        for (usize j = floor; j-- > chunk_floor; ) {
+            if (raise_at(j)) { raised = true; break; }
+        }
+    }
     if (!raised) break;
 }
 if (!feasible) {
@@ -1078,6 +1099,7 @@ if (!feasible) {
         for (usize i = 0; i < n; ++i)
             headers[i] = (i < m) ? lowered_layout[i] : original[i];
         refresh_all();
+        recompute_from(0);
     };
     apply_prefix(0);
     if (!feasible_now()) {
@@ -1158,7 +1180,11 @@ Mp3Optimizer::run_pipeline_core(
         } catch (...) {
             return std::unexpected(OptimizeError::OutputTooLarge);
         }
-        VbrToCbrConverter conv{cfg_.vbr_to_cbr};
+        VbrToCbrConfig vcfg = cfg_.vbr_to_cbr;
+        // Chunked conversion continues the padding phase where the previous
+        // chunk stopped (stats.output_frames counts frames already emitted).
+        vcfg.padding_frame_offset = stats.output_frames;
+        VbrToCbrConverter conv{vcfg};
         auto rc = conv.convert_with_analysis(
             chunk_meas, *prescan_analysis,
             std::span<FrameHeader>{headers}, std::span<u16>{mdb});
@@ -1595,9 +1621,18 @@ audio_sizes[ci] = *audio_rc;
         }
     }
 
+// Surface the packer's own counters so -vv can report CRC /
+// main_data_begin / padding activity without a second walk.
 {
-usize borrowed_count = 0;
-BitCount peak{0};
+    const FramePackerStats& ps = packer.stats();
+    stats.crc_recomputed        += ps.crc_recomputed;
+    stats.crc_fallback_computed += ps.crc_fallback_computed;
+    stats.mdb_rewritten         += ps.main_data_begin_rewritten;
+    stats.padding_bits_removed  += ps.padding_removed;
+}
+{
+    usize borrowed_count = 0;
+    BitCount peak{0};
 for (const auto& rec : out_records) {
 if (rec.borrowed_bits.value > 0) ++borrowed_count;
 if (rec.reservoir_after_bits > peak) peak = rec.reservoir_after_bits;
@@ -2031,8 +2066,23 @@ BitrateMode actual_out_mode = stats.output_mode;
     const u64 total_samples = prescan_analysis.frame_count > 0
         ? static_cast<u64>(prescan_analysis.frame_count) * spf : 0;
 
-    std::array<u64, kSeekTocSize> toc_abs{};
-    usize next_toc_idx = 0;
+    // ONE TOC implementation, shared with the whole-stream path: collect
+        // SeekPoints and call build_xing_toc(). The private loop that used to
+        // live here rounded differently, so the same audio produced two XING
+        // bodies (first differing byte 60 = TOC entry 8) and chunked output was
+        // not idempotent: pass 1 took the whole-stream branch, pass 2 streamed.
+        SeekTableInput stream_seek{};
+        bool toc_collect = write_xing && want_toc && total_samples > 0;
+        if (toc_collect) {
+            stream_seek.sample_rate_hz    = prescan_analysis.sample_rate_hz;
+            stream_seek.samples_per_frame = spf;
+            stream_seek.frame_count       = prescan_analysis.frame_count;
+            try {
+                stream_seek.points.reserve(prescan_analysis.frame_count + 1);
+            } catch (...) {
+                toc_collect = false;   // OOM: emit no TOC rather than throw
+            }
+        }
     u64 cumulative_audio_bytes = 0;
     u64 cumulative_samples = 0;
     // Output bitrate accounting for ForceCbr / ForceVbr: the converters
@@ -2098,6 +2148,8 @@ BitrateMode actual_out_mode = stats.output_mode;
 
             chunk_headers.clear();
             chunk_mdb.clear();
+            // Padding-phase continuity for the per-chunk CBR/ABR converter.
+            stats.output_frames = out_frames;
 
             // Per-chunk pipeline. Prescan (when available) selects
             // the analysis-aware CBR path so per-chunk target bitrate
@@ -2131,23 +2183,29 @@ BitrateMode actual_out_mode = stats.output_mode;
             // Full structural verification runs in the non-streamed path
             // (optimize_streamed delegates when verify_round_trip is set).
 
-            if (write_xing && want_toc && total_samples > 0) {
-                for (usize fi = 0; fi < chunk_headers.size(); ++fi) {
-                    const u64 tb = chunk_headers[fi].frame_bytes();
-                    while (next_toc_idx < kSeekTocSize) {
-                        const u64 target =
-                            (static_cast<u64>(next_toc_idx) * total_samples)
-                            / kSeekTocSize;
-                        if (cumulative_samples < target) break;
-                        toc_abs[next_toc_idx] =
-                            static_cast<u64>(xing_slot_size)
-                          + cumulative_audio_bytes;
-                        ++next_toc_idx;
-                    }
-                    cumulative_audio_bytes += tb;
-                    cumulative_samples     += spf;
-                }
-            }
+            // byte_count needs the running total even when no TOC is wanted;
+                            // the old code accumulated only inside the TOC branch.
+                            if (write_xing) {
+                                for (usize fi = 0; fi < chunk_headers.size(); ++fi) {
+                                    const u64 tb = chunk_headers[fi].frame_bytes();
+                                    if (toc_collect
+                                        && stream_seek.points.size()
+                                           < stream_seek.points.capacity()) {
+                                        SeekPoint pt{};
+                                        pt.timestamp_ms = static_cast<u32>(
+                                            (cumulative_samples * 1000ull)
+                                            / (stream_seek.sample_rate_hz
+                                               ? stream_seek.sample_rate_hz : 44100u));
+                                        pt.byte_offset = static_cast<u32>(
+                                            static_cast<u64>(xing_slot_size)
+                                            + cumulative_audio_bytes);
+                                        pt.sample_offset = cumulative_samples;
+                                        stream_seek.points.push_back(pt);
+                                    }
+                                    cumulative_audio_bytes += tb;
+                                    cumulative_samples     += spf;
+                                }
+                            }
 
             if (write_xing && want_lame && !chunk_bytes.empty()) {
                 running_music_crc = crc16::update(
@@ -2190,20 +2248,65 @@ BitrateMode actual_out_mode = stats.output_mode;
     // Realised output mode from the packed headers: shrink may
     // turn a CBR input into VBR, which changes the XING/Info magic.
     if ((cfg_.output_mode == OutputMode::Preserve
-         || cfg_.output_mode == OutputMode::RecompressOnly)
+        || cfg_.output_mode == OutputMode::RecompressOnly)
         && out_frames > 0) {
         actual_out_mode = detail::classify_mode(out_hist, out_frames).mode;
         stats.output_mode = actual_out_mode;
+    }
+    // XING-decision consistency: the slot was reserved (or not) from the
+    // PRESCAN mode, but shrink can reclassify afterwards. If the post-pack
+    // decision differs, the chunked layout can never match the whole-stream
+    // layout (which decides post-shrink in plan_xing_slot), and a second
+    // pass over our output takes the other branch — i.e. non-idempotent
+    // bytes. Fall back to the whole-stream path so both passes agree.
+    {
+        auto xing_decision = [this](BitrateMode m) noexcept {
+            if (m == BitrateMode::VBR || m == BitrateMode::ABR)
+                return cfg_.xing.write_for_vbr;
+            if (m == BitrateMode::CBR) return cfg_.xing.write_for_cbr;
+            return false;
+        };
+        const bool want_now = cfg_.regenerate_xing_header
+            && cfg_.vbr_header_type != VbrHeaderType::None
+            && xing_decision(actual_out_mode);
+        if (!xing_decision_pinned_ && want_now != (xing_slot_size != 0)) {
+            // Re-run the SAME streamed pass with the XING decision pinned to
+            // the realised mode. Falling back to optimize_with_tags_impl()
+            // would drop the per-chunk reservoir flushes (chunk_frames == 0
+            // there), so a second pass over this output -- whose input mode
+            // is now VBR -- would take the streamed branch again and emit
+            // different bytes. Keeping the chunking identical is what makes
+            // the transform idempotent.
+            struct PinGuard {
+                Mp3Optimizer* self; bool sv; bool sc;
+                ~PinGuard() {
+                    self->cfg_.xing.write_for_vbr = sv;
+                    self->cfg_.xing.write_for_cbr = sc;
+                    self->xing_decision_pinned_ = false;
+                }
+            } pin{this, cfg_.xing.write_for_vbr, cfg_.xing.write_for_cbr};
+            cfg_.xing.write_for_vbr = want_now;
+            cfg_.xing.write_for_cbr = want_now;
+            xing_decision_pinned_ = true;
+            return optimize_streamed(input);
+        }
     }
 
     stats.parse_time = meta.stats.parse_time;
 
     if (write_xing && xing_slot_size != 0) {
-        while (next_toc_idx < kSeekTocSize) {
-            toc_abs[next_toc_idx] =
-                static_cast<u64>(xing_slot_size) + cumulative_audio_bytes;
-            ++next_toc_idx;
-        }
+        if (toc_collect
+                    && stream_seek.points.size() < stream_seek.points.capacity()) {
+                    SeekPoint pt{};
+                    pt.timestamp_ms = static_cast<u32>(
+                        (cumulative_samples * 1000ull)
+                        / (stream_seek.sample_rate_hz
+                           ? stream_seek.sample_rate_hz : 44100u));
+                    pt.byte_offset = static_cast<u32>(
+                        static_cast<u64>(xing_slot_size) + cumulative_audio_bytes);
+                    pt.sample_offset = cumulative_samples;
+                    stream_seek.points.push_back(pt);
+                }
         const u64 total_xing_bytes =
             static_cast<u64>(xing_slot_size) + cumulative_audio_bytes;
         XingHeaderFull x{};
@@ -2216,13 +2319,19 @@ BitrateMode actual_out_mode = stats.output_mode;
         x.byte_count  = static_cast<u32>(total_xing_bytes);
         x.quality     = cfg_.xing.quality;
 
-        if (x.has_toc && total_xing_bytes > 0) {
-            for (usize i = 0; i < kSeekTocSize; ++i) {
-                u64 s = (toc_abs[i] * 256ull) / total_xing_bytes;
-                if (s > 255ull) s = 255ull;
-                x.toc[i] = static_cast<u8>(s);
-            }
-        }
+        if (x.has_toc) {
+                    if (toc_collect && !stream_seek.points.empty()) {
+                        stream_seek.byte_count = total_xing_bytes;
+                        if (auto toc_rc = build_xing_toc(stream_seek);
+                            toc_rc.has_value()) {
+                            x.toc = *toc_rc;
+                        } else {
+                            x.has_toc = false;
+                        }
+                    } else {
+                        x.has_toc = false;   // never advertise an all-zero TOC
+                    }
+                }
         // Function scope on purpose: the XING/VBRI serialization below
         // lives outside the want_lame block and needs the same config.
         const XingWriterConfig xcfg = detail::effective_xing_config(
@@ -2251,7 +2360,14 @@ BitrateMode actual_out_mode = stats.output_mode;
                     meta.vbri.has_value() ? &*meta.vbri : nullptr,
                     /*slot_prereserved=*/true);
                 if (!slot_rc.has_value()) return std::unexpected(slot_rc.error());
-                ++total_frames;
+                        // Parity with the whole-stream path: written_xing must describe the
+                        // header we actually emitted (the CLI reads it at -vv).
+                        if (cfg_.vbr_header_type == VbrHeaderType::Vbri) {
+                            result.written_xing.reset();
+                        } else {
+                            result.written_xing = x;
+                        }
+                        ++total_frames;
     }
 
     append_trailing_tags(output, meta, input, cfg_);
@@ -2288,9 +2404,10 @@ BitrateMode actual_out_mode = stats.output_mode;
             (out_kbps_sum + out_frames / 2) / out_frames);
     }
         if (out_frames > 0) {
-            stats.theoretical_min_bytes = theoretical_minimum_size_from_totals(
-                theo_main_bits, out_frames,
-                meta.stats.version, meta.stats.channel_mode).value;
+            stats.theoretical_min_bytes =
+                static_cast<usize>(theoretical_minimum_bytes64_from_totals(
+                    theo_main_bits, out_frames,
+                    meta.stats.version, meta.stats.channel_mode));
         }
     stats.frames_skipped = meta.stats.frames_skipped;
     stats.warnings       = meta.stats.frames_skipped;
@@ -2345,9 +2462,9 @@ last_reservoir_failure_ = ReservoirFailureInfo{};
 //  Stage 7: output assembly — ONE implementation
 // ============================================================================
 //
-//  optimize_with_tags_impl() and pack(Prepared&&, ByteView) previously
-//  carried ~80 near-identical lines each. Only the guards differed;
-//  they are all preserved here.
+//  Shared by optimize_with_tags_impl() and pack(Prepared&&, ByteView):
+//  tag copying, the reserved VBR slot, frame bytes and trailing tags are
+//  assembled here exactly once.
 //
 std::expected<ByteVector, OptimizeError>
 Mp3Optimizer::assemble_output(
@@ -2618,8 +2735,7 @@ Mp3Optimizer::pack(Prepared&& prep) noexcept
 {
     // Delegates to the tag-preserving overload. Empty ByteView{} means
     // "no ID3v2 / APE / Lyrics3 / ID3v1 to copy" — that overload
-    // skips every tag path when original_input is empty. Removes
-    // the ~150-line pipeline duplication that lived here before.
+    // skips every tag path when original_input is empty.
     return pack(std::move(prep), ByteView{});
 }
 
@@ -2647,7 +2763,11 @@ Mp3Optimizer::pack(Prepared&& prep, ByteView original_input) noexcept
 {
     OptimizeResult result;
     OptimizeStats& stats = result.stats;
-    stats.input_bytes             = prep.analysis.total_bytes;
+    // Same denominator as optimize(ByteView): the whole source file when
+    // available (tags included), otherwise the parsed frame bytes.
+    stats.input_bytes             = original_input.empty()
+        ? prep.analysis.total_bytes
+        : original_input.size();
     stats.input_frames            = prep.analysis.frame_count;
     stats.input_bitrate_avg_kbps  = prep.analysis.avg_bitrate_kbps;
     stats.input_bitrate_min_kbps  = prep.analysis.min_bitrate_kbps;
@@ -2875,8 +2995,9 @@ stats.frames_truncated = parsed.stats.frames_truncated;
             const auto& df = parsed.frames[i];
             ti.push_back(detail::make_frame_input(df, df.header, fp, i));
         }
-        stats.theoretical_min_bytes = theoretical_minimum_size(
-                        ti, parsed.stats.version, parsed.stats.channel_mode).value;
+        stats.theoretical_min_bytes =
+            static_cast<usize>(theoretical_minimum_bytes64(
+                ti, parsed.stats.version, parsed.stats.channel_mode));
         // Feasibility of the INPUT layout: tells the user during
         // --analyze why a later --optimize would fail, instead of
         // discovering it only after a full recompress+pack pass.

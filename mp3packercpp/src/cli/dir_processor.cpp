@@ -188,9 +188,10 @@ walk_tree(const fs::path& root, bool recursive, bool follow_symlinks,
         if (!recursive) {
             fs::directory_iterator it{root, opts, ec};
             if (ec) return std::unexpected(BatchError::RootNotAccessible);
-            for (const auto& entry : it) {
+            for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
                 if (!keep_going()) return {};
-                if (!visit_entry(entry)) return {};
+                if (!visit_entry(*it)) return {};
             }
             return {};
         }
@@ -215,7 +216,9 @@ walk_tree(const fs::path& root, bool recursive, bool follow_symlinks,
                 continue;
             }
             first = false;
-            for (const auto& entry : it) {
+            for (const fs::directory_iterator end; it != end; it.increment(ec)) {
+                if (ec) { ec.clear(); continue; }
+                const auto& entry = *it;
                 if (!keep_going()) return {};
                 std::error_code dec;
                 if (entry.is_directory(dec) && !dec) {
@@ -315,6 +318,25 @@ exclude_suffix(std::string_view suffix)
 
 } // namespace filters
 
+namespace {
+/// ONE default-filter installation for the constructor and set_config().
+/// On allocation failure the caller latches filter_install_failed_ and the
+/// batch accepts nothing (fail-closed) instead of terminating.
+[[nodiscard]] bool
+install_default_filter(DirProcessorConfig& cfg) noexcept
+{
+    if (cfg.filter) return true;
+    try {
+        cfg.filter = filters::combine_and(
+            filters::by_extension(kDefaultExtension),
+            filters::exclude_suffix(kDefaultOutputSuffix));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+} // anonymous namespace
+
 // ============================================================================
 //  DirProcessor: construction / configuration
 // ============================================================================
@@ -322,12 +344,7 @@ exclude_suffix(std::string_view suffix)
 DirProcessor::DirProcessor(DirProcessorConfig cfg) noexcept
     : cfg_(std::move(cfg))
 {
-    // Install a default filter if none was provided.
-    if (!cfg_.filter) {
-        cfg_.filter = filters::combine_and(
-        filters::by_extension(kDefaultExtension),
-        filters::exclude_suffix(kDefaultOutputSuffix));
-    }
+    filter_install_failed_ = !install_default_filter(cfg_);
     // Resolve thread count once, at construction.
     cfg_.threads = resolve_thread_count(cfg_.threads);
 }
@@ -335,11 +352,7 @@ DirProcessor::DirProcessor(DirProcessorConfig cfg) noexcept
 void
 DirProcessor::set_config(DirProcessorConfig cfg) noexcept
 {
-    if (!cfg.filter) {
-        cfg.filter = filters::combine_and(
-        filters::by_extension(kDefaultExtension),
-        filters::exclude_suffix(kDefaultOutputSuffix));
-    }
+    filter_install_failed_ = !install_default_filter(cfg);
     cfg.threads = resolve_thread_count(cfg.threads);
     // Sizes were recorded for the previous configuration/root; keeping
     // them would let the sort pass use stale volumes.
@@ -394,6 +407,9 @@ std::optional<u64>
 DirProcessor::accept_file(const fs::path& path,
                           std::optional<u64> known_size) const noexcept
 {
+    // Fail closed when the default filter could not be installed (OOM).
+    if (filter_install_failed_) return std::nullopt;
+
     // ---- Must be a regular file (not dir, symlink target, etc.) ----------
     std::error_code ec;
     if (!fs::is_regular_file(path, ec)) {
@@ -522,6 +538,7 @@ fs::path
 DirProcessor::compute_output_path(const fs::path& input,
                                   const fs::path& root) const noexcept
 {
+    try {
     // ---- No output_dir: append suffix to input ---------------------------
     if (cfg_.output_dir.empty()) {
         return mp3packer::platform::upath::replace_extension(
@@ -531,6 +548,9 @@ input, kDefaultOutputSuffix);
     // ---- Output_dir with subdirectory preservation -----------------------
     if (cfg_.preserve_subdirs && !root.empty()) {
         const fs::path rel = safe_relative(input, root);
+        // relative_safe() yields an empty path on allocation failure; use the
+        // flat layout instead of joining an empty component.
+        if (rel.empty()) return cfg_.output_dir / input.filename();
         // join_safe() rejects traversal / absolute components.
         if (auto joined_rel = mp3packer::platform::upath::join_safe(
                 cfg_.output_dir, rel); joined_rel.has_value()) {
@@ -545,6 +565,11 @@ input, kDefaultOutputSuffix);
         return *joined_flat;
     }
     return cfg_.output_dir / input.filename();
+    } catch (...) {  // mp3packer-patch:dirproc-compute-output-path-guard
+        // noexcept boundary: path concatenation allocates. An empty result
+        // lets process_one() report a per-file IoError instead of terminating.
+        return {};
+    }
 }
 
 // ============================================================================
@@ -607,9 +632,11 @@ DirProcessor::emit_progress(const BatchProgress& info) noexcept
 
 FileResult
 DirProcessor::process_one(const fs::path& input,
-                          const fs::path& root) noexcept
+                          const fs::path& root,
+                          u32 inner_threads) noexcept
 {
     FileResult result;
+    try {
     result.input_path = input;
 
     const auto t_start = Clock::now();
@@ -625,6 +652,11 @@ DirProcessor::process_one(const fs::path& input,
     // ---- Compute output path early ---------------------------------------
     //  Needed to check `skip_existing` before reading the input file.
     result.output_path = compute_output_path(input, root);
+    if (result.output_path.empty()) {
+        return finish(FileStatus::IoError,
+            mp3packer::core::file_io::detail::safe_string(
+                "cannot compute output path (out of memory)"));
+    }
     // normalize_for_storage(): platform-preferred separators.
     if (auto norm = mp3packer::platform::upath::normalize_for_storage(
             result.output_path); norm.has_value()) {
@@ -677,6 +709,7 @@ DirProcessor::process_one(const fs::path& input,
     //  boundaries via should_cancel(); external cancellation is
     //  forwarded to the per-file optimizer via cancel_flag.
     auto opt_cfg = cfg_.optimizer;
+    opt_cfg.threads = inner_threads;
     // abort_immediately=false => finish the current file first.
     if (cfg_.abort_immediately) {
         opt_cfg.cancel_flag = cfg_.cancel_flag ? cfg_.cancel_flag
@@ -757,6 +790,13 @@ DirProcessor::process_one(const fs::path& input,
         : 1.0;
     result.duration = std::chrono::duration_cast<Us>(Clock::now() - t_start);
     return result;
+    } catch (...) {  // mp3packer-patch:dirproc-process-one-guard
+        result.status = FileStatus::IoError;
+        result.error_message =
+            mp3packer::core::file_io::detail::safe_string(
+                "out of memory while processing file");
+        return result;
+    }
 }
 
 // ============================================================================
@@ -805,6 +845,24 @@ atomic_files_collision_.store(0, std::memory_order_relaxed);
     //  This improves tail-latency: large files start first, so by the time
     //  we're near the end, all remaining files are small.
     //
+    // One stat pass, reused by the size sort and the byte-weighted ETA.
+    std::vector<u64> file_sizes;
+    try { file_sizes.assign(files.size(), 0); }
+    catch (...) { return std::unexpected(BatchError::InternalError); }
+    u64 total_bytes = 0;
+    for (usize i = 0; i < files.size(); ++i) {
+        u64 sz = 0;
+        const auto cached = size_cache_.find(files[i]);
+        if (cached != size_cache_.end()) sz = cached->second;
+        else {
+            std::error_code sec;
+            const auto fs_sz = fs::file_size(files[i], sec);
+            sz = sec ? 0 : static_cast<u64>(fs_sz);
+        }
+        file_sizes[i] = sz;
+        total_bytes += sz;
+    }
+    atomic_bytes_processed_.store(0, std::memory_order_relaxed);
     if (cfg_.sort_by_size_desc) {
         std::vector<std::pair<u64, usize>> sizes;
         try {
@@ -813,18 +871,8 @@ atomic_files_collision_.store(0, std::memory_order_relaxed);
             return std::unexpected(BatchError::InternalError);
         }
 
-        for (usize i = 0; i < files.size(); ++i) {
-        u64 sz = 0;
-        const auto cached = size_cache_.find(files[i]);
-        if (cached != size_cache_.end()) {
-            sz = cached->second;
-        } else {
-            std::error_code ec;
-            const auto fs_sz = fs::file_size(files[i], ec);
-            sz = ec ? 0 : static_cast<u64>(fs_sz);
-        }
-        sizes.emplace_back(sz, i);
-    }
+        for (usize i = 0; i < files.size(); ++i)
+            sizes.emplace_back(file_sizes[i], i);
 
         std::sort(sizes.begin(), sizes.end(),
                   [](const auto& a, const auto& b) {
@@ -837,10 +885,15 @@ atomic_files_collision_.store(0, std::memory_order_relaxed);
         } catch (...) {
             return std::unexpected(BatchError::InternalError);
         }
+        std::vector<u64> sorted_sizes;
+        try { sorted_sizes.reserve(files.size()); }
+        catch (...) { return std::unexpected(BatchError::InternalError); }
         for (const auto& [sz, idx] : sizes) {
             sorted.push_back(std::move(files[idx]));
+            sorted_sizes.push_back(sz);
         }
         files = std::move(sorted);
+        file_sizes = std::move(sorted_sizes);
     }
 
     // ---- Prepare result storage ------------------------------------------
@@ -886,29 +939,18 @@ return std::unexpected(BatchError::InternalError);
     // leaves cores idle. Hand the spare capacity to the per-file
     // optimizer so large files use frame-level threading. The guard
     // restores the original setting on every exit path.
-    struct InnerThreadBudgetGuard {
-        DirProcessor* self;
-        u32 saved;
-        ~InnerThreadBudgetGuard() {
-            if (self != nullptr) self->cfg_.optimizer.threads = saved;
-        }
-    } inner_budget_guard{this, cfg_.optimizer.threads};
+    // Inner thread budget is a LOCAL value passed to process_one();
+    // cfg_ is never mutated during a run, so config() stays stable.
+    u32 inner_threads = cfg_.optimizer.threads;
     if (n > 0) {
         const u32 hw = std::thread::hardware_concurrency();
         const u32 active_file_threads =
             (thread_count < static_cast<u32>(n))
                 ? thread_count : static_cast<u32>(n);
-        // thread_count == 1 means an explicit --serial / --jobs 1 (or a
-        // single-core host). Boosting there would silently reintroduce the
-        // per-file parallelism the user asked to disable.
         if (thread_count > 1 && hw > active_file_threads && active_file_threads > 0) {
-            // hw / active_file_threads is already <= hw; the ceiling
-            // only guards against absurd values on high-core hosts.
-            // Capping at 8 starved the single-large-file case, which
-            // is exactly what this budget exists for.
             u32 per_file = hw / active_file_threads;
             if (per_file > 32u) per_file = 32u;
-            if (per_file > cfg_.optimizer.threads) cfg_.optimizer.threads = per_file;
+            if (per_file > inner_threads) inner_threads = per_file;
         }
     }
 
@@ -937,8 +979,17 @@ p.files_collision = atomic_files_collision_.load(std::memory_order_relaxed);
         const usize done = p.completed();
         const auto elapsed_ms = p.elapsed.count();
         if (done > 0 && elapsed_ms > 0) {
-            const auto per_file = elapsed_ms / static_cast<i64>(done);
-            p.eta = Ms{static_cast<i64>(n > done ? n - done : 0) * per_file};
+            const u64 done_bytes =
+                atomic_bytes_processed_.load(std::memory_order_relaxed);
+            if (total_bytes > 0 && done_bytes > 0 && done_bytes < total_bytes) {
+                const f64 per_byte =
+                    static_cast<f64>(elapsed_ms) / static_cast<f64>(done_bytes);
+                p.eta = Ms{static_cast<i64>(
+                    per_byte * static_cast<f64>(total_bytes - done_bytes))};
+            } else {
+                const auto per_file = elapsed_ms / static_cast<i64>(done);
+                p.eta = Ms{static_cast<i64>(n > done ? n - done : 0) * per_file};
+            }
         }
         const f64 seconds = static_cast<f64>(elapsed_ms) / 1000.0;
         if (seconds > 0.0)
@@ -950,7 +1001,12 @@ p.files_collision = atomic_files_collision_.load(std::memory_order_relaxed);
     // cancellation race-free and removes the static-range tail imbalance.
     // std::atomic is neither copyable nor movable: a vector of them
     // cannot be resize()d. Use a plain array via unique_ptr.
-    auto claimed = std::make_unique<std::atomic<bool>[]>(n);
+    std::unique_ptr<std::atomic<bool>[]> claimed;
+    try {
+        claimed = std::make_unique<std::atomic<bool>[]>(n);
+    } catch (...) {
+        return std::unexpected(BatchError::InternalError);
+    }
     for (usize i = 0; i < n; ++i)
         claimed[i].store(false, std::memory_order_relaxed);
 
@@ -986,6 +1042,7 @@ p.files_collision = atomic_files_collision_.load(std::memory_order_relaxed);
 // Configuration error, not a processing failure: count separately,
 // do not trip the consecutive-failure breaker.
 atomic_files_collision_.fetch_add(1, std::memory_order_relaxed);
+atomic_bytes_processed_.fetch_add(file_sizes[i], std::memory_order_relaxed);
 emit_for(i);
 if (should_cancel()) drain();
 return;
@@ -996,7 +1053,7 @@ return;
             drain();
             return;
         }
-        FileResult r = process_one(files[i], root);
+        FileResult r = process_one(files[i], root, inner_threads);
         r.input_path = files[i];
         switch (r.status) {
         case FileStatus::Success:
@@ -1017,6 +1074,7 @@ return;
             break;
         }
         results[i] = std::move(r);
+        atomic_bytes_processed_.fetch_add(file_sizes[i], std::memory_order_relaxed);
         emit_for(i);
         if (should_cancel()) drain();
     };
@@ -1202,6 +1260,7 @@ for_each_mp3_file(const fs::path& root, bool recursive,
                   bool include_hidden, bool follow_symlinks,
                   Fn&& fn) noexcept
 {
+    try {
     std::error_code ec;
     if (!fs::exists(root, ec)) return std::unexpected(BatchError::RootNotFound);
     if (ec) return std::unexpected(BatchError::RootNotAccessible);
@@ -1231,6 +1290,9 @@ for_each_mp3_file(const fs::path& root, bool recursive,
     // can no longer diverge between the counters and the file list.
     return walk_tree(root, recursive, follow_symlinks, visit,
                      []() noexcept { return true; });
+    } catch (...) {  // mp3packer-patch:dirproc-foreach-mp3-guard
+        return std::unexpected(BatchError::InternalError);
+    }
 }
 
 std::expected<usize, BatchError>

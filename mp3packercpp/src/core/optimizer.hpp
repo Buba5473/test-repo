@@ -475,6 +475,11 @@ struct OptimizeStats {
     /// Non-negative: raising bitrate always enlarges the slot.
     usize fill_reservoir_bytes_added{0};
 
+    // ---- Packer (FramePackerStats, surfaced at -vv) ------------------------
+    usize crc_recomputed{0};
+    usize crc_fallback_computed{0};
+    usize mdb_rewritten{0};
+    usize padding_bits_removed{0};
     // ---- Reservoir ---------------------------------------------------------
     usize    reservoir_frames_borrowed{0};
     BitCount reservoir_peak_bits{0};
@@ -902,6 +907,11 @@ bool                         slot_prereserved = false) noexcept;
     std::vector<FrameOutput> last_solver_outputs_;
     // Reset at the start of every run, alongside last_solver_outputs_.
     ReservoirFailureInfo last_reservoir_failure_{};
+
+    // Set while optimize_streamed() re-runs itself with the XING decision
+    // pinned to the realised output mode. Guarantees the retry happens at
+    // most once (the pinned decision always agrees with the reserved slot).
+    bool xing_decision_pinned_{false};
 };
 
 // ============================================================================
@@ -1163,8 +1173,8 @@ theoretical_min_for_stream(const ParsedStream& s,
     const usize n = std::min(s.frames.size(), hs.size());
     for (usize i = 0; i < n; ++i)
         bits += total_main_data_bits(s.frames[i], hs[i]);
-    return theoretical_minimum_size_from_totals(
-        bits, n, s.stats.version, s.stats.channel_mode).value;
+    return static_cast<usize>(theoretical_minimum_bytes64_from_totals(
+        bits, n, s.stats.version, s.stats.channel_mode));
 }
 [[nodiscard]] inline std::pair<usize, FrameHeader>
 plan_xing_slot(const OptimizerConfig& cfg, const OptimizeStats& stats,

@@ -737,8 +737,9 @@ struct FramePackerStats {
 /// own aggregates; embedders driving FramePacker directly use these.
     std::size_t frames_packed{0};
     std::size_t bytes_written{0};
-    // API extension: packer diagnostics for embedders; the optimizer
-    // keeps its own aggregates.
+    // IN-TREE: Mp3Optimizer::pack_all_frames() aggregates these into
+    // OptimizeStats (crc_recomputed / crc_fallback_computed / mdb_rewritten /
+    // padding_bits_removed), rendered by the CLI at -vv.
     std::size_t crc_recomputed{0};
     /// Frames where recompute_crc was OFF and the source CRC was
     /// missing — a fresh CRC was computed to keep the frame valid
