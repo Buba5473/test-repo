@@ -1,0 +1,375 @@
+2026-12-27  buba5473
+version 1.3.8
+Audit pass 9 (anal.docx + external reviews)
+* CORRECTION to pass 8: GPT EndingLBA is inclusive, so start == end is a legal
+  one-sector partition. The 'zero length' rejection added in pass 8 broke such
+  disks; it is removed, the unit test now accepts start == end and rejects end < start.
+* validate_layout() guards disk_big_enough() and validate_entries() guards the
+  buffer size: both are public API and used to underflow / read out of bounds.
+* make_header() no longer wraps LastUsableLBA; write_protective_mbr() emits an empty
+  table for a degenerate medium; check_boot_sector() rejects disk_len == 0 and
+  accepts the UEFI-legal saturated 0xFFFFFF ending CHS written by other tools.
+* Error derives from std::exception (payload renamed to 'message', what() overrides).
+* The streaming CRC is crc32_update(); crc32() is the finalising wrapper.
+* Progress percentage cannot overflow; write_backup() uses a PID-unique temp name;
+  confirm() flushes the prompt; -h/--help/--version win over any other argument.
+* parse_tbl() diagnoses an EBR whose logical entry has start 0 or length 0.
+* Windows: volume enumeration uses a read-only disk handle and matches spanned
+  volumes through VOLUME_GET_VOLUME_DISK_EXTENTS; the session locks/dismounts and
+  the write handle is taken only after confirmation, so an aborted run changes nothing.
+* The primary GPT is written before the backup copy.
+* Warnings: EBR inside a partition, misaligned partitions, unchecked --capacity,
+  MBR LBA units when --block-size is not 512.
+* CMake: -U_FORTIFY_SOURCE, one genex per flag, no duplicated -O flags.
+* build-msys2.sh: the PE OS/subsystem version linker flags are dropped - with
+  binutils 2.47 they make the Windows loader refuse the image (0xC000007B);
+  --high-entropy-va stays, the image carries a .reloc section. A post-link
+  smoke gate now runs before stripping, so a dead image fails in seconds.
+* build-msys2.sh validates --jobs, falls back to PATH for cmake/ninja and picks the
+  ASan runtime matching the compiler version; syntax_check.sh counts the CMake check.
+* Rejected after review: buffer alignment (no FILE_FLAG_NO_BUFFERING is used),
+  FSCTL_ALLOW_EXTENDED_DASD_IO (we write the disk handle, not volumes), the claim
+  that seed_entropy() constructs random_device outside try (it does not), and the
+  claim that truncating bytes/bs can grow the file (it rounds down).
+
+2026-12-27  buba5473
+version 1.3.7
+Consolidation pass 8
+* validate_entries() really rejects zero-length GPT entries now; the unit test
+  that asserted this could only fail before.
+* CMake defines NOMINMAX/UNICODE for Windows: windows.h reached every TU through
+  gptgen_core.hpp and its min macro broke std::min call sites under MSVC.
+* checked_block_size() is shared by -w and --verify-only; a block device must be
+  addressed in its own logical sectors, larger blocks are image-only.
+* --verify-only derives the disk length from AlternateLBA, cross-checks --capacity
+  against the header and bounds the entry count; read_blocks() caps every allocation.
+* verify_gpt_staged() is the single verification implementation: the disk and image
+  readers only fetch blocks, so both report the same seven stages in the same order.
+  Entry reads are bounded by entry_blocks_for(count, bs) instead of the reserved area.
+* validate_options() centralises option conflicts; Options::given replaces the local
+  32-bit mask (1u << id was undefined for id >= 32).
+* cli_options carries the numeric bounds and Kind::number drives one parser.
+* Windows: one volume enumeration reports mount points and locks the volumes; a
+  failed lock aborts unless --force. mounted() is no longer a stub there.
+* Conversion refuses a medium that already carries a backup GPT header.
+* write_backup() fsyncs the parent directory; open_file()/path_from_utf8() give every
+  file a wide-char Windows boundary; the console is switched to UTF-8.
+* Linux mount detection unescapes /proc/mounts octal sequences and reads /proc/swaps.
+* GPTGEN_NATIVE_IO moved from a build-script source patch into the sources.
+* Revived: Disk::path(), verify_disk() (now with a sink and a test), Kind, mounted().
+  Marked @api-extension: Progress::active(), the typed validate_entries() overload.
+* Added check_consistency.py (previously referenced but absent) and a CTest entry.
+* Stale v1-v4 patch markers and their artifact names are gone.
+
+2026-12-26  buba5473
+version 1.3.6
+Syntax pass 7
+* output_image_path(): 'const fs::path leaf(std::string(name));' was a most
+  vexing parse - it declared a function leaf(std::string name), which made
+  'dir / leaf' ill-formed and left the parameter 'name' unused. Braces make it
+  a variable definition; all three diagnostics (-Wvexing-parse, the operator/
+  error and -Wunused-parameter) disappear together.
+
+2026-12-26  buba5473
+version 1.3.6
+Syntax-check pass 6
+* Renamed the core helper is_regular_file() to is_plain_file(). The old name
+  collided with std::filesystem::is_regular_file through argument-dependent
+  lookup (the argument is an fs::path), making every unqualified call in
+  gptgen.cpp ambiguous, while the call inside Disk silently resolved to the
+  throwing std:: overload. A distinct name removes the hazard for embedders too.
+* Removed a dangling 'bool is_output_image(const fs::path& p)' signature line
+  that v3 left above the output_image_path() definition (the v3 replacement
+  consumed the body but not the signature), which broke parsing of
+  gptgen_core.cpp at that point.
+* CMake C++23 probe is now two-stage: a compile-only STATIC_LIBRARY try-compile
+  validates the headers, then a link probe runs; when the plain link fails the
+  probe retries with libstdc++exp and links it into gptgen_core PUBLIC. This
+  fixes configure on toolchains where std::print/std::format symbols live in
+  libstdc++exp (observed on UCRT64 GCC 16).
+* Re-indented the LBA1 pre-check inserted by v1, silencing
+  -Wmisleading-indentation.
+
+2026-12-26  buba5473
+version 1.3.6
+Consistency pass 5
+* Unit test for put_name(u16string_view) checked the wrong code unit: U+00A0
+  sits at index 3 of u"EFI\u00A0SYS", the assertion used index 4 ('S').
+* probe_geometry() on Windows no longer issues IOCTL_DISK_GET_LENGTH_INFO when
+  DISK_GEOMETRY_EX already reported the size; the extra syscall ran
+  unconditionally and silently overwrote the first answer.
+* guid::RawGuid is exercised by static_asserts instead of being an unused alias.
+* Added check_consistency.py: cross-verifies versions, the Opt/cli_options/
+  parse_args/README chain, declaration-definition pairing, @api-extension test
+  coverage, the v1-v4 marker chain, the absence of the rejected patch1 variants,
+  test.sh image cleanup and the build-script native-io anchors.
+
+2026-12-26  buba5473
+version 1.3.6
+Cleanup pass 4 (audit-driven)
+* Removed the dead Result<bool> verify_disk() wrapper: verify_disk_staged()
+  plus verify_result() cover embedders, verify() covers the by-path case.
+* check_entry_array() unifies the four CRC+validate_entries sites (primary and
+  backup, disk and images); messages are byte-identical to before.
+* Disk::prepare() unifies the offset/seek prologue of read() and write(); the
+  distinct "cannot open" / "cannot open for writing" messages stay with their
+  callers.
+* probe_or_die() (two overloads: open handle / path) plus
+  geometry_stat_fallback() remove the geometry-resolution clone between run()
+  and verify_only(); run() still probes through its own handle, so no second
+  open is introduced on Linux where the write handle holds O_EXCL.
+* Tests: put_name(u16) NUL-termination, check_boot_sector positive/negative
+  for both keepmbr modes, and an end-to-end verify_images_staged round trip
+  whose corrupted backup header is reported as stage 'backup header'.
+* Kept deliberately: the four one-line Progress::finish() calls - a destructor
+  would move the bar's newline after the success message on a TTY.
+
+2026-12-26  buba5473
+version 1.3.6
+Feature pass 3 (output directory, logging, progress, structured verify)
+* --output-dir <path> places primary.img/secondary.img in a chosen directory,
+  created at write time only (never during --dry-run). output_image_path() is
+  the single name-to-path mapping; is_output_image(), the source guard, the
+  backup guard and verify_images() all take the directory, so the collision
+  rules keep working when the images move. The one-argument is_output_image()
+  still works, so existing callers and tests are unaffected. Combining
+  --output-dir with --write or --verify-only is rejected.
+* --log-file <path> opens an append-mode audit trail. warn()/note() mirror into
+  it even under --quiet; log_msg() records the run banner, the target, write
+  operations, progress milestones and every verification stage. The log may
+  not be the target, the MBR backup or an output image. A RAII guard closes it
+  on every exit path, including exceptions, and both catch blocks log the error.
+* Progress: one Progress class with set/add/step, a bar on stderr when it is a
+  terminal, percentage lines when --progress forces it on a redirected stderr,
+  and log milestones in every case. --no-progress and --quiet switch it off.
+  The medium writes advance by blocks, the image writer by bytes (its zero
+  padding is genuinely chunked), verification by stage. No callback parameter
+  was added to Disk::read/write: a whole write is one chunk at these sizes, so
+  such a hook would have been a dead parameter.
+* Structured verification: VerifyStage, verify_stage_count and VerifyReport
+  carry the failing stage in the return value, so embedders get structured
+  failure information without installing a callback. VerifySink additionally
+  reports every stage with its detail. verify_disk_staged(), verify_staged()
+  and verify_images_staged() are the single implementations; verify_disk(),
+  verify() and verify_images() are thin wrappers over one shared verify_result()
+  formatter, and one shared stage_pass()/stage_fail() pair does the reporting
+  for both the disk and the image path. verify_images() now also checks the
+  geometry, so both paths always report the same seven stages.
+* The CLI prints "[ok]/[FAIL] <stage>" through one stage_sink() shared by -w
+  and --verify-only; quiet() gates it, which makes that accessor used code.
+* Image writing checks fclose() as well as flush().
+* Tests: a 68-block disk verifies end to end with exactly seven stages, a
+  corrupted backup header is reported as stage 'backup header' both in the
+  report and in the formatted error; log contents under --quiet, the Progress
+  lifecycle, the four new switches and directory-aware guards are covered.
+  test.sh exercises --output-dir, --log-file, the option conflicts and a real
+  staged failure on the medium.
+
+2026-12-26  buba5473
+version 1.3.6
+Hardening pass 2 (review of anal.docx)
+* crc32() gained a streaming overload; check_header() no longer copies the
+header into a std::vector - crc32_header() walks the original buffer with the
+CRC field treated as four zero bytes. No allocation on the verification path.
+* verify_disk()/verify_images() call the flat span validator directly instead
+of copying the whole array into a std::vector<Entry> first, and read each disk
+GUID once instead of twice.
+* validate_entries() rejects zero-length GPT entries, matching validate_layout().
+* The extended container is only recorded from the MBR (curr_lba == 0), so an
+EBR link can never shrink it; covered by a three-level EBR unit test.
+* parse_disk_guid() centralises strict parsing and all-zero rejection; the
+CLI no longer rejects "--disk-guid=-X" with a bogus "missing argument".
+* is_output_image() compares canonical paths: sub/primary.img is no longer
+mistaken for the output image written to the working directory.
+* fatal() carries an explicit std::errc and main() prints it when it is not the
+generic io_error, so Error::code is no longer write-only.
+* --quiet suppresses warnings and notes; confirm() explains an EOF answer.
+* --block-size is validated against the logical sector reported by the device;
+regular files without --block-size get an explicit note about the 512 assumption.
+* Capacity falls back to stat() when probing reported no size.
+* Windows: UTF-8 argv via GetCommandLineW/CommandLineToArgvW, wide volume
+enumeration, the disk size is taken from DISK_GEOMETRY_EX, and the volume locks
+are released before the rescan.
+* Linux: /proc/mounts is parsed line by line, BLKRRPART is retried with write
+access on EACCES/EROFS, and the unreadable-/proc/mounts warning is honest.
+* guid::seed_entropy() prefers BCryptGenRandom / getrandom / arc4random_buf;
+std::random_device stays as the fallback (it is deterministic on MinGW).
+guid::RawGuid aliases the 16-byte array to disambiguate it from the outer Bytes.
+* put_name() gained a UTF-16 overload tagged @api-extension.
+* test.sh no longer requires parted (the dd-only regression block always runs),
+checks xxd when HEXDUMP_DISK=1, and reports which assertion failed.
+* CMake: dropped the redundant GPTGEN_VERSION defines, added hardening flags,
+/guard:cf, GPTGEN_WERROR for CI, and links bcrypt/shell32 on Windows.
+* Rejected after review: dropping FILE_SHARE_WRITE (breaks opening a live disk),
+CHS FE FF FF (UEFI requires FF FF FF), and the claimed splitmix64 parameter
+mutation (hashed_bytes128 takes its arguments by value).
+
+2026-12-26  buba5473
+version 1.3.6
+Restoration and hardening
+* Restored the translation units the source dump had truncated: every
+signature-less body in gptgen_core.cpp and every split declaration in
+gptgen_core.hpp is back, and Error/Extent/Chs/Options are defined in the
+header again (they were only forward-declared, so std::expected<T, Error>
+and catch(const Error&) could not compile).
+* Linkage: nothing in the header is 'static' any more. Templates, constexpr
+builders and validators are defined in the header; the remaining helpers
+have external linkage and live in gptgen_core.cpp. The dumped layout gave
+every including TU a private, undefined copy of the core.
+* The byte accessors compose scalars byte by byte instead of calling
+std::memcpy, which is not constexpr in C++23: the constexpr GUID constants
+and the constexpr accessors are now really constant-expression safe.
+* String literals split by the dump (a literal newline instead of \n) are
+rejoined by a small C++ lexer, including the /proc/mounts fscanf format.
+* Dead code revived: verify() performs the post-write read-back through a
+fresh handle, Disk::writable() guards Disk::write(), and the path-based
+probe_geometry() overload drives the new --verify-only mode. Disk::close()
+drops the exclusive claim before the OS rescan, so BLKRRPART no longer runs
+against an O_EXCL handle. The unused second read handle is gone.
+* New --verify-only: audits an existing GPT (both headers, both entry arrays,
+protective MBR, usable range) without writing anything.
+* Overlap detection is shared by validate_layout() and validate_entries()
+(one sorted scan, no duplicated logic); validate_layout() is now
+order-independent.
+* Backups are written to a temporary file, fsynced and atomically renamed.
+* Conversion refuses a medium that already carries a GPT primary header at
+LBA 1; EBR slots 2/3 must be empty; an empty extended container holding
+logical partitions is rejected; more than one active partition warns.
+* Windows: volumes are matched by device type AND number, a failed lock is
+reported instead of silently ignored, and locked volumes are dismounted.
+* mounted() no longer throws on un-canonicalisable paths; confirm() accepts
+any case of y/yes; repeated valued options warn.
+* Tests: the CLI unit test passed argc=9 for a 10-element argv, so the drive
+was never parsed and the assert could only fail; the 4Kn suite re-ran a
+conversion on an already-converted image, which must fail - it now uses
+--verify-only. New coverage: constexpr accessors, from_le/from_be,
+order-independent layout, EBR garbage slots, writable()/close(),
+write_backup(), --verify-only parsing.
+* CMake probes the C++23 library instead of trusting the compiler version.
+* Stale patch annotations are stripped; reusable-but-uncalled entry points
+(read_mbr, make_entry, guid::hashed_bytes, from_le/from_be) are tagged
+@api-extension and covered by tests.
+
+2026-12-23  buba5473
+version 1.3.5
+
+  C++23 migration
+  * Endianness is resolved at compile time with std::endian and std::byteswap.
+    The cpu_to_* function pointers and setup_endian() are gone, so converters
+    can never be called before initialisation and work in constant expressions.
+  * On-disk records are plain byte arrays with explicit read_le/write_le/
+    write_be accessors. There are no packed structs and no #pragma pack, which
+    removes the unaligned-access undefined behaviour on strict-alignment CPUs.
+  * Error handling uses std::expected<T, Error> and std::errc instead of -1/-2
+    return codes and a global gpt_io_errno.
+  * Output uses std::print/std::format instead of iostream plus snprintf.
+  * The MBR type mapping is a constexpr std::array, not two runtime vectors.
+  * Buffers are passed as std::span; paths use std::filesystem; numeric arguments
+    use std::from_chars; sorting uses std::ranges::sort with a projection.
+  * The CRC32 table is generated at compile time.
+  * Requires GCC >= 14, Clang >= 18 (libc++ 18) or MSVC >= 19.40, CMake >= 3.25.
+
+  Correctness fixes
+  * Fixed the Unix build: gpt_be64 was declared for Windows and macOS only.
+  * Fixed the minimum disk size: 2*(table_len+2) blocks (68 for 128 entries on
+    512-byte sectors, 12 on 4096-byte sectors). The old limit accepted a disk on
+    which FirstUsableLBA exceeded LastUsableLBA, producing a spec-invalid GPT.
+  * --capacity is cross-checked against the size reported by the OS and every
+    LBA is checked for byte-offset overflow; --force overrides with a warning.
+  * Closed a hole in the backup collision guard: paths are compared after
+    canonicalisation, so "-b ./primary.img" no longer destroys the only backup.
+    The destination is validated in --dry-run as well.
+  * Verification is no longer self-referential: an independent geometry validator
+    and a shared entry-array validator run before the first write and on
+    read-back; header revision, reserved field, declared size and the usable
+    range are checked too. The failure message no longer points at a backup
+    that was not taken.
+  * --disk-guid is parsed strictly and the all-zero GUID is rejected up front.
+  * Sector 0 is read exactly once; -m/--keepmbr is verified against it.
+  * parse_tbl rejects multiple extended entries, overflowing links and links to
+    LBA 0; EBR cycle detection uses a hash set instead of an O(n^2) scan.
+  * Partition names stay NUL-terminated within 36 UTF-16 code units.
+
+  I/O and platform behaviour
+  * One RAII handle per operation sequence: reading a 4096-block entry array
+    used to cost 4096 open/close round trips. Geometry is probed once.
+  * Windows: FSCTL_LOCK_VOLUME applies to volumes, so the volumes of the target
+    disk are enumerated and locked for the whole write; writes are write-through.
+  * Unix: writes claim the device O_EXCL|O_SYNC, mounted filesystems are reported
+    and BLKFLSBUF flushes the device cache. macOS rescan is implemented.
+  * BLKGETSIZE fallback uses unsigned long, matching what the kernel writes.
+
+  Behaviour and usability
+  * Apple/Solaris types get real names; MBR type descriptions come from the
+    mapping table instead of a second, incomplete switch.
+  * Overlay/hibernation types warn and require confirmation; ambiguous hidden
+    extended types (0x15, 0x1F) warn.
+  * Interactive prompts use the same strict parser as the command line.
+  * One option table drives the parser and --help; "--opt=value" is accepted;
+    -b accepts file names starting with '-'; new --no-rescan; no arguments is
+    an error.
+  * GUID generators sequence their PRNG steps explicitly.
+  * Remaining reusable-but-uncalled entry points are tagged @api-extension and
+    covered by unit tests; stale patch annotations are removed.
+
+  Tests and build
+  * test.sh: the EBR-cycle image wrote its entries at +0/+16 instead of
+    +446/+462, so no cycle was created and the suite aborted; the -D
+    reproducibility test used parted, which writes a random disk identifier
+    that -D legitimately hashes. Hash/size helpers can no longer make the suite
+    pass by comparing empty strings, the version check cannot be masked by a
+    pipeline, and the binary path is a parameter.
+  * Unit tests cover header validation, 4Kn minimum size, strict and zero GUIDs,
+    numeric boundaries, CLI parsing and the non-adjacent overlap case.
+  * CMake: include(CTest)/BUILD_TESTING, GPTGEN_VERSION propagated to unit_tests,
+    quoted compiler-id comparisons, ASan -fno-sanitize-recover, install to bin
+    on Windows, and an explicit C++23 toolchain floor.
+
+2026-02-22  Karl Lenz <xorangekiller@gmail.com>
+version 1.3
+* Added support for building on macOS. Thanks to Jan Kaiser!
+* Added support for getting the capacity of a non-sparse disk
+image on Unix-like platforms (Linux and macOS). This is
+an alternative to operating directly on a block device.
+* Added an integration test suite for automated testing.
+* Fixed writing the backup GPT header to disk. This bug
+only affected -w/--write mode.
+* Fixed building with modern CMake (>= 4.0), and bumped the
+minimum supported CMake version to CMake 3.15.
+* Fixed seeking in files to read/write blocks on Unix-like
+platforms (Linux and macOS). This does not affect Windows.
+* Fixed a memory leak writing a file with a backup of the MBR.
+
+2018-04-29  Karl Lenz <xorangekiller@gmail.com>
+version 1.2.1
+* Updated the Windows build instructions for newer versions of
+Visual Studio (with integrated CMake support), and rewrote the
+README in Markdown.
+* Fixed partition naming to be more useful (rather than just 36
+UTF-16 dagger (U+0x2020) characters like before). Thanks Phillip
+Hellewell for finding and fixing it!
+
+2015-08-30  Karl Lenz <xorangekiller@gmail.com>
+version 1.2
+* Added support for compiling with GCC 5 (on Linux and Windows)
+and Visual Studio (on Windows).
+* Converted the build system from hand-coded makefiles to CMake.
+This should be more flexible in generating project files for
+various IDEs.
+
+2012-02-08  Gábor A. Stefanik <netrolller.3d@gmail.com>
+version 1.1
+* Added "-b" ("--backup") option for backing up the original MBR.
+* Added support for Acer/Lenovo recovery partitions (ID 0x12).
+* Fixed a crash in the argument parsing code.
+* The hidden status of Windows Recovery Environment partitions is
+now preserved correctly.
+* Added Code::Blocks support.
+
+2009-12-10  Gábor A. Stefanik <netrolller.3d@gmail.com>
+version 1.0
+* Original production release
+
+2009-07-30  Gábor A. Stefanik <netrolller.3d@gmail.com>
+version 0.1
+* First proof-of-concept code
