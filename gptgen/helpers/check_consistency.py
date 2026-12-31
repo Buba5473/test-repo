@@ -14,7 +14,8 @@ import sys
 from pathlib import Path
 
 SOURCES = ["gptgen.cpp", "gptgen_core.cpp", "gptgen_core.hpp", "guid.hpp",
-           "unit_tests.cpp", "test.sh", "build-msys2.sh", "syntax_check.sh"]
+           "unit_tests.cpp", "fuzz_parsers.cpp", "test.sh", "build-msys2.sh",
+           "CMakeLists.txt", "helpers/check_imports.py", "helpers/syntax_check.sh"]
 
 
 class Report:
@@ -54,6 +55,9 @@ def main():
                 "gptgen.cpp fallback version differs from CMake")
         r.check(f"gptgen v{ver}" in readme, "README title version differs from CMake")
         r.check(f"version {ver}" in log, "ChangeLog has no entry for the CMake version")
+        versions = re.findall(r"^version ([0-9.]+)\s*$", log, re.M)
+        r.check(bool(versions) and versions[0] == ver,
+        f"ChangeLog newest entry is {versions[0] if versions else None}, CMake says {ver}")
 
     enum = re.search(r"enum class Opt : int \{(.*?)\};", core_h, re.S)
     r.check(enum is not None, "Opt enum not found")
@@ -101,12 +105,12 @@ def main():
     artifacts = set(re.findall(r"of=([\w./-]+)", sh)) | set(re.findall(r"mkimg (\S+)", sh))
     artifacts |= set(re.findall(r"--output-dir (\S+)", sh)) | set(re.findall(r"--log-file (\S+)", sh))
     artifacts |= set(re.findall(r"> (\w+\.(?:txt|log))", sh))
-    listed = " ".join(re.findall(r'IMAGES="([^"]*)"', sh, re.S) + re.findall(r'DIRS="([^"]*)"', sh, re.S))
+    listed_tokens = set((" ".join(re.findall(r'IMAGES="([^"]*)"', sh, re.S) + re.findall(r'DIRS="([^"]*)"', sh, re.S))).split())
     for art in sorted(artifacts):
         base = art.split("/")[-1]
         if base.startswith("-") or not base:
             continue
-        r.check(base in listed, f"test.sh creates {art} but never cleans it up")
+        r.check(base in listed_tokens, f"test.sh creates {art} but never cleans it up")
 
     for name in SOURCES:
         txt = rd(name)
@@ -148,7 +152,7 @@ def main():
     r.check("percent_of" in core_h, "the shared percentage helper is missing")
     # The macro must reach the compiler as a STRING LITERAL: -DGPTGEN_VERSION="1.3.8".
     # Dropping the escaped quotes makes it a floating-point token and breaks the build.
-    syntax = rd("syntax_check.sh")
+    syntax = rd("helpers/syntax_check.sh")
     r.check(chr(92) + '"$PROJ_VER' + chr(92) + '"' in syntax,
             "syntax_check.sh must pass GPTGEN_VERSION as a quoted string literal")
     # The layout rule and the boot signature must not spread again.
@@ -163,8 +167,18 @@ def main():
             "the 0x55AA rule is not shared by the reader and the verifier")
     r.check("is_extended_type" in core_c, "the extended-type triple is duplicated")
     r.check("void write_file(" in tests, "unit tests still carry the ofstream boilerplate")
-    r.check("cxx_syntax()" in rd("syntax_check.sh"),
+    r.check("cxx_syntax()" in rd("helpers/syntax_check.sh"),
             "syntax_check.sh still repeats the compile line per branch")
+    # The helpers/ move once broke five call sites at once: every script path
+    # referenced by CMake, CI or the build script must actually exist.
+    for ref in re.findall(r"\$\{CMAKE_CURRENT_SOURCE_DIR\}/([\w./-]+\.(?:py|sh))", cmake):
+        r.check((root / ref).is_file(), f"CMake references missing {ref}")
+    for ref in re.findall(r"\$PROJECT_DIR/([\w./-]+\.(?:py|sh))", build):
+        r.check((root / ref).is_file(), f"build-msys2.sh references missing {ref}")
+    ci = rd(".github/workflows/ci.yml")
+    for ref in re.findall(r"bash ([\w./-]+\.sh)", ci):
+        r.check((root / ref).is_file(), f"ci.yml references missing {ref}")
+
     return r.done()
 
 

@@ -5,7 +5,7 @@ Reads the PE import and delay-import directories directly: no objdump, no
 binutils, and it works for MSVC-built images too. Used by the CMake post-build
 gate and by build-msys2.sh, so the policy cannot drift between the two.
 
-  python3 check_imports.py gptgen.exe [--allow-dynamic] [--quiet]
+  python3 helpers/check_imports.py gptgen.exe [--allow-dynamic] [--quiet]
 
 Exit: 0 clean (or downgraded), 1 non-native runtime found, 2 cannot analyse.
 """
@@ -152,4 +152,5 @@ def main():
     return 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

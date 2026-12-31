@@ -1,7 +1,7 @@
 #!/bin/sh
 #******************************************************************************#
 # gptgen integration tests                                                     #
-# Usage: test.sh [path-to-gptgen]   (defaults to ./gptgen)                      #
+# Usage: test.sh [path-to-gptgen] [expected-version]   (defaults: ./gptgen, any x.y.z)
 # Copyright (c) 2026, Karl Lenz <xorangekiller@gmail.com>  — ISC license        #
 #******************************************************************************#
 set -e
@@ -13,8 +13,8 @@ cyc.img kn4.img det1.img det2.img backup.img first.img drybak.img min67.img \
 min68.img twoext.img ovf.img ver.txt plan.txt q.img big.img outdir.img \
 audit.log write.log audit_plan.txt audit_bad.txt \
 gptgen_unit_tmp.img gptgen_unit_bak.img gptgen_unit_bound.img \
-gptgen_unit_audit.log gptgen_unit_verify.img gptgen_unit_image_p.img gptgen_unit_image_s.img api.img keepmbr.img keepmbr.txt quiet.img quiet.txt loud.txt force.img force2.img nodir.img dur.img gptgen_unit_keep.img"
-DIRS="imgout"
+gptgen_unit_audit.log gptgen_unit_verify.img gptgen_unit_image_p.img gptgen_unit_image_s.img api.img keepmbr.img keepmbr.txt quiet.img quiet.txt loud.txt force.img force2.img nodir.img dur.img gptgen_unit_keep.img od1.img"
+DIRS="imgout nodir"
 
 cleanup() {
     rc="$?"
@@ -359,4 +359,15 @@ rm -rf nodir
 "$GPTGEN" --block-size 512 -n --output-dir nodir dur.img </dev/null >/dev/null
 ok test ! -e nodir
 rm -f dur.img
+echo "[test] -D --disk-guid reproducibility through --output-dir..."
+mkimg od1.img 65536
+put od1.img 446 "$E_NORMAL"; put od1.img 510 "$SIG"
+rm -rf imgout
+"$GPTGEN" --block-size 512 -k -D --disk-guid EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 --output-dir imgout od1.img </dev/null >/dev/null
+h1="$(hash_file imgout/primary.img)"; h2s="$(hash_file imgout/secondary.img)"
+rm -rf imgout
+"$GPTGEN" --block-size 512 -k -D --disk-guid EBD0A0A2-B9E5-4433-87C0-68B6B72699C7 --output-dir imgout od1.img </dev/null >/dev/null
+test "$h1" = "$(hash_file imgout/primary.img)"
+test "$h2s" = "$(hash_file imgout/secondary.img)"
+rm -rf imgout; rm -f od1.img
 echo "[test] Success! All tests passed."

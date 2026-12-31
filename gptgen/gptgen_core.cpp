@@ -91,11 +91,27 @@ Result<std::FILE*> open_file(const fs::path& p, const char* mode)
 
 std::string target_key(const fs::path& p)
 {
+#if defined(GPTGEN_WINDOWS)
+    // Normalise the NT namespace prefix on the RAW string, before any
+    // filesystem query: absolute()/weakly_canonical() parse the verbatim
+    // prefixes inconsistently (a \\?\ root can even look relative), which
+    // keyed the two spellings of one device differently. Byte-identical
+    // input in, byte-identical key out: the pipeline cannot disagree now.
+    fs::path in = p;
+    {
+        const std::wstring raw = in.generic_wstring();
+        constexpr std::wstring_view verbatim = L"//?/";
+        if (raw.compare(0, verbatim.size(), verbatim) == 0)
+            in = fs::path(std::wstring(L"\\\\.\\") + raw.substr(verbatim.size()));
+    }
+#else
+    const fs::path& in = p;   // non-Windows: no prefix semantics to normalise
+#endif
     // Absolutise FIRST: weakly_canonical() returns an absolute path for "./x.img"
     // but a relative one for "x.img", and reports no error in either case.
     std::error_code ec;
-    fs::path c = fs::absolute(p, ec);
-    if (ec || c.empty()) { ec.clear(); c = p; }
+    fs::path c = fs::absolute(in, ec);
+    if (ec || c.empty()) { ec.clear(); c = in; }
     std::error_code ec2;
     const auto canon = fs::weakly_canonical(c, ec2);
     if (!ec2 && !canon.empty()) c = canon;
@@ -105,8 +121,9 @@ std::string target_key(const fs::path& p)
     // UTF-16 case-insensitively, and a byte-wise fold cannot match non-ASCII
     // spellings of one file, which silently defeated the "same target" guards.
     std::wstring s = c.generic_wstring();
-    constexpr std::wstring_view device_prefix = L"//./";
-    if (s.compare(0, device_prefix.size(), device_prefix) == 0) s.erase(0, device_prefix.size());
+    // The \\?\ spelling was normalised to \\.\ at the top of this function;
+    // keeping the prefix in the key is what stops a device path from
+    // colliding with a plain file of the same leaf name.
     const int n = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, s.data(),
                                 static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr, 0);
     if (n > 0) {
@@ -117,7 +134,15 @@ std::string target_key(const fs::path& p)
     }
     return utf8_from_wide(s);
 #else
-    return c.generic_string();
+    #  if defined(GPTGEN_MACOS)
+// APFS is case-insensitive by default: fold (ASCII) so the same-target
+// guards cannot be defeated by case. Linux keeps the bytes as they are.
+std::string s = c.generic_string();
+for (auto& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+return s;
+#  else
+return c.generic_string();
+#  endif
 #endif
 }
 Result<bool> open_log(const fs::path& p)
@@ -349,10 +374,14 @@ Result<bool> check_entry_array(std::span<const unsigned char> flat, std::uint32_
 Result<bool> check_geometry(std::uint64_t disk_len, std::uint32_t table_len,
                             std::uint32_t count, unsigned bs)
 {
-    if (count == 0 || !valid_block_size(bs))
-        return fail("invalid GPT parameters", std::errc::invalid_argument);
+    if (count == 0)
+        return fail("the GPT entry count is zero", std::errc::invalid_argument);
+    if (!valid_block_size(bs))
+        return fail(std::format("block size {} is not a power of two in 512..65536", bs),
+                    std::errc::invalid_argument);
     if (count > max_sane_entries)
-        return fail(std::format("the GPT declares {} entries; the audit limit is {}", count, max_sane_entries));
+        return fail(std::format("the on-disk GPT declares {} entries; the safety limit "
+                                "for untrusted tables is {}", count, max_sane_entries));
     if (static_cast<std::uint64_t>(count) * entry_size > static_cast<std::uint64_t>(table_len) * bs)
         return fail("the entry array does not fit in the reserved blocks");
     if (!disk_big_enough(disk_len, table_len))
@@ -660,6 +689,12 @@ Result<bool> check_boot_sector(std::span<const unsigned char> s0,
     }
     if (s0[mbr_protective_type_offset] != mbr_type_gpt)
         return fail("protective MBR is missing or invalid");
+    // UEFI 2.10: StartingCHS of the protective entry is the CHS form
+    // of LBA 1 (head 0, sector 2, cylinder 0).
+    if (s0[mbr_table_offset + 1] != 0x00 ||
+        s0[mbr_table_offset + 2] != 0x02 ||
+        s0[mbr_table_offset + 3] != 0x00)
+        return fail("protective MBR starting CHS is not 0x000200");
     if (auto r = require_bytes(original0, mbr_table_offset, "the original boot code"); !r)
         return std::unexpected(r.error());
     if (!std::equal(original0.begin(), original0.begin() + mbr_table_offset, s0.begin()))
@@ -694,6 +729,12 @@ Result<bool> check_header(std::span<const unsigned char> h, std::uint64_t expect
         return fail(std::format("{} header CRC32 mismatch", which));
     if (read_le<std::uint32_t>(h, 20) != 0)
         return fail(std::format("{} header reserved field is not zero", which));
+    // UEFI: bytes 92..HeaderSize-1 are reserved and must be zero; the
+    // CRC covers them, but a correctly-CRC'd non-zero tail is still
+    // spec-invalid.
+    for (std::size_t i = header_size; i < hdrlen; ++i)
+        if (h[i] != 0)
+            return fail(std::format("{} header has non-zero reserved bytes beyond byte 92", which));
     Guid g{};
     std::ranges::copy(h.subspan(56, 16), g.begin());
     if (guid_is_null(g)) return fail(std::format("{} header carries a NULL disk GUID", which));
@@ -729,6 +770,7 @@ namespace {
 bool stage_fail(const VerifySink& sink, VerifyReport& rep, VerifyStage st, std::string detail)
 {
     rep.ok = false;
+    rep.skipped = false;
     rep.stage = st;
     rep.detail = std::move(detail);
     log_msg(std::format("verify {}: FAILED - {}", verify_stage_name(st), rep.detail));
@@ -738,6 +780,7 @@ bool stage_fail(const VerifySink& sink, VerifyReport& rep, VerifyStage st, std::
 bool stage_pass(const VerifySink& sink, VerifyReport& rep, VerifyStage st, const Result<bool>& r)
 {
     if (!r) return stage_fail(sink, rep, st, r.error().message);
+    rep.skipped = false;
     rep.stage = st;
     log_msg(std::format("verify {}: ok", verify_stage_name(st)));
     if (sink) sink(st, true, {});
@@ -747,6 +790,8 @@ bool stage_pass(const VerifySink& sink, VerifyReport& rep, VerifyStage st, const
 // as skipped so an audit never claims a check it did not perform.
 bool stage_skip(const VerifySink& sink, VerifyReport& rep, VerifyStage st, std::string detail)
 {
+    rep.skipped = true;
+    rep.detail = detail;
     rep.stage = st;
     log_msg(std::format("verify {}: skipped - {}", verify_stage_name(st), detail));
     if (sink) sink(st, true, detail);
@@ -977,7 +1022,9 @@ void usage(string_view prog)
         }
         left += o.long_name;
         if (!ph.empty()) { left += '='; left += ph; }
-        std::print("{:<38}{}\n", left, o.help);
+        std::string help{o.help};
+        if (o.kind == Kind::number) help += std::format(" [{}..{}]", o.lo, o.hi);
+        std::print("{:<38}{}\n", left, help);
     }
     std::print("\nThe backup path may never be the target itself nor primary.img/secondary.img.\n"
                "--capacity must agree with the size reported by the OS unless --force is given.\n"
@@ -1026,6 +1073,8 @@ for (int i = 1; i < argc; ++i) {
             if (!opt) { usage(argv[0]); return fail("invalid argument: " + name, std::errc::invalid_argument); }
             if (opt->kind == Kind::flag) {
                 if (has_value) return fail(std::string(opt->long_name) + " takes no value");
+                if (o.given & opt_bit(opt->id))
+                    warn(std::format("{} given more than once; repeated flags have no extra effect", name));
                 switch (opt->id) {
                 case Opt::write: o.write = true; break;
                 case Opt::keepmbr: o.keepmbr = true; break;

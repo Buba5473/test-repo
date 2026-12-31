@@ -131,7 +131,8 @@ fi
   echo "Define: GPTGEN_VERSION=$PROJ_VER"
   echo "Jobs:   $JOBS (mode: $( (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[2] >= 3) )) && echo 'wait -n' || echo 'batch' ))"
   echo "Mode:   translation units$( ((CHECK_HEADERS)) && echo ' + headers' )"
-  (( ${#EXCLUDE_HEADERS[@]} )) && echo "Exclude headers: ${EXCLUDE_HEADERS[*]}"
+  N_EXCL=${EXCLUDE_HEADERS[@]+${#EXCLUDE_HEADERS[@]}}
+(( ${N_EXCL:-0} )) && echo "Exclude headers: ${EXCLUDE_HEADERS[*]}"
   echo "==="
   echo
 } >> "$OUT"
@@ -266,7 +267,7 @@ while IFS= read -r -d '' f; do FILES+=("$f"); done < <(
     \( -type f ! -type l \( "${FIND_PATTERNS[@]}" \) \
        ! -name '*.bak' ! -name '*.bak.*' ! -name '*.orig' ! -name '*.rej' \
        ! -name '*.patchtmp' -print0 \) | sort -z )
-TOTAL_FILES=${#FILES[@]}
+TOTAL_FILES=${FILES[@]+${#FILES[@]}}; TOTAL_FILES=${TOTAL_FILES:-0}
 if (( TOTAL_FILES == 0 )); then
   echo "error: no source files found under $ROOT" >&2; exit 2
 fi

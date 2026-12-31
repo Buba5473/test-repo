@@ -95,6 +95,9 @@ PE_VERSION_FIELDS=0
       *) die "неизвестная опция: $1 (см. --help)";;
     esac
   done
+if [[ "$ARCH" == "x86-64-v3" || "$ARCH" == "native" ]]; then
+warn "ARCH=$ARCH: бинарник не запустится на CPU без AVX2 (часть машин с Windows 10)"
+fi
 }
 
 detect_env() {
@@ -165,7 +168,7 @@ resolve_tools() {
   say "Проверка тулчейна"
   [[ -d "$PREFIX/bin" ]] || die "не найден $PREFIX/bin"
   export PATH="$PREFIX/bin:$PATH"
-  CC="$PREFIX/bin/$CC_NAME";   CXX="$PREFIX/bin/$CXX_NAME"
+  CXX="$PREFIX/bin/$CXX_NAME"
   AR="$PREFIX/bin/$AR_NAME";   RANLIB="$PREFIX/bin/$RANLIB_NAME"
   STRIP="$PREFIX/bin/$STRIP_NAME"; OBJDUMP="$PREFIX/bin/$OBJDUMP_NAME"; NM="$PREFIX/bin/$NM_NAME"
   CMAKE="$PREFIX/bin/cmake.exe"; NINJA="$PREFIX/bin/ninja.exe"
@@ -180,8 +183,6 @@ resolve_tools() {
   ((major >= MIN_MAJOR)) || die "нужен $COMPILER_FAMILY >= $MIN_MAJOR (найден $("$CXX" -dumpversion))"
   ok "$COMPILER_FAMILY $("$CXX" -dumpversion) в $PREFIX"
   ok "CMake $("$CMAKE" --version | head -1 | awk '{print $3}'), Ninja $("$NINJA" --version)"
-  [[ "$ARCH" == "x86-64-v3" || "$ARCH" == "native" ]] && \
-    warn "ARCH=$ARCH: бинарник не запустится на CPU без AVX2 (часть машин с Windows 10)"
   return 0
 }
 
@@ -200,8 +201,12 @@ verify_asan_runtime() {
      Переустановите: pacman -S mingw-w64-clang-x86_64-compiler-rt"
   ok "рантайм: $found"
   ASAN_DLL=""
-  for f in "$PREFIX"/bin/clang_rt.asan_dynamic-x86_64.dll; do ASAN_DLL="$f"; break; done
-  [[ -n "$ASAN_DLL" ]] && ok "DLL: $ASAN_DLL" || warn "динамический ASan DLL не найден — возможны проблемы при запуске"
+local dll="$PREFIX/bin/clang_rt.asan_dynamic-x86_64.dll"
+if [[ -e "$dll" ]]; then
+    ASAN_DLL="$dll"; ok "DLL: $ASAN_DLL"
+else
+    warn "динамическая ASan DLL не найдена — запуск вне shell CLANG64 невозможен"
+fi
 }
 
 
@@ -341,7 +346,7 @@ check_imports() {
   command -v python3 >/dev/null 2>&1 || die "для проверки импортов нужен python3 (pacman -S python)"
   local gate_args=()
   ((NO_STATIC)) && gate_args+=(--allow-dynamic)
-  python3 "$PROJECT_DIR/check_imports.py" "$EXE" ${gate_args[@]+"${gate_args[@]}"} || die "обнаружена нестатическая/ненативная зависимость — требование не выполнено"
+  python3 "$PROJECT_DIR/helpers/check_imports.py" --quiet "$EXE" ${gate_args[@]+"${gate_args[@]}"} || die "обнаружена нестатическая/ненативная зависимость — требование не выполнено"
   ok "все зависимости, кроме нативных Windows DLL, статические"
 }
 
@@ -369,6 +374,10 @@ ok "--help работает"
 if ((DO_TESTS)); then
 say "Unit-тесты"
 "$BUILD_DIR/unit_tests.exe" || die "unit_tests завершились с ошибкой"
+if command -v python3 >/dev/null 2>&1; then
+    say "Кросс-файловая согласованность"
+    python3 "$PROJECT_DIR/helpers/check_consistency.py" --root "$PROJECT_DIR" || die "consistency-проверка не прошла"
+fi
 fi
 }
 
@@ -380,9 +389,9 @@ profile_ucrt64() {
   ENV_NAME="ucrt64"; PREFIX="/ucrt64"
   COMPILER_FAMILY="GCC"; MIN_MAJOR=14; CAN_ASAN=0
   PKGS=(mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-cmake
-        mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-binutils)
+        mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-binutils mingw-w64-ucrt-x86_64-python)
   ASAN_PKGS=()
-  CC_NAME=gcc.exe;      CXX_NAME=g++.exe
+  CXX_NAME=g++.exe
   AR_NAME=gcc-ar.exe;   RANLIB_NAME=gcc-ranlib.exe
   STRIP_NAME=strip.exe; OBJDUMP_NAME=objdump.exe; NM_NAME=nm.exe
   LTO_CXXF=(-flto=auto); LTO_LDF=(-flto=auto)
@@ -395,9 +404,9 @@ profile_clang64() {
   COMPILER_FAMILY="Clang"; MIN_MAJOR=18; CAN_ASAN=1
   PKGS=(mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld
         mingw-w64-clang-x86_64-llvm mingw-w64-clang-x86_64-cmake
-        mingw-w64-clang-x86_64-ninja)
+        mingw-w64-clang-x86_64-ninja mingw-w64-clang-x86_64-python)
   ASAN_PKGS=(mingw-w64-clang-x86_64-compiler-rt)
-  CC_NAME=clang.exe;      CXX_NAME=clang++.exe
+  CXX_NAME=clang++.exe
   AR_NAME=llvm-ar.exe;    RANLIB_NAME=llvm-ranlib.exe
   STRIP_NAME=llvm-strip.exe; OBJDUMP_NAME=llvm-objdump.exe; NM_NAME=llvm-nm.exe
   LTO_CXXF=(-flto=thin); LTO_LDF=(-flto=thin)

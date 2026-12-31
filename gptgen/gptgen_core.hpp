@@ -122,7 +122,7 @@ void log_msg(std::string_view msg);
 #endif
 [[nodiscard]] fs::path path_from_utf8(string_view s);
 // Comparison key for "is this the same target": canonicalised, and on Windows
-// case-folded with the device prefix removed.
+// case-folded with the NT device prefix normalised (//?/ -> //./), not stripped.
 [[nodiscard]] std::string target_key(const fs::path& p);
 
 // ---------------------------------------------------------------------------
@@ -353,7 +353,10 @@ struct Part {
     bool active{};
     std::uint64_t start{};
     std::uint64_t len{};
-    [[nodiscard]] constexpr std::uint64_t end() const noexcept { return start + len - 1; }
+    // len == 0 would wrap start+len-1; the validators reject empty
+    // partitions before calling end(), and embedders get start
+    // instead of a wrapped UINT64_MAX.
+    [[nodiscard]] constexpr std::uint64_t end() const noexcept { return len ? start + len - 1 : start; }
 };
 
 // Extended container advertised by the MBR extended entry.
@@ -571,7 +574,8 @@ public:
             flags |= O_SYNC;
 #  endif
 #  if defined(O_EXCL) && defined(GPTGEN_LINUX)
-            flags |= O_EXCL;   // refuses mounted / claimed media
+            flags |= O_EXCL;   // refuses mounted / claimed media; Linux-only: on macOS
+// O_EXCL without O_CREAT is a no-op, so mounted() + WriteSession guard there
 #  endif
         }
         fd_ = ::open(path.string().c_str(), flags);
@@ -737,6 +741,8 @@ private:
 // Boot records
 // ---------------------------------------------------------------------------
 [[nodiscard]] Result<Bytes> read_boot_record(Disk& d, std::uint64_t lba, unsigned bs, string_view what);
+// parse_tbl() parses ONE sector: callers that walk EBR chains must bound
+// the chain themselves (the CLI caps it at 10000 links and detects cycles).
 [[nodiscard]] Result<std::uint64_t> parse_tbl(std::span<const unsigned char> sector,
                                               std::uint64_t curr_lba, std::uint64_t first_ebr,
                                               std::vector<Part>& out, Extent* ext = nullptr);
@@ -754,8 +760,9 @@ inline constexpr std::size_t verify_stage_count = 7;
 [[nodiscard]] string_view verify_stage_name(VerifyStage s) noexcept;
 struct VerifyReport {
     bool ok{true};
+    bool skipped{false};   // last stage was [skip]: nothing was compared
     VerifyStage stage{VerifyStage::geometry};   // last completed, or the failing one
-    std::string detail;                         // empty on success
+    std::string detail;   // empty on a compared pass; reason on [skip]
 };
 using VerifySink = std::function<void(VerifyStage, bool, string_view)>;
 // ---------------------------------------------------------------------------
@@ -899,8 +906,8 @@ inline constexpr std::array<CliOption, 23> cli_options{{
     {"-h", "--help",         Kind::flag,   Opt::help,          "display this help"},
     {"",   "--usage",        Kind::flag,   Opt::help,          "alias for --help"},
     {"",   "--version",      Kind::flag,   Opt::version,       "print the version and exit"},
-    {"-c", "--count",        Kind::number, Opt::count,         "GPT entries, 1..16384 (default 128)", 1, 16384},
-    {"",   "--block-size",   Kind::number, Opt::block_size,    "power of two in 512..65536", 512, 65536},
+    {"-c", "--count",        Kind::number, Opt::count,         "GPT entries (default 128)", 1, 16384},
+    {"",   "--block-size",   Kind::number, Opt::block_size,    "logical block size, a power of two", 512, 65536},
     {"",   "--capacity",     Kind::number, Opt::capacity,      "medium length in logical blocks", 1, UINT64_MAX},
     {"-b", "--backup",       Kind::path,   Opt::backup,        "back up the original MBR to <file>"},
     {"",   "--disk-guid",    Kind::text,   Opt::disk_guid,     "use this disk GUID"},

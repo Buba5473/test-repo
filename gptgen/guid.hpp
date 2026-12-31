@@ -55,6 +55,10 @@ constexpr std::uint64_t fnv1a64(std::uint64_t h, const void* data, std::size_t n
     return h;
 }
 
+// The seed is 64-bit on purpose: partition GUIDs are identifiers,
+// not secrets. 2^64 independent splitmix64 streams make cross-disk
+// collisions negligible; RFC 4122's 122 random bits are not
+// required for this use.
 inline std::uint64_t seed_entropy() noexcept
 {
     std::uint64_t s = 0;

@@ -67,7 +67,6 @@ read-only `--verify-only` audit.
   `--verify-only` with `-w`, `-n`, `-b`, `-m`, `-D`, `-c`, `--disk-guid`,
   `--linux-guid`, `--no-verify` or `--output-dir`. `--dry-run` overrides `--write`
   with an explicit note.
-  and a multiple of it; a smaller value would produce unaligned raw writes.
 * `--verify-only` re-opens the medium read-only and audits both GPT copies, both
   entry arrays and the protective MBR without writing anything.
 * Volume locks on Windows are released before the OS is asked to re-read the
@@ -119,7 +118,7 @@ read-only `--verify-only` audit.
 * On MinGW the executable links **statically by default**: a dynamic build
   loads `libstdc++-6.dll`, `libgcc_s_seh-1.dll` and `libwinpthread-1.dll` from
   whichever directory wins on `PATH`, which can be an unrelated toolchain.
-  Every Windows build ends with a PE-import gate (`check_imports.py`); pass
+  Every Windows build ends with a PE-import gate (`helpers/check_imports.py`); pass
   `-DBUILD_STATIC=OFF` / `--no-static` to downgrade it to a warning for
   runtime diagnostics.
 
@@ -221,15 +220,16 @@ sh test.sh
 ./build/gptgen
 ```
 
-`test.sh` accepts the binary path as its first argument (that is how CTest
-`check_consistency.py` cross-verifies the versions, the
+`check_consistency.py` (in `helpers/`) cross-verifies the versions, the
 `Opt`/`cli_options`/`parse_args`/README chain, declaration-definition pairing,
-`@api-extension` test coverage, `test.sh` cleanup and the absence of patch
-markers; CTest runs it as the `consistency` test when Python 3 is available.
+`@api-extension` test coverage, `test.sh` cleanup, the helper paths referenced
+by CMake/CI and the absence of patch markers; CTest runs it as the
+`consistency` test when Python 3 is available. Windows builds define `NOMINMAX`
+(the `min`/`max` macros otherwise break `std::min` call sites).
+`-DGPTGEN_NATIVE_IO=ON` replaces the remaining CRT tty/flush calls with WinAPI;
+`build-msys2.sh` passes it instead of editing sources.
 
-Windows builds define `NOMINMAX` (the `min`/`max` macros otherwise break
-`std::min` call sites). `-DGPTGEN_NATIVE_IO=ON` replaces the remaining CRT
-tty/flush calls with WinAPI; `build-msys2.sh` passes it instead of editing sources.
+`test.sh` accepts the binary path as its first argument (that is how CTest
 invokes it) and aborts if a hash or size helper produces no output instead of
 silently comparing empty strings. `HEXDUMP_DISK=1` dumps images with `xxd`;
 `SKIP_CLEANUP=1` leaves them behind for inspection with `parted` or `gdisk`

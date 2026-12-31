@@ -51,6 +51,9 @@ endif()
 # Stage 2 links; on some libstdc++ builds std::print/std::format symbols live
 # in libstdc++exp, so that library is linked when the plain link probe fails.
 include(CheckCXXSourceCompiles)
+if(NOT CMAKE_CXX23_STANDARD_COMPILE_OPTION AND NOT MSVC)
+    set(CMAKE_CXX23_STANDARD_COMPILE_OPTION "-std=c++23")   # defensive: an empty flag would make the probe dishonest
+endif()
 set(GPTGEN_CXX23_PROBE "
 #include <bit>
 #include <expected>
@@ -95,10 +98,10 @@ endif()
     endif()
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$" OR CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-    add_compile_options(-Wall -Wpedantic)
+    add_compile_options(-Wall -Wextra -Wpedantic)
     # One generator expression per flag: independent of how the toolchain
     # expands list-valued expressions.
-    add_compile_options("$<$<CONFIG:Debug>:-Wextra>" "$<$<CONFIG:Debug>:-Werror>"
+    add_compile_options("$<$<CONFIG:Debug>:-Werror>"
                         "$<$<CONFIG:Debug>:-O0>" "$<$<CONFIG:Debug>:-ggdb>"
                         "$<$<CONFIG:Debug>:-DDEBUG>")
     add_compile_options("$<$<CONFIG:MinSizeRel>:-Os>")
@@ -169,13 +172,20 @@ if(WIN32)
 endif()
 # The same gate build-msys2.sh runs, so a plain 'cmake --build' cannot ship a
 # binary that loads a foreign runtime. One policy, one implementation.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(WIN32 AND NOT USE_ASAN AND NOT Python3_Interpreter_FOUND)
+    message(WARNING "PE-import gate skipped: python3 not found; the native-DLL policy is not enforced for this build")
+endif()
 if(WIN32 AND NOT USE_ASAN)
-  find_package(Python3 COMPONENTS Interpreter QUIET)
   if(Python3_Interpreter_FOUND)
+    set(_gate_args "")
+    if(NOT BUILD_STATIC)
+        set(_gate_args "--allow-dynamic")
+    endif()
     add_custom_command(TARGET gptgen POST_BUILD
-      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_imports.py
-              $<TARGET_FILE:gptgen> $<$<NOT:$<BOOL:${BUILD_STATIC}>>:--allow-dynamic>
-      COMMENT "Checking PE imports for non-native runtime DLLs" VERBATIM)
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/helpers/check_imports.py
+        $<TARGET_FILE:gptgen> ${_gate_args}
+        COMMENT "Checking PE imports for non-native runtime DLLs" VERBATIM)
   endif()
 endif()
 
@@ -183,7 +193,6 @@ include(CTest)
 if(BUILD_TESTING)
     add_executable(unit_tests "unit_tests.cpp")
     target_link_libraries(unit_tests PRIVATE gptgen_core)
-    target_compile_definitions(unit_tests PRIVATE GPTGEN_VERSION="${PROJECT_VERSION}")
     if(MSVC)
         target_compile_options(unit_tests PRIVATE /UNDEBUG)
     else()
@@ -191,10 +200,9 @@ if(BUILD_TESTING)
     endif()
     add_test(NAME unit_tests COMMAND unit_tests)
     set_tests_properties(unit_tests PROPERTIES TIMEOUT 120)
-    find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
       add_test(NAME consistency
-               COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/check_consistency.py
+               COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/helpers/check_consistency.py
                        --root ${CMAKE_CURRENT_SOURCE_DIR})
       set_tests_properties(consistency PROPERTIES TIMEOUT 60)
     endif()

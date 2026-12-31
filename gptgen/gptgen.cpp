@@ -155,10 +155,11 @@ DWORD got = 0;
     return out;
 }
 
-[[nodiscard]] static bool mount_table_lists(const char* table, const std::string& dev)
+[[nodiscard]] static bool mount_table_lists(const char* table, const std::string& dev, bool* unreadable = nullptr)
 {
     std::ifstream in(table);
-    if (!in) return false;
+    if (!in) { if (unreadable) *unreadable = true; return false; }
+if (unreadable) *unreadable = false;
     char src[4096], mnt[4096], type[256];
     std::string line;
     // getline, not a fixed fgets buffer: a long mount line used to be truncated,
@@ -254,8 +255,6 @@ enum class VolumeOwner { yes, no, unknown };
     // The DISK handle is read-only on purpose: a write handle can be refused
     // while its volumes are mounted, and enumeration only needs the number.
     // The VOLUME handles follow for_write - the caller locks them after confirm.
-    // Read-only on purpose: a write handle on the disk can be refused while its
-    // volumes are still mounted, and the enumeration only needs the number.
     Disk d(path, false);
     if (!d.ok()) return out;
     STORAGE_DEVICE_NUMBER sdn{};
@@ -297,10 +296,11 @@ enum class VolumeOwner { yes, no, unknown };
     const auto dev_path = fs::weakly_canonical(path, dev_ec);
     const std::string dev = dev_ec ? path.string() : dev_path.string();
 #  if defined(GPTGEN_LINUX)
-    const bool readable = fs::exists("/proc/mounts");
-    if (mount_table_lists("/proc/mounts", dev)) return true;
+    bool mounts_unreadable = false;
+    if (mount_table_lists("/proc/mounts", dev, &mounts_unreadable))
+        return true;
     if (mount_table_lists("/proc/swaps", dev)) return true;   // active swap counts too
-    if (!readable)
+    if (mounts_unreadable)
         warn("cannot read /proc/mounts; assuming nothing is mounted - abort if you are unsure");
     return false;
 #  else
@@ -485,7 +485,7 @@ static void geometry_stat_fallback(Result<Geometry>& g, const fs::path& p)
     const auto count = read_le<std::uint32_t>(h1, 80);
     const auto first_usable = read_le<std::uint64_t>(h1, 40);
     const auto alternate = read_le<std::uint64_t>(h1, 32);
-    if (count == 0 || count > max_sane_entries || first_usable < 2 || alternate == 0 ||
+    if (count == 0 || count > max_sane_entries || first_usable < 2 || alternate == 0 || alternate == UINT64_MAX ||
         first_usable - 2 > UINT32_MAX)
         fatal(std::format("the GPT primary header is not usable ({} entries, first usable LBA {}, alternate LBA {})",
                           count, first_usable, alternate));
@@ -794,6 +794,8 @@ if (auto r = write_backup(backup_path(o), sector0); !r) fatal(r.error().message)
             if (!cur) fatal(cur.error().message);
             if (!std::ranges::equal(*cur, sector0))
                 fatal("the MBR changed between reading and writing; aborting");
+recovery.armed = true;   // arm BEFORE the first write: a partial or
+                         // failed write must still print the hint
             std::print("Writing primary GPT {}to LBA {}...\n",
                        o.keepmbr ? "" : "and protective MBR ", o.keepmbr ? 1u : 0u);
             if (!o.keepmbr) {
@@ -809,7 +811,6 @@ if (auto r = write_backup(backup_path(o), sector0); !r) fatal(r.error().message)
                     fatal(r.error().message);
                 pw.add(table_plus_header);
             }
-            recovery.armed = true;   // the primary GPT is on the medium from here on
             std::ranges::fill(buf, 0u);
             std::print("Writing secondary GPT to LBA {}...\n", backup_entries_lba(disk_len, table_len));
             std::ranges::copy(flat, buf.begin());
