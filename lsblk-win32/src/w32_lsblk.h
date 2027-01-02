@@ -19,6 +19,8 @@ typedef struct w32_dev {
     char fstype[48], fsver[16], label[160], uuid[80];
     char pttype[8], ptuuid[64], parttype[80], parttypename[96];
     char partlabel[160], partuuid[64];
+    char owner[64], group[64], mode[16];
+    HANDLE h;   /* cached disk handle (fallback probes) */
     char mountpoints[2048], fsroots[1024], state[16], sched[16];
 
     uint64_t size, start, fssize, fsavail, fsused, partflags;
@@ -44,6 +46,15 @@ void w32_probe_fs(HANDLE h, uint64_t off, uint64_t len, uint32_t sec,
                   char *fs, size_t fssz, char *ver, size_t versz,
                   char *label, size_t lblsz, char *uuid, size_t uuidsz);
 
+void w32_probe_cleanup(void);
+int  ul_w32_is_elevated(void);
+char **w32_utf8_argv(int *argc);
+#ifdef WITH_BLKID
+/* API-EXT: optional libblkid second stage (src/w32_blkid.c). */
+void w32_blkid_probe(const char *path, uint64_t off, uint64_t size,
+		     char *fs, size_t fssz, char *ver, size_t versz,
+		     char *label, size_t lblsz, char *uuid, size_t uuidsz);
+#endif
 void w32_console_init(void);
 void w32_progname(const char *argv0);
 

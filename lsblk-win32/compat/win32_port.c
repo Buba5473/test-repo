@@ -1,6 +1,7 @@
 /* Нативные реализации того, что upstream берёт из POSIX:
    ошибки, имя программы, консоль UTF-8/VT, размер терминала, цвета, nl_langinfo. */
 #include <windows.h>
+#include <shellapi.h>
 #include <io.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +21,27 @@
 char *program_invocation_short_name = (char *) "lsblk";
 
 /* ---- трассировка debug-сборки (LSBLK_DEBUG) ---- */
+int w32_boot_on = 0;
+void w32_boot_impl(const char *stage)
+{
+    char buf[96]; DWORD n = 0; int k = 0;
+    if (!w32_boot_on) return;
+    buf[k++] = '[';
+    for (const char *p = "boot"; *p && k < 60; p++) buf[k++] = *p;
+    buf[k++] = ']'; buf[k++] = ' ';
+    for (const char *p = stage; *p && k < 90; p++) buf[k++] = *p;
+    buf[k++] = '\n';
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), buf, (DWORD) k, &n, NULL);
+}
+/* Runs before main(): kill invisible system dialogs (media-not-ready boxes)
+ * and hidden WER popups so a crash surfaces as an exit code, not silence. */
+__attribute__((constructor)) static void w32_early_init(void)
+{
+    const char *e = getenv("LSBLK_BOOT");
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    if (e && *e && strcmp(e, "0")) w32_boot_on = 1;
+    w32_boot_impl("ctor");
+}
 int w32_trace_on = 0;
 
 void w32_trace_impl(const char *tag, const char *fmt, ...)
@@ -60,8 +82,59 @@ void w32_progname(const char *argv0)
     program_invocation_short_name = buf;
 }
 
+/* Elevation check: root-equivalent (uid 0) when running elevated.
+ * Cached: the process token elevation cannot change during its lifetime. */
+/* Elevation check (cached: process token elevation cannot change at runtime). */
+int ul_w32_is_elevated(void)
+{
+    static int cached = -1;
+    HANDLE tok = NULL; TOKEN_ELEVATION te; DWORD ret = 0;
+    if (cached >= 0) return cached;
+    cached = 0;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &ret))
+            cached = te.TokenIsElevated != 0;
+        CloseHandle(tok);
+    }
+    return cached;
+}
+/* Full Unicode argv: CRT argv follows the process code page (ANSI before
+ * Win10 1903); rebuild from the wide command line so non-ASCII args work. */
+static char **g_u8argv; static int g_u8argc;
+static void u8argv_free(void)
+{
+    int i;
+    if (!g_u8argv) return;
+    for (i = 0; i < g_u8argc; i++) free(g_u8argv[i]);
+    free(g_u8argv); g_u8argv = NULL;
+}
+char **w32_utf8_argv(int *argc)
+{
+    int wn = 0, i;
+    wchar_t **wv = CommandLineToArgvW(GetCommandLineW(), &wn);
+    char **av;
+    if (!wv || wn <= 0) return NULL;
+    av = (char **) calloc((size_t) wn + 1, sizeof(char *));
+    if (!av) { LocalFree(wv); return NULL; }
+    for (i = 0; i < wn; i++) {
+        int need = WideCharToMultiByte(CP_UTF8, 0, wv[i], -1, NULL, 0, NULL, NULL);
+        if (need <= 0) goto fail;
+        av[i] = (char *) malloc((size_t) need);
+        if (!av[i]) goto fail;
+        WideCharToMultiByte(CP_UTF8, 0, wv[i], -1, av[i], need, NULL, NULL);
+    }
+    LocalFree(wv);
+    g_u8argv = av; g_u8argc = wn; *argc = wn;
+    atexit(u8argv_free);
+    return av;
+fail:
+    while (i--) free(av[i]);
+    free(av); LocalFree(wv); return NULL;
+}
+
 void w32_console_init(void)
 {
+    w32_boot_impl("console_init");
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode = 0;
     SetConsoleOutputCP(CP_UTF8);
@@ -69,6 +142,12 @@ void w32_console_init(void)
     if (h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode))
         SetConsoleMode(h, mode | ENABLE_PROCESSED_OUTPUT |
                           ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    {   /* stderr too: warnings may be colorized later */
+        HANDLE e = GetStdHandle(STD_ERROR_HANDLE); DWORD em = 0;
+        if (e != INVALID_HANDLE_VALUE && GetConsoleMode(e, &em))
+            SetConsoleMode(e, em | ENABLE_PROCESSED_OUTPUT |
+                              ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
     /* UTF-8 для mbrtowc/wcwidth; LC_NUMERIC остаётся "C" */
     setlocale(LC_CTYPE, ".UTF-8");
 }
@@ -235,7 +314,24 @@ time_t timegm(struct tm *tm) { return _mkgmtime(tm); }
 struct tm *localtime_r(const time_t *t, struct tm *res)
 { return localtime_s(res, t) == 0 ? res : NULL; }
 #endif
+#ifndef HAVE_FMEMOPEN
+/* POSIX fmemopen() over tmpfile(): the libsmartcols filter parser only needs
+ * a read-only FILE* over a string; write/append modes degrade to an anonymous
+ * temp file (no caller in the tree uses them). Auto-removed on fclose. */
+FILE *fmemopen(void *buf, size_t size, const char *mode)
+{
+    FILE *f = tmpfile();
+    if (!f) return NULL;
+    if (size && (!mode || mode[0] != 'w')) {
+        if (fwrite(buf, 1, size, f) != size) { fclose(f); return NULL; }
+        rewind(f);
+    }
+    return f;
+}
+#endif
+
 #ifndef HAVE_STRPTIME
+/* API-EXT: partial strptime (numeric specifiers only); lsblk does not call it. */
 char *strptime(const char *s, const char *fmt, struct tm *tm)
 {
     for (; *fmt; fmt++) {

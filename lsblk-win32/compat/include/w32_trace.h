@@ -20,6 +20,11 @@ extern int w32_trace_on;
 void w32_trace_impl(const char *tag, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
 void w32_trace_init(void);
+/* Boot breadcrumbs: raw WriteFile to STDERR, independent of CRT stdio/VT.
+ * Enabled by LSBLK_BOOT=1 in ANY build (the guard lives inside the function);
+ * used to localize silent early exits before the first normal output. */
+void w32_boot_impl(const char *stage);
+extern int w32_boot_on;
 
 #ifdef UL_W32_TRACE
 # define TR(cat, ...) do { if (w32_trace_on & W32_TR_##cat) \

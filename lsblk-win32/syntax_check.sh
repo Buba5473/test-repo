@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  syntax_check.sh — проверка синтаксиса исходников lsblk-win32 (C11, sh, xml).
+#  syntax_check.sh — проверка синтаксиса исходников lsblk-win32 (GNU11, sh, xml).
 #  ----------------------------------------------------------------------------
 #  Обходит дерево проекта и диспетчеризует каждый файл в подходящую проверку:
 #    *.c        -> gcc -fsyntax-only с ТОЧНЫМИ флагами CMakeLists.txt
@@ -13,7 +13,7 @@
 #
 #  Требуется сконфигурированный build-каталог (gen/config.h, gen/libsmartcols.h,
 #  _deps/util_linux-src). Автопоиск: build-ucrt64 в корне проекта и в CWD.
-#  Если его нет — запустите ./build-lsblk-ucrt64.sh один раз или --bootstrap
+#  Если его нет — запустите ./build-lsblk-msys2.sh один раз или --bootstrap
 #  (bootstrap выполняет только cmake-configure; первая загрузка util-linux
 #  требует сети).
 #
@@ -180,10 +180,10 @@ else
   fi
 fi
 [[ -n "$BUILD_DIR" ]] ||
-  die2 "не найден сконфигурированный build-каталог (gen/config.h + _deps/util_linux-src). Запустите ./build-lsblk-ucrt64.sh один раз либо добавьте --bootstrap"
+  die2 "не найден сконфигурированный build-каталог (gen/config.h + _deps/util_linux-src). Запустите ./build-lsblk-msys2.sh один раз либо добавьте --bootstrap"
 
 GEN="$BUILD_DIR/gen"
-# upstream живёт в персистентном кэше (см. M01); legacy _deps поддержан
+# upstream живёт в персистентном кэше; legacy _deps поддержан
 UL_CACHE=$(sed -nE 's/^UL_CACHE_DIR:PATH=(.*)$/\1/p' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null | head -n1)
 [[ -n "$UL_CACHE" ]] || UL_CACHE="$ROOT/.deps-cache"
 UL_SRC="$UL_CACHE/util_linux-src"
@@ -201,8 +201,14 @@ DEFS=( -DHAVE_CONFIG_H -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX
        -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DPCRE2_STATIC -D__USE_MINGW_ANSI_STDIO=0 )
 (( WITH_WMI )) && DEFS+=( -DWITH_WMI=1 )
 (( CHECK_DEBUG )) && DEFS+=( -DUL_W32_TRACE=1 )
+# E/C: повторяем определения, найденные CMake-пробами этого build-каталога
+grep -q '^HAVE_LB_PROVISIONING:INTERNAL=1' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null &&
+  DEFS+=( -DHAVE_LB_PROVISIONING=1 )
+if grep -q '^WITH_BLKID:BOOL=ON' "$BUILD_DIR/CMakeCache.txt" 2>/dev/null; then
+  DEFS+=( -DWITH_BLKID=1 ); INCLUDES+=( -I"$UL_SRC/libblkid/src" )
+fi
 FORCE=( -include "$ROOT/compat/ul_port.h" )
-BASE_C=( -std=c11 -Wno-unused-parameter )
+BASE_C=( -std=gnu11 -Wno-unused-parameter )
 EXTRA=( -Wall -Wextra -Wformat -Wformat-security )
 (( IS_CLANG )) && EXTRA+=( -Wno-unknown-warning-option )
 WERR="-Wno-error"; (( STRICT )) && WERR="-Werror"
@@ -271,7 +277,10 @@ classify() {  # rel ext file -> kind | SKIP:reason
   local rel="$1" ext="$2" file="$3"
   if is_upstream "$file"; then echo "c-upstream"; return; fi
   case "$ext" in
-    c)  echo "c" ;;
+    c)
+grep -qE '^\s*//\s*syntax-check:\s*skip' "$file" 2>/dev/null &&
+{ echo "SKIP:excluded-by-marker"; return; }
+echo "c" ;;
     h)
       (( CHECK_HEADERS )) || { echo "SKIP:headers off"; return; }
       grep -qE '^\s*//\s*syntax-check:\s*skip' "$file" 2>/dev/null &&
@@ -359,7 +368,7 @@ while IFS= read -r -d '' f; do FILES+=("$f"); done < <(
        -o -name 'CMakeFiles' -o -name '_deps' -o -name 'cmake-build-*' \
        -o -name 'third_party' -o -name 'dist' -o -name '.cache' -o -name '.deps-cache' \) -prune \) -o \
     \( -type f ! -type l \( "${FIND_PATTERNS[@]}" \) \
-       ! -name '*.bak' ! -name '*.bak.*' ! -name '*.orig' ! -name '*.rej' \
+       ! -name 'patch_lsblk_win32*.py' ! -name '*.bak' ! -name '*.bak.*' ! -name '*.orig' ! -name '*.rej' \
        ! -name '*.patchtmp' -print0 \) | { if (( SORT_Z )); then sort -z; else cat; fi; } )
 
 if (( SORT_Z == 0 )); then

@@ -23,7 +23,7 @@ enum {
     COL_RO, COL_RM, COL_HOTPLUG, COL_ROTA, COL_MODEL, COL_SERIAL, COL_VENDOR,
     COL_REV, COL_TRAN, COL_HCTL, COL_STATE, COL_WWN,
     COL_LOGSEC, COL_PHYSEC, COL_MINIO, COL_OPTIO,
-    COL_DISCALN, COL_DISCGRAN, COL_DISCMAX, COL_DISCZERO,
+    COL_DISCALN, COL_DISCGRAN, COL_DISCMAX, COL_DISCZERO, COL_ALGN,
     COL_RA, COL_RQSIZE, COL_SCHED, COL_WSAME, COL_ZONED, COL_DAX, COL_MQ, COL_RAND,
     COL_OWNER, COL_GROUP, COL_MODE,
     NCOLS
@@ -39,6 +39,9 @@ struct colinfo { const char *name; double whint; int flags; int json; int dtype;
 #define DU SCOLS_DATA_U64
 #define DB SCOLS_DATA_BOOLEAN
 
+/* Columns whose help says "(not supported on Windows)" are API-EXT
+ * placeholders: kept for upstream column-name compatibility, may be
+ * implemented later without breaking the CLI. */
 static const struct colinfo infos[NCOLS] = {
  [COL_NAME]        = {"NAME",         0.25, 0, S, DS, "device name"},
  [COL_KNAME]       = {"KNAME",        0.25, 0, S, DS, "internal kernel device name"},
@@ -79,15 +82,16 @@ static const struct colinfo infos[NCOLS] = {
  [COL_TRAN]        = {"TRAN",         6,    0, S, DS, "device transport type"},
  [COL_HCTL]        = {"HCTL",         8,    0, S, DS, "Host:Channel:Target:Lun"},
  [COL_STATE]       = {"STATE",        5,    0, S, DS, "state of the device"},
- [COL_WWN]         = {"WWN",          16,   0, S, DS, "(not supported on Windows)"},
+ [COL_WWN]         = {"WWN",          16,   0, S, DS, "world wide name (VPD 0x83)"},
  [COL_LOGSEC]      = {"LOG-SEC",      6,    R, N, DU, "logical sector size"},
  [COL_PHYSEC]      = {"PHY-SEC",      6,    R, N, DU, "physical sector size"},
  [COL_MINIO]       = {"MIN-IO",       6,    R, N, DU, "minimum I/O size"},
  [COL_OPTIO]       = {"OPT-IO",       6,    R, N, DU, "optimal I/O size"},
  [COL_DISCALN]     = {"DISC-ALN",     6,    R, N, DU, "discard alignment offset"},
- [COL_DISCGRAN]    = {"DISC-GRAN",    6,    R, N, DU, "discard granularity"},
- [COL_DISCMAX]     = {"DISC-MAX",     6,    R, N, DU, "discard max bytes"},
- [COL_DISCZERO]    = {"DISC-ZERO",    4,    R, B, DB, "(not supported on Windows)"},
+	[COL_DISCGRAN]    = {"DISC-GRAN",    6,    R, N, DU, "discard granularity (LB provisioning)"},
+	[COL_DISCMAX]     = {"DISC-MAX",     6,    R, N, DU, "discard max bytes (LB provisioning)"},
+	[COL_DISCZERO]    = {"DISC-ZERO",    4,    R, B, DB, "thin provisioning read-zeros"},
+ 	[COL_ALGN]        = {"ALIGNMENT",    6,    R, N, DU, "alignment offset"},
  [COL_RA]          = {"RA",           4,    R, N, DU, "read-ahead"},
  [COL_RQSIZE]      = {"RQ-SIZE",      5,    R, N, DU, "request queue size"},
  [COL_SCHED]       = {"SCHED",        6,    0, S, DS, "(not supported on Windows)"},
@@ -96,9 +100,9 @@ static const struct colinfo infos[NCOLS] = {
  [COL_DAX]         = {"DAX",          3,    R, B, DB, "(not supported on Windows)"},
  [COL_MQ]          = {"MQ",           3,    0, S, DS, "(not supported on Windows)"},
  [COL_RAND]        = {"RAND",         3,    R, B, DB, "(not supported on Windows)"},
- [COL_OWNER]       = {"OWNER",        6,    0, S, DS, "(not supported on Windows)"},
- [COL_GROUP]       = {"GROUP",        6,    0, S, DS, "(not supported on Windows)"},
- [COL_MODE]        = {"MODE",         10,   0, S, DS, "(not supported on Windows)"},
+ [COL_OWNER]       = {"OWNER",        6,    0, S, DS, "device owner (security descriptor)"},
+ [COL_GROUP]       = {"GROUP",        6,    0, S, DS, "device group (security descriptor)"},
+ [COL_MODE]        = {"MODE",         10,   0, S, DS, "access mode (from device DACL)"},
 };
 #undef R
 #undef W
@@ -112,8 +116,8 @@ static const struct colinfo infos[NCOLS] = {
 static const int defcols[] = {COL_NAME, COL_MAJMIN, COL_RM, COL_SIZE, COL_RO, COL_TYPE, COL_MOUNTPOINTS};
 static const int fscols[]  = {COL_NAME, COL_FSTYPE, COL_FSVER, COL_LABEL, COL_UUID,
                               COL_FSAVAIL, COL_FSUSEPERC, COL_MOUNTPOINTS};
-static const int topocols[]= {COL_NAME, COL_MINIO, COL_OPTIO, COL_PHYSEC, COL_LOGSEC,
-                              COL_ROTA, COL_DISCALN, COL_RA, COL_RQSIZE};
+static const int topocols[]= {COL_NAME, COL_ALGN, COL_MINIO, COL_OPTIO, COL_PHYSEC,
+			      COL_LOGSEC, COL_ROTA, COL_SCHED, COL_RQSIZE, COL_RA, COL_WSAME};
 static const int disccols[]= {COL_NAME, COL_DISCALN, COL_DISCGRAN, COL_DISCMAX, COL_DISCZERO};
 
 static struct libscols_table *tb;
@@ -123,6 +127,7 @@ static int tree_id = COL_NAME;
 static int o_bytes, o_nodeps, o_inverse, o_merge, o_all, o_noempty, o_list, o_paths;
 static int o_scsi, o_nvme, o_virtio;
 static int excl[256], incl[256];
+static int excl_maj[256], incl_maj[256];   /* -1 = any major (plain minor list) */
 static size_t n_excl, n_incl;
 static w32_list_t devs;
 static int g_nargs;      /* число позиционных аргументов (дедупликация строк) */
@@ -138,13 +143,17 @@ static void setc(struct libscols_line *ln, int id, const char *val)
  * освобождается одним raw_free_all() после печати. Печать (print.c)
  * data_func не использует — отображение остаётся человекочитаемым;
  * фильтры (fetch_holder_data) и сортировка читают сырое значение. */
-static uint64_t *raw_chunks[64];
-static size_t raw_nchunks, raw_used = 256;
-
+static uint64_t **raw_chunks;   /* growable array of stable 256-cell chunks */
+static size_t raw_nchunks, raw_chunks_cap, raw_used = 256;
 static uint64_t *raw_alloc(void)
 {
     if (raw_used == 256) {
-        if (raw_nchunks == 64) return NULL;
+        if (raw_nchunks == raw_chunks_cap) {
+            size_t nc = raw_chunks_cap ? raw_chunks_cap * 2 : 16;
+            uint64_t **np = (uint64_t **) realloc(raw_chunks, nc * sizeof(*np));
+            if (!np) { warnx("raw data arena OOM; sorting/filtering degraded"); return NULL; }
+            raw_chunks = np; raw_chunks_cap = nc;
+        }
         raw_chunks[raw_nchunks] = (uint64_t *) malloc(256 * sizeof(uint64_t));
         if (!raw_chunks[raw_nchunks]) return NULL;
         raw_nchunks++; raw_used = 0;
@@ -155,7 +164,8 @@ static void raw_free_all(void)
 {
     size_t i;
     for (i = 0; i < raw_nchunks; i++) free(raw_chunks[i]);
-    raw_nchunks = 0; raw_used = 256;
+    free(raw_chunks); raw_chunks = NULL;
+    raw_nchunks = raw_chunks_cap = 0; raw_used = 256;
 }
 static void set_rawdata_u64(struct libscols_line *ln, int col, uint64_t x)
 {
@@ -205,9 +215,13 @@ static void fill(struct libscols_line *ln, const w32_dev_t *d)
     setc(ln, COL_NAME, o_paths ? d->path : d->name);
     setc(ln, COL_KNAME, d->name);
     setc(ln, COL_PATH, d->path);
-    snprintf(b, sizeof(b), "%u:%u", d->maj, d->min);      setc(ln, COL_MAJMIN, b);
-    snprintf(b, sizeof(b), "%u", d->maj);                 setc(ln, COL_MAJ, b);
-    snprintf(b, sizeof(b), "%u", d->min);                 setc(ln, COL_MIN, b);
+    /* W32_VOL nodes have no synthetic device number: leave MAJ:MIN empty */
+    if (d->kind != W32_VOL || d->maj || d->min) {
+        snprintf(b, sizeof(b), "%u:%u", d->maj, d->min);
+        setc(ln, COL_MAJMIN, b);
+        setnum(ln, COL_MAJ, d->maj, 0);   /* rawdata for sort/filter */
+        setnum(ln, COL_MIN, d->min, 0);
+    }
     setc(ln, COL_TYPE, d->type);
     setc(ln, COL_TRAN, d->tran);
     setc(ln, COL_MODEL, d->model);
@@ -218,6 +232,9 @@ static void fill(struct libscols_line *ln, const w32_dev_t *d)
     setc(ln, COL_WWN, d->wwn);
     setc(ln, COL_STATE, d->state);
     setc(ln, COL_SCHED, d->sched);
+    setc(ln, COL_OWNER, d->owner);
+    setc(ln, COL_GROUP, d->group);
+    setc(ln, COL_MODE, d->mode);
     setnum(ln, COL_SIZE, d->size, 1);
     setnum(ln, COL_START, d->start, 0);
     setnum(ln, COL_FSSIZE, d->fssize, 1);
@@ -233,7 +250,7 @@ static void fill(struct libscols_line *ln, const w32_dev_t *d)
     setc(ln, COL_PARTTYPENAME, d->parttypename);
     setc(ln, COL_PTTYPE, d->pttype);
     setc(ln, COL_PTUUID, d->ptuuid);
-    if (d->partn) { snprintf(b, sizeof(b), "%d", d->partn); setc(ln, COL_PARTN, b); }
+    if (d->partn) setnum(ln, COL_PARTN, (uint64_t) d->partn, 0);
     if (d->partflags) { snprintf(b, sizeof(b), "0x%llx", (unsigned long long) d->partflags);
                         setc(ln, COL_PARTFLAGS, b); }
     if (d->fsuse >= 0) { snprintf(b, sizeof(b), "%d%%", d->fsuse); setc(ln, COL_FSUSEPERC, b); }
@@ -245,23 +262,18 @@ static void fill(struct libscols_line *ln, const w32_dev_t *d)
         nl = strchr(tmp, '\n'); if (nl) *nl = 0;
         setc(ln, COL_MOUNTPOINT, tmp);
     }
-#define NUMC(id, val) do { if (colmap[id] >= 0) { \
-        unsigned long long _v = (unsigned long long)(val); \
-        snprintf(b, sizeof(b), "%llu", _v); setc(ln, id, b); \
-        set_rawdata_u64(ln, colmap[id], (uint64_t) _v); } } while (0)
-#define NUMC_NZ(id, val) do { if ((val) > 0) NUMC(id, val); } while (0)
 #define BOOLC(id, val) do { if (colmap[id] >= 0 && (val) >= 0) \
-        setc(ln, id, (val) ? "1" : "0"); } while (0)
-    NUMC(COL_LOGSEC, d->logsec); NUMC(COL_PHYSEC, d->physec);
-    NUMC(COL_MINIO, d->minio);   NUMC(COL_OPTIO, d->optio);
-    NUMC(COL_DISCALN, d->discaln); NUMC(COL_DISCGRAN, d->discgran);
-    NUMC_NZ(COL_DISCMAX, d->discmax);
-    NUMC_NZ(COL_RA, d->ra); NUMC_NZ(COL_RQSIZE, d->rqsize);
-    BOOLC(COL_RO, d->ro); BOOLC(COL_RM, d->rm); BOOLC(COL_ROTA, d->rota);
-    BOOLC(COL_HOTPLUG, d->hotplug); BOOLC(COL_DISCZERO, d->disczero);
-    BOOLC(COL_WSAME, d->wsame); BOOLC(COL_DAX, d->dax); BOOLC(COL_RAND, d->rnd);
-#undef NUMC
-#undef NUMC_NZ
+		setc(ln, id, (val) ? "1" : "0"); } while (0)
+	setnum(ln, COL_ALGN, d->discaln, 0);
+	setnum(ln, COL_LOGSEC, d->logsec, 0); setnum(ln, COL_PHYSEC, d->physec, 0);
+	setnum(ln, COL_MINIO, d->minio, 0);   setnum(ln, COL_OPTIO, d->optio, 0);
+	setnum(ln, COL_DISCALN, d->discaln, 0); setnum(ln, COL_DISCGRAN, d->discgran, 0);
+	if (d->discmax) setnum(ln, COL_DISCMAX, d->discmax, 0);
+	if (d->ra)     setnum(ln, COL_RA, d->ra, 0);
+	if (d->rqsize) setnum(ln, COL_RQSIZE, d->rqsize, 0);
+	BOOLC(COL_RO, d->ro); BOOLC(COL_RM, d->rm); BOOLC(COL_ROTA, d->rota);
+	BOOLC(COL_HOTPLUG, d->hotplug); BOOLC(COL_DISCZERO, d->disczero);
+	BOOLC(COL_WSAME, d->wsame); BOOLC(COL_DAX, d->dax); BOOLC(COL_RAND, d->rnd);
 #undef BOOLC
 }
 
@@ -280,6 +292,10 @@ static void add_columns(const int *ids, size_t n)
         if (!cl) continue;
         colmap[id] = nc++;
         scols_column_set_data_type(cl, infos[id].dtype);
+        if (flags & SCOLS_FL_WRAP) {   /* multiline -> real JSON array, not "a\nb" */
+            scols_column_set_wrapfunc(cl, scols_wrapnl_chunksize, scols_wrapnl_nextchunk, NULL);
+            scols_column_set_safechars(cl, "\n");
+        }
         if (infos[id].dtype == SCOLS_DATA_U64) {
             scols_column_set_cmpfunc(cl, cmp_u64_cells, NULL);
             if (g_filter)                /* фильтры сравнивают байты, не строки */
@@ -292,10 +308,11 @@ static void add_columns(const int *ids, size_t n)
     }
 }
 
-static int num_in(const int *arr, size_t n, unsigned v)
+static int num_in(const int *arr, const int *majarr, size_t n, unsigned maj, unsigned min)
 {
     size_t i;
-    for (i = 0; i < n; i++) if ((unsigned) arr[i] == v) return 1;
+    for (i = 0; i < n; i++)
+        if ((unsigned) arr[i] == min && (majarr[i] < 0 || (unsigned) majarr[i] == maj)) return 1;
     return 0;
 }
 static int bus_ok(const w32_dev_t *d)
@@ -308,10 +325,11 @@ static int bus_ok(const w32_dev_t *d)
 static int visible(const w32_dev_t *d)
 {
     if (!bus_ok(d)) return 0;
-    if (n_excl && num_in(excl, n_excl, d->min)) return 0;
-    if (n_incl && !num_in(incl, n_incl, d->min)) return 0;
+    if (n_excl && num_in(excl, excl_maj, n_excl, d->maj, d->min)) return 0;
+    if (n_incl && !num_in(incl, incl_maj, n_incl, d->maj, d->min)) return 0;
     if (o_noempty && d->size == 0) return 0;
-    if (!o_all && d->kind == W32_PART && d->size == 0) return 0;
+    /* -a: also empty devices (card readers without media, zero-size parts) */
+    if (!o_all && d->size == 0) return 0;
     return 1;
 }
 
@@ -320,47 +338,52 @@ struct emit_frame { w32_dev_t *d; struct libscols_line *ln; size_t next; };
 
 static void emit_tree(w32_dev_t *root)
 {
-    struct emit_frame *st = NULL, *f;
-    size_t cap = 0, sp = 0;
-    struct libscols_line *ln;
+	struct emit_frame *st = NULL, *f;
+	size_t cap = 0, sp = 0;
+	struct libscols_line *ln;
 
-    if (!root || !visible(root)) return;
-    if (root->printed && (o_merge || g_nargs) && !o_inverse) return;
+	if (!root || !visible(root)) return;
+	if (root->printed && (o_merge || g_nargs) && !o_inverse) return;
 
-    for (;;) {
-        w32_dev_t *d;
-        size_t nrel;
-        if (sp == 0) { d = root; ln = NULL; }
-        else {
-            f = &st[sp - 1];
-            nrel = o_inverse ? f->d->nparent : f->d->nchild;
-            if (f->next >= nrel) { f->d->onpath = 0; sp--; continue; }
-            d = o_inverse ? f->d->parent[f->next] : f->d->child[f->next];
-            f->next++;
-            ln = f->ln;
-            if (!d || d->onpath || !visible(d)) continue;
-            if (d->printed && (o_merge || g_nargs) && !o_inverse) continue;
-        }
-        ln = scols_table_new_line(tb, ln);
-        if (!ln) { if (sp == 0) break; continue; }
-        fill(ln, d);
-        d->printed = 1;
-        if (o_nodeps) { if (sp == 0) break; continue; }
-        if (sp == cap) {
-            size_t nc = cap ? cap * 2 : 32;
-            struct emit_frame *ns = (struct emit_frame *) realloc(st, nc * sizeof(*st));
-            if (!ns) { if (sp == 0) break; continue; }
-            st = ns; cap = nc;
-        }
-        d->onpath = 1;
-        st[sp].d = d; st[sp].ln = ln; st[sp].next = 0; sp++;
-        if (sp == 1 && (o_nodeps ||
-            (o_inverse ? d->nparent == 0 : d->nchild == 0))) {
-            d->onpath = 0; sp--; break;
-        }
-    }
-    while (sp) { st[--sp].d->onpath = 0; }
-    free(st);
+	for (;;) {
+		w32_dev_t *d;
+		size_t nrel;
+
+		if (sp == 0) { d = root; ln = NULL; }
+		else {
+			f = &st[sp - 1];
+			nrel = o_inverse ? f->d->nparent : f->d->nchild;
+			if (f->next >= nrel) {
+				f->d->onpath = 0;
+				sp--;
+				if (sp == 0) break;   /* root frame exhausted: done */
+				continue;
+			}
+			d = o_inverse ? f->d->parent[f->next] : f->d->child[f->next];
+			f->next++;
+			ln = f->ln;
+			if (!d || d->onpath || !visible(d)) continue;
+			if (d->printed && (o_merge || g_nargs) && !o_inverse) continue;
+		}
+
+		ln = scols_table_new_line(tb, ln);
+		if (!ln) { if (sp == 0) break; continue; }
+		fill(ln, d);
+		d->printed = 1;
+
+		if (o_nodeps) { if (sp == 0) break; continue; }
+
+		if (sp == cap) {
+			size_t nc = cap ? cap * 2 : 32;
+			struct emit_frame *ns = (struct emit_frame *) realloc(st, nc * sizeof(*st));
+			if (!ns) { if (sp == 0) break; continue; }
+			st = ns; cap = nc;
+		}
+		d->onpath = 1;
+		st[sp].d = d; st[sp].ln = ln; st[sp].next = 0; sp++;
+	}
+	while (sp) { st[--sp].d->onpath = 0; }
+	free(st);
 }
 
 static int match_arg(const w32_dev_t *d, const char *a)
@@ -378,11 +401,17 @@ static int match_arg(const w32_dev_t *d, const char *a)
     while (n > 2 && f[n-1] == '\\') f[--n] = 0;
 
     if (!_stricmp(f, d->name) || !_stricmp(a, d->path)) return 1;
+    if (d->kind == W32_PART) {   /* mounted parts keep volume PATH; accept device path too */
+        char gp[300];
+        snprintf(gp, sizeof(gp), "\\\\?\\GLOBALROOT\\Device\\Harddisk%lu\\Partition%lu",
+            (unsigned long) d->disknum, (unsigned long) d->partnum);
+        if (!_stricmp(a, gp)) return 1;
+    }
     if (n == 1 && isalpha((unsigned char) f[0])) { f[1] = ':'; f[2] = '\\'; f[3] = 0; }
     else if (n == 2 && f[1] == ':') { f[2] = '\\'; f[3] = 0; }
     if (isdigit((unsigned char) f[0]) && !strpbrk(f, ":\\-")) {
         char nm[64];
-        snprintf(nm, sizeof(nm), "PhysicalDrive%s", f);
+        snprintf(nm, sizeof(nm), "PhysicalDrive%.50s", f);
         if (!_stricmp(nm, d->name)) return 1;
     }
     if (d->mountpoints[0]) {
@@ -413,21 +442,37 @@ static void apply_filter(void)
     scols_free_iter(it);
 }
 
-static void parse_list(const char *s, int *arr, size_t *n, size_t max)
+/* Accepts: N, N-M (minor ranges), maj:min (exact pair). Upstream uses major
+ * numbers; on Windows MAJ:MIN is synthetic, so minor lists are the useful form. */
+static void parse_list(const char *s, int *arr, int *majarr, size_t *n, size_t max)
 {
     char buf[1024]; char *sv = NULL, *tk;
+    if (strlen(s) >= sizeof(buf)) warnx("device list truncated to %llu chars", (unsigned long long) (sizeof(buf) - 1));
     snprintf(buf, sizeof(buf), "%s", s);
     for (tk = strtok_s(buf, ",", &sv); tk; tk = strtok_s(NULL, ",", &sv)) {
-        char *end = NULL;
-        unsigned long v;
-        if (*n >= max) { warnx("device list truncated at %zu entries", max); break; }
+        char *colon = strchr(tk, ':'), *dash, *end = NULL;
+        unsigned long a, b; int mj = -1;
+        if (*n >= max) { warnx("device list truncated at %llu entries", (unsigned long long) max); break; }
         errno = 0;
-        v = strtoul(tk, &end, 10);
-        if (errno || end == tk || (end && *end) || v > INT_MAX) {
-            warnx("invalid device number: '%s'", tk);
-            continue;
+        if (colon) {
+            *colon = 0; a = strtoul(tk, &end, 10);
+            if (errno || end == tk || *end) { warnx("invalid major: '%s'", tk); continue; }
+            mj = (int) a; tk = colon + 1;
         }
-        arr[(*n)++] = (int) v;
+        dash = strchr(tk, '-');
+        a = strtoul(tk, &end, 10);
+        if (errno || end == tk || a > INT_MAX || (dash && dash != end)) {
+            warnx("invalid device number: '%s'", tk); continue;
+        }
+        b = a;
+        if (dash && *dash == '-' && !*end) {
+            b = strtoul(dash + 1, &end, 10);
+            if (errno || *end || b < a || b > INT_MAX) { warnx("invalid range: '%s'", tk); continue; }
+        } else if (*end) { warnx("invalid device number: '%s'", tk); continue; }
+        for (; a <= b; a++) {
+            if (*n >= max) { warnx("device list truncated at %llu entries", (unsigned long long) max); break; }
+            majarr[*n] = mj; arr[(*n)++] = (int) a;
+        }
     }
 }
 
@@ -445,7 +490,7 @@ static void usage(FILE *out)
 "Usage: lsblk [options] [<device> ...]\n\n"
 "List information about block devices (native Windows 10+ port).\n\n"
 "Options:\n"
-" -a, --all            print all devices\n"
+" -a, --all            print all devices (including empty)\n"
 " -A, --noempty        don't print empty devices\n"
 " -b, --bytes          print SIZE in bytes\n"
 " -d, --nodeps         don't print slaves or holders\n"
@@ -469,13 +514,16 @@ static void usage(FILE *out)
 " -T, --tree[=<col>]   tree format\n"
 " -x, --sort <col>     sort output by column\n"
 " -y, --shellvar       shell variable output\n"
-"     --nvme           only NVMe devices\n"
-"     --virtio         only virtio devices\n"
-"     --filter <expr>  print only lines matching the filter\n"
+" -N, --nvme           only NVMe devices\n"
+" -v, --virtio         only virtio devices\n"
+" -Q, --filter <expr>  print only lines matching the filter\n"
 "     --no-wmi         disable Storage Spaces (WMI) discovery\n"
 "     --color[=<when>] auto|always|never\n"
 " -V, --version        version\n"
 " -h, --help           this help\n\n"
+"Notes:\n"
+" MAJ:MIN is synthetic on Windows (DeviceType:disk*256+partition).\n"
+" Filesystem probing of unmounted volumes requires administrator rights.\n"
 "Columns:\n");
     for (i = 0; i < NCOLS; i++) fprintf(out, " %13s  %s\n", infos[i].name, infos[i].help);
 }
@@ -496,24 +544,26 @@ int main(int argc, char **argv)
         {"paths",0,0,'p'},{"pairs",0,0,'P'},{"raw",0,0,'r'},{"inverse",0,0,'s'},
         {"scsi",0,0,'S'},{"topology",0,0,'t'},{"tree",2,0,'T'},{"sort",1,0,'x'},
         {"shellvar",0,0,'y'},{"version",0,0,'V'},{"nvme",0,0,'N'},{"virtio",0,0,'v'},
-        {"filter",1,0,'F'},{"no-wmi",0,0,'W'},{"color",2,0,'C'},
+        {"filter",1,0,'Q'},{"no-wmi",0,0,'W'},{"color",2,0,'C'},
         {NULL,0,0,0}
     };
 
+    { char **u8 = w32_utf8_argv(&argc); if (u8) argv = u8; }  /* full Unicode args */
+    w32_boot_impl("argv");
     w32_progname(argv[0]);
     w32_console_init();
     TRACE_INIT();
 
     /* единственный проход getopt: флаги формата копятся и применяются к tb ниже */
-    while ((c = getopt_long(argc, argv, "aAbdD:e:I:fhiJlMno:OpPrsStT::x:yV", longopts, NULL)) != -1) {
+    while ((c = getopt_long(argc, argv, "aAbdD:e:I:fhiJlMnNo:OpPrsStT::vQ:x:yV", longopts, NULL)) != -1) {
         switch (c) {
         case 'a': o_all = 1; break;
         case 'A': o_noempty = 1; break;
         case 'b': o_bytes = 1; break;
         case 'd': o_nodeps = 1; break;
         case 'D': nout = 0; for (k = 0; k < sizeof(disccols)/sizeof(disccols[0]); k++) outids[nout++] = disccols[k]; break;
-        case 'e': parse_list(optarg, excl, &n_excl, 256); break;
-        case 'I': parse_list(optarg, incl, &n_incl, 256); break;
+        case 'e': parse_list(optarg, excl, excl_maj, &n_excl, 256); break;
+        case 'I': parse_list(optarg, incl, incl_maj, &n_incl, 256); break;
         case 'f': nout = 0; for (k = 0; k < sizeof(fscols)/sizeof(fscols[0]); k++) outids[nout++] = fscols[k]; break;
         case 'h': usage(stdout); return EXIT_SUCCESS;
         case 'i': o_ascii = 1; break;
@@ -522,9 +572,10 @@ int main(int argc, char **argv)
         case 'M': o_merge = 1; break;
         case 'n': o_nohdr = 1; break;
         case 'o': {
-            char buf[2048]; char *sv = NULL, *tk;
-            nout = 0;                    /* -o переопределяет пресеты: последний ключ побеждает */
-            snprintf(buf, sizeof(buf), "%s", optarg);
+                    char buf[2048]; char *sv = NULL, *tk;
+                    nout = 0;                    /* -o переопределяет пресеты: последний ключ побеждает */
+                    snprintf(buf, sizeof(buf), "%s", optarg);
+        if (strlen(optarg) >= sizeof(buf)) warnx("column list truncated to %llu chars", (unsigned long long) (sizeof(buf) - 1));
             for (tk = strtok_s(buf, ",", &sv); tk; tk = strtok_s(NULL, ",", &sv)) {
                 int id = name2col(tk);
                 if (id < 0) errx(EXIT_FAILURE, "unknown column: %s", tk);
@@ -551,7 +602,7 @@ int main(int argc, char **argv)
         case 'x': sort_id = name2col(optarg);
                   if (sort_id < 0) errx(EXIT_FAILURE, "unknown column: %s", optarg);
                   break;
-        case 'F': filter_str = optarg; break;
+        case 'Q': filter_str = optarg; break;
         case 'W': use_wmi = 0; break;
         case 'C': colormode = colormode_or_err(optarg ? optarg : "auto"); break;
         case 'V': printf("lsblk from util-linux %s (Windows native port)\n", PACKAGE_VERSION);
@@ -583,7 +634,9 @@ int main(int argc, char **argv)
     if (o_shellvar) scols_table_enable_shellvar(tb, 1);
 
     add_columns(outids, nout);
-    TR(CLI, "columns=%zu tree=%d list=%d bytes=%d", nout, tree_id, o_list, o_bytes);
+    w32_boot_impl("columns");
+    TR(CLI, "columns=%llu tree=%d list=%d bytes=%d",
+        (unsigned long long) nout, tree_id, o_list, o_bytes);
 
     if (filter_str) {
         fltr = scols_new_filter(NULL);
@@ -592,9 +645,18 @@ int main(int argc, char **argv)
                  fltr ? scols_filter_get_errmsg(fltr) : "out of memory");
     }
 
+    w32_boot_impl("pre-scan");
     if (w32_scan(&devs, use_wmi) != 0)
-        warnx("no block devices found");
-    TR(CLI, "devices=%zu args=%d sort=%d filter=%s", devs.n, g_nargs, sort_id,
+            warnx("no block devices found");
+    if (!ul_w32_is_elevated()) {
+    	for (k = 0; k < devs.n; k++)
+    		if (devs.v[k]->kind == W32_DISK && !devs.v[k]->read_ok) {
+    			warnx("run as administrator to probe filesystems on unmounted volumes");
+    			break;
+    		}
+    }
+    TR(CLI, "devices=%llu args=%d sort=%d filter=%s",
+        (unsigned long long) devs.n, g_nargs, sort_id,
        filter_str ? filter_str : "(none)");
 
     if (g_nargs) {
@@ -616,6 +678,9 @@ int main(int argc, char **argv)
         if (g_nargs)         root = d->matched;
         else if (!o_inverse) root = (d->nparent == 0);
         else                 root = (d->nchild == 0);
+        /* non-merge multi-arg: each argument subtree is independent (upstream) */
+        if (root && g_nargs && !o_merge)
+            for (size_t z = 0; z < devs.n; z++) devs.v[z]->printed = 0;
         if (root) emit_tree(d);
     }
 
@@ -634,6 +699,7 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     }
 
+    w32_boot_impl("pre-print");
     scols_print_table(tb);
     if (fltr) scols_unref_filter(fltr);
     scols_unref_table(tb);

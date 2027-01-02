@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-#  build-lsblk-ucrt64.sh — сборка lsblk-win32 в MSYS2 (UCRT64 или CLANG64).
+#  build-lsblk-msys2.sh — сборка lsblk-win32 в MSYS2 (UCRT64 или CLANG64).
 #  Окружение определяется АВТОМАТИЧЕСКИ по $MSYSTEM:
 #    UCRT64  -> gcc,   каталог build-ucrt64[-debug]
 #    CLANG64 -> clang, каталог build-clang64[-debug]
@@ -15,7 +15,10 @@ SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 UL_REF="v2.42.4"
 CPU_ARCH="x86-64-v2"                     # generic | x86-64-v2 | x86-64-v3 | native
 JOBS="$(nproc)"
-ASSUME_YES=0; NO_INSTALL=0; KEEP_BUILD=0; WITH_WMI=ON; RUN_AFTER=0
+ASSUME_YES=0; NO_INSTALL=0; KEEP_BUILD=0; WITH_WMI=ON; RUN_AFTER=0; WITH_BLKID=OFF
+# WITH_* flags hold CMake strings ON/OFF. Never test them with (( )):
+# under `set -u` bash evaluates the value as a variable name and dies
+# with "OFF: unbound variable". Use [[ "$FLAG" == ON ]] instead.
 DEBUG=0; BUILD_TYPE=Release; WITH_UBSAN=OFF; WITH_ASAN=OFF
 
 # ============================================================ ОБЩИЙ БЛОК ====
@@ -28,9 +31,11 @@ usage() {
 Санитайзеры (--ubsan/--asan) поддерживаются ТОЛЬКО в CLANG64.
 
   --ref=TAG        тег/ветка util-linux (по умолчанию ${UL_REF})
-  --arch=TARGET    generic|x86-64-v2|x86-64-v3|native (по умолчанию ${CPU_ARCH})
+  --arch=TARGET    generic|x86-64|x86-64-v2|x86-64-v3|x86-64-v4|native
+                   generic = baseline x86-64; v2+ (default ${CPU_ARCH}) requires SSE4.2/POPCNT CPU
   --jobs=N         параллелизм сборки (по умолчанию ${JOBS})
   --no-wmi         отключить опрос Storage Spaces через WMI
+--blkid          EXPERIMENTAL: upstream libblkid as second probe stage
   --yes            установить недостающие пакеты без вопроса
   --no-install     только проверить компоненты и выйти при их отсутствии
   --keep-build     не очищать каталог сборки (инкрементальная сборка)
@@ -93,7 +98,7 @@ print_release_debug_info() {
 
 Санитайзеры: только в CLANG64 (--ubsan/--asan); в UCRT64 отвергаются.
 Полная отладка:
-  ./build-lsblk-ucrt64.sh --debug
+  ./build-lsblk-msys2.sh --debug
 ------------------------------------------------------------
 HELPEOF
 }
@@ -124,7 +129,7 @@ check_components() {
       MISSING_BINS+=("$lib")
     fi
   done
-  if ((WITH_UBSAN || WITH_ASAN)); then
+  if [[ "$WITH_UBSAN" == ON || "$WITH_ASAN" == ON ]]; then
     pkg="${PKG_PREFIX}-compiler-rt"
     pacman -Qq "$pkg" >/dev/null 2>&1 || { MISSING_PKGS+=("$pkg"); MISSING_BINS+=("compiler-rt"); }
   fi
@@ -164,6 +169,7 @@ configure_and_build() {
     -DUL_REF="$UL_REF" \
     -DCPU_ARCH="$CPU_ARCH" \
     -DWITH_WMI:BOOL=${WITH_WMI} \
+    -DWITH_BLKID:BOOL=${WITH_BLKID} \
     -DWITH_TRACE:BOOL=${WITH_TRACE} \
     -DWITH_UBSAN:BOOL=${WITH_UBSAN} \
     -DWITH_ASAN:BOOL=${WITH_ASAN}
@@ -195,10 +201,17 @@ audit_imports() {
   mapfile -t DLLS < <(objdump -p "$OUT" | awk '/DLL Name:/ {print $3}')
   printf '         %s\n' "${DLLS[@]}"
   # dbghelp.dll — нативная DLL, нужна символизатору ASan (CLANG64).
-  local WHITELIST='^(KERNEL32\.dll|ucrtbase\.dll|msvcrt\.dll|ADVAPI32\.dll|ole32\.dll|OLEAUT32\.dll|CFGMR32\.dll|SETUPAPI\.dll|USER32\.dll|GDI32\.dll|SHELL32\.dll|WS2_32\.dll|bcrypt\.dll|VERSION\.dll|wbemuuid\.dll|ntdll\.dll|DBGHELP\.dll)$'
+  # UCRT (ucrtbase.dll и api-ms-win-crt-*) — системный CRT Windows 10+:
+  # API-sets форвардятся загрузчиком в ucrtbase.dll, -static их не убирает.
+  # CFGMGR32.dll — реальное имя импорта CfgMgr32 (в старом whitelist опечатка).
+  local WHITELIST='^(KERNEL32\.dll|ADVAPI32\.dll|ole32\.dll|OLEAUT32\.dll|CFGMGR32\.dll|SETUPAPI\.dll|USER32\.dll|GDI32\.dll|SHELL32\.dll|WS2_32\.dll|bcrypt\.dll|VERSION\.dll|wbemuuid\.dll|ntdll\.dll|DBGHELP\.dll|ucrtbase\.dll|api-ms-win-(crt|core)-[a-z0-9-]+\.dll)$'
   local BAD=0 d
   for d in "${DLLS[@]}"; do
-    grep -Eqi "$WHITELIST" <<<"$d" || { echo "[НАРУШЕНИЕ] Не-нативная зависимость: $d"; BAD=1; }
+    if grep -Eqi '^msvcrt\.dll$' <<<"$d"; then
+      echo "[ПРЕДУПРЕЖДЕНИЕ] legacy CRT-импорт $d при -static (ожидался UCRT: api-ms-win-crt-*/ucrtbase)"
+    elif ! grep -Eqi "$WHITELIST" <<<"$d"; then
+      echo "[НАРУШЕНИЕ] Не-нативная зависимость: $d"; BAD=1
+    fi
   done
   echo "============================================================"
   if ((BAD)); then
@@ -216,7 +229,7 @@ detect_environment() {
       echo "[ОШИБКА] Поддерживаются только оболочки MSYS2 UCRT64 и CLANG64 (сейчас MSYSTEM=${MSYSTEM:-не задано})." >&2
       exit 2 ;;
   esac
-  if ((WITH_UBSAN || WITH_ASAN)) && [[ "$ENV_TAG" != "clang64" ]]; then
+  if [[ "$WITH_UBSAN" == ON || "$WITH_ASAN" == ON ]] && [[ "$ENV_TAG" != "clang64" ]]; then
     echo "[ОШИБКА] Сборка с санитайзерами (--ubsan/--asan) поддерживается только в CLANG64." >&2
     echo "         В UCRT64 (GCC/MinGW) sanitizer runtime недоступен/ненадёжен." >&2
     echo "         Откройте оболочку MSYS2 CLANG64 и повторите." >&2
@@ -250,6 +263,7 @@ for a in "$@"; do
     --arch=*)       CPU_ARCH="${a#*=}" ;;
     --jobs=*)       JOBS="${a#*=}" ;;
     --no-wmi)       WITH_WMI=OFF ;;
+--blkid)        WITH_BLKID=ON ;;
     --yes|-y)       ASSUME_YES=1 ;;
     --no-install)   NO_INSTALL=1 ;;
     --keep-build)   KEEP_BUILD=1 ;;
@@ -262,6 +276,10 @@ for a in "$@"; do
   esac
 done
 
+case "$CPU_ARCH" in
+  generic|x86-64|x86-64-v2|x86-64-v3|x86-64-v4|native) ;;
+  *) echo "[ОШИБКА] --arch: допустимо generic|x86-64|x86-64-v2|x86-64-v3|x86-64-v4|native" >&2; exit 2 ;;
+esac
 detect_environment
 check_components
 prepare_build_dir
@@ -269,7 +287,7 @@ configure_and_build
 strip_binary
 audit_imports
 if ((DEBUG)); then print_debug_usage; else print_release_debug_info; fi
-if ((WITH_UBSAN || WITH_ASAN)); then
+if [[ "$WITH_UBSAN" == ON || "$WITH_ASAN" == ON ]]; then
   echo "[INFO] Санитайзеры активны: UBSAN=${WITH_UBSAN} ASAN=${WITH_ASAN} (только CLANG64)."
 fi
 ((RUN_AFTER)) && "$OUT" -f || true

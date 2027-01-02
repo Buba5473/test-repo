@@ -14,6 +14,11 @@ endif()
 
 set(UL_REF   "v2.42.4"     CACHE STRING "Тег/ветка util-linux")
 set(CPU_ARCH "x86-64-v2"   CACHE STRING "-march: generic|x86-64-v2|x86-64-v3|native")
+set(_ul_archs generic x86-64 x86-64-v2 x86-64-v3 x86-64-v4 native)
+if(NOT CPU_ARCH IN_LIST _ul_archs)
+  message(FATAL_ERROR "CPU_ARCH must be one of: ${_ul_archs}")
+endif()
+# generic = baseline x86-64 (no -march); v2+ (default) needs SSE4.2/POPCNT CPU.
 option(WITH_WMI "Опрос Storage Spaces через WMI (ROOT\\Microsoft\\Windows\\Storage)" ON)
 
 # ---- Опциональная debug-сборка ----
@@ -82,9 +87,14 @@ set(SYM_CHECKS
   "strtok_r:string.h:HAVE_STRTOK_R"      "wcwidth:wchar.h:HAVE_WCWIDTH"
   "strptime:time.h:HAVE_STRPTIME"        "timegm:time.h:HAVE_TIMEGM"
   "localtime_r:time.h:HAVE_LOCALTIME_R"  "usleep:unistd.h:HAVE_USLEEP"
-  "getopt_long:getopt.h:HAVE_GETOPT_LONG")
+  "getopt_long:getopt.h:HAVE_GETOPT_LONG"
+    "fmemopen:stdio.h:HAVE_FMEMOPEN")
 
 set(CFG "#pragma once\n/* Сгенерировано CMake: пробы тулчейна UCRT64 */\n")
+set(CMAKE_REQUIRED_DEFINITIONS
+  -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00
+  -D__USE_MINGW_ANSI_STDIO=0 -DPCRE2_STATIC)
+set(CMAKE_REQUIRED_FLAGS "-std=gnu11")
 foreach(e IN LISTS SYM_CHECKS)
   string(REPLACE ":" ";" t "${e}")
   list(GET t 0 fn) 
@@ -95,6 +105,21 @@ foreach(e IN LISTS SYM_CHECKS)
     string(APPEND CFG "#define ${var} 1\n")
   endif()
 endforeach()
+unset(CMAKE_REQUIRED_DEFINITIONS)
+unset(CMAKE_REQUIRED_FLAGS)
+# E: SDK/MinGW drift guard for the real discard-limits path
+include(CheckCSourceCompiles)
+set(CMAKE_REQUIRED_DEFINITIONS -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 -DNTDDI_VERSION=0x0A000000)
+check_c_source_compiles("
+#include <windows.h>
+#include <winioctl.h>
+#include <ntddstor.h>
+int main(void) {
+  STORAGE_LB_PROVISIONING_DESCRIPTOR d;
+  d.MaxUnmapLbaCount = 0;
+  return (int) d.MaxUnmapLbaCount;
+}" HAVE_LB_PROVISIONING)
+unset(CMAKE_REQUIRED_DEFINITIONS)
 
 string(APPEND CFG "
 #define PACKAGE            \"util-linux\"
@@ -139,8 +164,8 @@ target_compile_definitions(ul_port INTERFACE
   _WIN32_WINNT=0x0A00 WINVER=0x0A00 PCRE2_STATIC __USE_MINGW_ANSI_STDIO=0)
 target_compile_options(ul_port INTERFACE
   "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/compat/ul_port.h"
-  $<$<CONFIG:Release>:-O3> -march=${CPU_ARCH} -mtune=generic $<$<CONFIG:Release>:${UL_LTO_FLAG}>
-  -ffunction-sections -fdata-sections -fno-ident -fmerge-all-constants
+  $<$<CONFIG:Release>:-O3> $<$<NOT:$<STREQUAL:${CPU_ARCH},generic>>:-march=${CPU_ARCH}> -mtune=generic $<$<CONFIG:Release>:${UL_LTO_FLAG}>
+  -ffunction-sections -fdata-sections -fno-ident
   -fno-math-errno -fno-trapping-math $<$<CONFIG:Release>:-fomit-frame-pointer>
   "$<$<CONFIG:Debug>:-O0;-g3;-fno-omit-frame-pointer>"
   -fno-semantic-interposition)
@@ -166,8 +191,22 @@ target_compile_options(smartcols_static PRIVATE
 
 # ---------- 6. Статический PCRE2 (POSIX regex) ----------
 list(APPEND CMAKE_PREFIX_PATH "$ENV{MSYSTEM_PREFIX}")
-find_library(PCRE2_POSIX NAMES libpcre2-posix.a pcre2-posix REQUIRED)
-find_library(PCRE2_8     NAMES libpcre2-8.a     pcre2-8     REQUIRED)
+# Portable PCRE2: prefer a CMake config package (vcpkg), fall back to
+# find_library for the MSYS2 layout (which ships no PCRE2Config.cmake).
+find_package(PCRE2 CONFIG QUIET)
+if(NOT PCRE2_FOUND)
+  find_package(unofficial-pcre2 CONFIG QUIET)
+endif()
+if(TARGET PCRE2::posix)
+  set(PCRE2_POSIX PCRE2::posix)
+  set(PCRE2_8 PCRE2::pcre2-8)
+elseif(TARGET unofficial::pcre2::pcre2posix)
+  set(PCRE2_POSIX unofficial::pcre2::pcre2posix)
+  set(PCRE2_8 unofficial::pcre2::pcre2-8)
+else()
+  find_library(PCRE2_POSIX NAMES libpcre2-posix.a pcre2-posix pcre2-posix-static REQUIRED)
+  find_library(PCRE2_8 NAMES libpcre2-8.a pcre2-8 pcre2-8-static REQUIRED)
+endif()
 
 # ---------- 7. Манифест и ресурс ----------
 file(TO_CMAKE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/res/lsblk.manifest" LSBLK_MANIFEST)
@@ -183,6 +222,9 @@ add_executable(lsblk
 target_link_libraries(lsblk PRIVATE smartcols_static ul_port "${PCRE2_POSIX}" "${PCRE2_8}")
 target_compile_options(lsblk PRIVATE -Wall -Wextra -Wno-unused-parameter -Wformat -Wformat-security)
 target_compile_options(lsblk PRIVATE "$<$<CONFIG:Debug>:-fstack-protector-strong>")
+if(HAVE_LB_PROVISIONING)
+  target_compile_definitions(lsblk PRIVATE HAVE_LB_PROVISIONING=1)
+endif()
 if(WITH_TRACE)
   target_compile_definitions(lsblk PRIVATE UL_W32_TRACE=1)
 endif()
@@ -223,7 +265,7 @@ if(WITH_WMI)
   target_compile_definitions(lsblk PRIVATE WITH_WMI=1)
   target_link_libraries(lsblk PRIVATE ole32 oleaut32 wbemuuid)
 endif()
-target_link_libraries(lsblk PRIVATE kernel32 cfgmgr32 advapi32)
+target_link_libraries(lsblk PRIVATE kernel32 cfgmgr32 advapi32 shell32)
 
 # статический рантайм + удаление символов + требования Windows 10 + ASLR/NX
 target_link_options(lsblk PRIVATE
@@ -232,5 +274,69 @@ target_link_options(lsblk PRIVATE
   -Wl,--dynamicbase -Wl,--nxcompat -Wl,--high-entropy-va
   -Wl,--major-os-version,10 -Wl,--minor-os-version,0
   -Wl,--major-subsystem-version,10 -Wl,--minor-subsystem-version,0)
+
+# ---------- 9. EXPERIMENTAL / API-EXT: optional upstream libblkid ----------
+# OFF by default: src/w32_probe.c already covers the common Linux signatures.
+# ON adds the full upstream detector set, but libblkid needs the POSIX shims in
+# compat/blkid_port.h (scoped to libblkid TUs only) and may require further
+# iteration. The default build is completely unaffected by this block.
+option(WITH_BLKID "EXPERIMENTAL: upstream libblkid as a second probe stage" OFF)
+if(WITH_BLKID)
+  message(WARNING
+    "WITH_BLKID=ON is experimental: libblkid is built through compat/blkid_port.h "
+    "shims and may need additional work. Use OFF for the supported configuration.")
+  if(NOT EXISTS "${UL}/libblkid/src/blkid.h.in")
+    message(FATAL_ERROR "WITH_BLKID: libblkid/src/blkid.h.in not found in ${UL}")
+  endif()
+  set(BLKID_VERSION "${UL_REF}")
+  set(BLKID_VERSION_MAJOR 2)
+  set(BLKID_VERSION_MINOR 42)
+  set(BLKID_VERSION_REV 4)
+  configure_file("${UL}/libblkid/src/blkid.h.in" "${GEN}/blkid.h" @ONLY)
+
+  set(BLKID_CORE
+    "${UL}/libblkid/src/init.c"     "${UL}/libblkid/src/probe.c"
+    "${UL}/libblkid/src/read.c"     "${UL}/libblkid/src/verify.c"
+    "${UL}/libblkid/src/config.c"   "${UL}/libblkid/src/evaluate.c"
+    "${UL}/libblkid/src/resolve.c"  "${UL}/libblkid/src/save.c"
+    "${UL}/libblkid/src/devno.c"    "${UL}/libblkid/src/devname.c"
+    "${UL}/libblkid/src/dev.c"      "${UL}/libblkid/src/cache.c"
+    "${UL}/libblkid/src/getsize.c")
+  foreach(f IN LISTS BLKID_CORE)
+    if(NOT EXISTS "${f}")
+      message(FATAL_ERROR "WITH_BLKID: missing ${f} (upstream layout changed)")
+    endif()
+  endforeach()
+
+  # GLOB is acceptable here (and only here): the detector set legitimately
+  # drifts between upstream releases and this path is experimental.
+  file(GLOB BLKID_SUPER "${UL}/libblkid/src/superblocks/*.c")
+  file(GLOB BLKID_PARTS "${UL}/libblkid/src/partitions/*.c")
+  file(GLOB BLKID_TOPO  "${UL}/libblkid/src/topology/*.c")
+
+  set(BLKID_COMMON "")
+  foreach(n blkdev crc32 crc32c crc64 md5 sha1 sha256 randutils xxhash
+            path strv match mangle idcache timeutils)
+    if(EXISTS "${UL}/lib/${n}.c")
+      list(APPEND BLKID_COMMON "${UL}/lib/${n}.c")
+    endif()
+  endforeach()
+
+  add_library(blkid_static STATIC
+    ${BLKID_CORE} ${BLKID_SUPER} ${BLKID_PARTS} ${BLKID_TOPO} ${BLKID_COMMON})
+  target_link_libraries(blkid_static PUBLIC ul_port)
+  target_include_directories(blkid_static PRIVATE "${UL}/libblkid/src")
+  # The macro layer is applied ONLY to these TUs, never to lsblk/backend.
+  target_compile_options(blkid_static PRIVATE
+    "SHELL:-include ${CMAKE_CURRENT_SOURCE_DIR}/compat/blkid_port.h"
+    -w -Wno-implicit-function-declaration -Wno-int-conversion
+    -Wno-incompatible-pointer-types)
+
+  target_sources(lsblk PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/compat/posix_blk_fd.c"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/w32_blkid.c")
+  target_compile_definitions(lsblk PRIVATE WITH_BLKID=1)
+  target_link_libraries(lsblk PRIVATE blkid_static)
+endif()
 
 install(TARGETS lsblk RUNTIME DESTINATION bin)

@@ -148,7 +148,7 @@ struct termios {
 #define CSTATUS   '\0'
 #define _POSIX_VDISABLE '\0'
 
-/* оставлено для совместимости со старым stub */
+/* API-EXT: live compat header (ttyutils.h inline code); winsize unused on Windows. */
 #define TIOCGWINSZ 0x5413
 struct winsize { unsigned short ws_row, ws_col, ws_xpixel, ws_ypixel; };
 #endif /* UL_COMPAT_TERMIOS_H */
